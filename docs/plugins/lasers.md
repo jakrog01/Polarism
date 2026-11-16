@@ -44,8 +44,10 @@ In 1D, `Y` is a zero array, so a 2D spatial profile is sampled at y = 0.
 --8<-- "examples/plugins/polarism_plugins/laser/ring_laser.py"
 ```
 
-The decorator registers `example-ring`. The `radius` comes from `extra`,
-while `sigma_space` supplies ring width. `_P_space` computes a Gaussian in
+The decorator registers `example-ring`. The `radius` is a required key of
+`extra` and must be positive, otherwise the constructor raises.
+`sigma_space` supplies ring width. The peak is
+`P0` on the ring, so total power grows with the radius. `_P_space` computes a Gaussian in
 radial distance from the ring; `_amplitude` and `_P_time` make it continuous.
 The base class handles delayed start, dtype conversion, and the latest `P`.
 
