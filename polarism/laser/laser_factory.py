@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Union
 import yaml
 
 from polarism.config.simulation_parameters import LaserParameters
+from polarism.config.validation import ConfigValidationError, _validate_laser_values
 from polarism.laser.laser_registry import available_lasers
 
 if TYPE_CHECKING:
@@ -131,6 +132,12 @@ class LaserFactory:
                 **{k: v for k, v in item.items() if k in known},
                 "extra": extra,
             })
+            try:
+                _validate_laser_values(individual_config, X.ndim, validate_profile=True)
+            except ConfigValidationError as exc:
+                raise ConfigValidationError(
+                    f"Laser entry {i} in '{laser_config.config_file}': {exc}"
+                ) from exc
             if laser_type == "profile":
                 lasers.append(laser_class(individual_config, X, Y, precision, grid))
             else:

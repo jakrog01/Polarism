@@ -66,7 +66,7 @@ def test_pulse_timing_cutoff_ramp_and_count() -> None:
 
 
 def test_pulse_energy_normalisation_and_multiple_mode(tmp_path) -> None:
-    cfg = LaserParameters(laser_type="pulse-gaussian", power_definition="pulse_energy", P0=0.4, sigma_space=1.5, sigma_time=0.1)
+    cfg = LaserParameters(laser_type="pulse-gaussian", power_definition="pulse_energy", P0=0.4, sigma_space=1.5, sigma_time=0.1, pulse_separation=1.0)
     laser, g = _laser(cfg)
     dt = cfg.sigma_time / 50
     times = np.arange(laser.phase - cfg.cutoff_sigma * cfg.sigma_time, laser.phase + cfg.cutoff_sigma * cfg.sigma_time + dt / 2, dt)

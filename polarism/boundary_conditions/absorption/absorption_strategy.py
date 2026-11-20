@@ -107,7 +107,7 @@ def create_absorption_profile(
         width_x = min(int(nx / 2), max(1, int(nx * cfg_absorption.mask_width_percent)))
         if width_x == 0:
             return xp.zeros(shape)
-        ramp_base = xp.linspace(0, xp.pi / 2, width_x)
+        ramp_base = xp.linspace(0, xp.pi / 2, width_x + 1)[1:]
         if cfg_absorption.profile_type == "sin2":
             ramp = xp.sin(ramp_base) ** 2
         elif cfg_absorption.profile_type == "parabolic":
@@ -129,8 +129,8 @@ def create_absorption_profile(
     width_x = min(int(nx / 2), width_x)
     width_y = min(int(ny / 2), width_y)
 
-    x_ramp_base = xp.linspace(0, xp.pi / 2, width_x)
-    y_ramp_base = xp.linspace(0, xp.pi / 2, width_y)
+    x_ramp_base = xp.linspace(0, xp.pi / 2, width_x + 1)[1:]
+    y_ramp_base = xp.linspace(0, xp.pi / 2, width_y + 1)[1:]
 
     if cfg_absorption.profile_type == "sin2":
         ramp_x_1d = xp.sin(x_ramp_base) ** 2

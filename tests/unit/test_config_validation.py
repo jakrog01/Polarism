@@ -71,7 +71,7 @@ def test_solver_compatibility_errors_and_warnings() -> None:
         check_solver_compatibility(cfg)
     cfg.potential.potential_type = "zero"
     cfg.physics.kinetic_relaxation_eta = 0.1
-    with pytest.warns(UserWarning, match="kinetic_relaxation_eta"):
+    with pytest.raises(SolverCompatibilityError, match="kinetic_relaxation_eta"):
         check_solver_compatibility(cfg)
     cfg.physics.kinetic_relaxation_eta = 0.0
     cfg.reservoir.reservoir_type = "quadratic-double"

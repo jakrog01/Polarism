@@ -21,7 +21,7 @@ from polarism.results.accumulators import available_accumulators
 from polarism.results.storage import available_storages
 
 if TYPE_CHECKING:
-    from polarism.config.simulation_parameters import Config
+    from polarism.config.simulation_parameters import Config, LaserParameters
 
 _EXPLICIT_FDM_SOLVERS = {"rk4-fdm", "rk4-fdm-fused", "rk4-cuda"}
 _VALID_PRECISIONS = {"single", "double"}
@@ -450,11 +450,31 @@ def _validate_laser(cfg: Config) -> None:
             raise ConfigValidationError("laser.entry_overrides keys must be non-negative integers")
         if not isinstance(overrides, Mapping):
             raise ConfigValidationError("laser.entry_overrides values must be mappings")
-    if isinstance(laser.circular_polarization, bool) or not isinstance(laser.circular_polarization, (int, float)) or not math.isfinite(laser.circular_polarization) or not -1 <= laser.circular_polarization <= 1:
-        raise ConfigValidationError("laser.circular_polarization must be in [-1, 1]")
     if cfg.reservoir.reservoir_type == "none" and (laser.P0 != 0 or laser.n_pulses > 0 or laser.mode == "multiple"):
         warnings.warn("Incoherent laser pump has no reservoir to feed when reservoir_type='none'.",
                       UserWarning, stacklevel=2)
+    _validate_laser_values(laser, cfg.grid.ndim, validate_profile=laser.mode == "single")
+
+
+def _validate_laser_values(laser: LaserParameters, ndim: int, *, validate_profile: bool) -> None:
+    """Validate a resolved laser against the configured spatial dimension.
+
+    Parameters
+    ----------
+    laser : LaserParameters
+        Resolved laser settings; widths are in um or ps.
+    ndim : int
+        Spatial dimension, 1 or 2.
+    validate_profile : bool
+        Whether to validate a profile laser specification.
+
+    Raises
+    ------
+    ConfigValidationError
+        If a laser parameter is invalid.
+    """
+    if isinstance(laser.circular_polarization, bool) or not isinstance(laser.circular_polarization, (int, float)) or not math.isfinite(laser.circular_polarization) or not -1 <= laser.circular_polarization <= 1:
+        raise ConfigValidationError("laser.circular_polarization must be in [-1, 1]")
     if laser.sigma_space <= 0.0:
         raise ConfigValidationError(
             f"laser.sigma_space must be > 0, got {laser.sigma_space}"
@@ -473,9 +493,12 @@ def _validate_laser(cfg: Config) -> None:
             raise ConfigValidationError(
                 f"laser.n_pulses must be >= 0, got {laser.n_pulses}"
             )
-        if laser.n_pulses > 1 and laser.pulse_separation <= 0.0:
+        if (isinstance(laser.pulse_separation, bool)
+                or not isinstance(laser.pulse_separation, (int, float))
+                or not math.isfinite(laser.pulse_separation)
+                or laser.pulse_separation <= 0.0):
             raise ConfigValidationError(
-                f"laser.pulse_separation must be > 0 when n_pulses > 1, "
+                f"laser.pulse_separation must be positive and finite for laser_type='pulse-gaussian', "
                 f"got {laser.pulse_separation}"
             )
     if laser.power_definition not in _VALID_POWER_DEFINITIONS:
@@ -483,13 +506,13 @@ def _validate_laser(cfg: Config) -> None:
             f"laser.power_definition='{laser.power_definition}' is not recognised. "
             f"Valid values: {sorted(_VALID_POWER_DEFINITIONS)}."
         )
-    if laser.mode == "single" and laser.laser_type == "profile":
+    if validate_profile and laser.laser_type == "profile":
         if laser.power_definition != "peak_amplitude":
             raise ConfigValidationError("laser_type='profile' requires power_definition='peak_amplitude'")
         if not laser.profile:
             raise ConfigValidationError("laser.profile is required for laser_type='profile'")
         try:
-            validate_profile_spec(laser.profile, cfg.grid.ndim)
+            validate_profile_spec(laser.profile, ndim)
             create_envelope(laser.envelope)
         except ValueError as exc:
             raise ConfigValidationError(f"laser profile/envelope: {exc}") from exc
