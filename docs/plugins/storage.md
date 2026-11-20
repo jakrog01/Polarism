@@ -30,5 +30,6 @@ propagate to the simulation thread.
 ```
 
 This small example writes only saved scalar nodes, including built-in `norm`,
-to `scalars.csv`. The [integration test](index.md)
+to `scalars.csv`. On resume it keeps rows through the checkpoint time, restores
+the existing column order, and appends without another header. The [integration test](index.md)
 loads it through plugin discovery and checks the output.

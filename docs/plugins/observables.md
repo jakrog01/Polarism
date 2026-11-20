@@ -6,7 +6,7 @@ it with `cfg.result.observables = (name,)`. Factories receive the initialized
 names fail configuration validation and list registered observables. The
 registry already holds the
 [built-in observables](../user-guide/output-and-results.md);
-a plugin name that equals one of them overrides it with a warning, and two
+a plugin name that equals one of them raises a registration error, and two
 selected observables must not produce nodes with the same name.
 
 `ResultNode.compute_fn(**context)` receives `state`, `grid`, `P_total`, and
@@ -21,9 +21,10 @@ result computation. Set `save` and `expose` to control storage and live view.
 --8<-- "examples/plugins/polarism_plugins/observable/center_of_mass.py"
 ```
 
-The example computes the condensate x centre of mass in µm. It reads the
-current wavefunction and the grid's x coordinates without transferring
-arrays to the host.
+The example computes a circular density mean in µm, so a wave packet crossing
+the periodic x seam remains near that seam. An empty or uniform field returns
+zero. It reads the current wavefunction and grid coordinates without
+transferring arrays to the host.
 
 For a custom consumer, subclass `ResultVisitor` and call
 `controller.add_visitor(visitor)` before `controller.run()`. Nodes are built
@@ -32,7 +33,9 @@ when the first visitor is added, even when no configured output is enabled.
 t=..., cached=..., **context)` receives each sampled frame. `cached` maps
 node names to `(field, reduced)` pairs. Set `data_location` to `"cpu"` or
 `"device"` to choose host or backend arrays. `fatal_on_error` controls whether
-a visit error stops the run. An optional `finalize()` is called at the end of
+a visit error or a failure in an observable needed only by optional visitors
+stops the run. Required storage dependencies remain fatal. An optional
+`finalize()` is called at the end of
 the run, including after an exception. Sampling uses `result.save_every`
 and always includes the initial state.
 

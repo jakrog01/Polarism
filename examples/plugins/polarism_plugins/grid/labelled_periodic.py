@@ -23,8 +23,16 @@ class LabelledPeriodicGrid(PeriodicGrid):
         cfg : GridParameters
             Mesh dimensions and lengths in um; extra.label supplies
             the optional text label.
+
+        Raises
+        ------
+        ValueError
+            If the supplied label is not a nonempty string.
         """
         super().__init__(cfg)
+        self.grid_type = cfg.grid_type
         self.label = cfg.extra.get("label", "example")
+        if not isinstance(self.label, str) or not self.label.strip():
+            raise ValueError("grid.extra.label must be a nonempty string")
 
 POLARISM_PLUGIN_API = 2

@@ -35,7 +35,7 @@ The decorator rejects classes without a valid `boundary`. Solver compatibility u
 --8<-- "examples/plugins/polarism_plugins/grid/labelled_periodic.py"
 ```
 
-The inherited constructor supports both dimensions. The class declares periodic boundary semantics and adds a `label` from `GridParameters.extra`.
+The inherited constructor supports both dimensions. The class declares periodic boundary semantics, retains its registered grid type, and validates a nonempty `label` from `GridParameters.extra`.
 
 ## GPU and performance notes
 

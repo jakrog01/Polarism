@@ -1,13 +1,13 @@
-"""Condensate x centre of mass observable."""
+"""Periodic condensate x centre observable."""
 from polarism.compute_engine import compute_engine
 from polarism.results import ResultNode, register_observable
 
 
 @register_observable("example-center-x")
 def center_of_mass_x(controller):
-    """Measure density-weighted x position on the active backend.
+    """Measure the circular density mean on a periodic x axis.
 
-    The denominator is bounded below by 1e-30 to handle an empty field.
+    An empty or uniform field has no defined circular mean and returns zero.
 
     Parameters
     ----------
@@ -22,7 +22,13 @@ def center_of_mass_x(controller):
     def compute(**context):
         xp = compute_engine.xp
         density = xp.abs(context["state"].psi) ** 2
-        return (density * context["grid"].X).sum() / xp.maximum(density.sum(), 1e-30)
+        grid = context["grid"]
+        origin = grid.X.min()
+        phase = 2 * xp.pi * (grid.X - origin) / grid.lx
+        moment = (density * xp.exp(1j * phase)).sum()
+        position = origin + xp.mod(xp.angle(moment) * grid.lx / (2 * xp.pi), grid.lx)
+        position = xp.mod(position + grid.lx / 2, grid.lx) - grid.lx / 2
+        return xp.where(xp.abs(moment) <= 1e-12 * density.sum(), 0.0, position)
 
     return ResultNode(
         name="center_x", label="Condensate centre x", units="µm",

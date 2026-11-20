@@ -111,6 +111,7 @@ Pumps, reservoirs, potentials, solvers, grids, and absorption strategies are sel
 
 ```python
 import polarism as ps
+import numpy as np
 from polarism.laser import register_laser
 from polarism.laser.abstract_laser import AbstractLaser
 
@@ -122,19 +123,19 @@ class RingLaser(AbstractLaser):
     def __init__(self, laser_config, X, Y, precision="double"):
         super().__init__(laser_config, X, Y, precision)
         self.radius = float(laser_config.extra["ring_radius"])
-        if self.radius <= 0.0:
-            raise ValueError(f"ring_radius must be positive, got {self.radius}")
+        if not np.isfinite(self.radius) or self.radius <= 0.0:
+            raise ValueError(f"ring_radius must be finite and positive, got {self.radius}")
         self.width = laser_config.sigma_space
+        if not np.isfinite(self.width) or self.width <= 0.0:
+            raise ValueError(f"sigma_space must be finite and positive, got {self.width}")
         self._finalize_spatial_envelope(X, Y)
-
-    def _distance(self, X, Y):
-        return self.xp.sqrt((X - self.x0) ** 2 + (Y - self.y0) ** 2)
 
     def _amplitude(self, t):
         return self.P0
 
     def _P_space(self, X, Y):
-        return self.xp.exp(-0.5 * ((self._distance(X, Y) - self.radius) / self.width) ** 2)
+        distance = self.xp.sqrt((X - self.x0) ** 2 + (Y - self.y0) ** 2)
+        return self.xp.exp(-0.5 * ((distance - self.radius) / self.width) ** 2)
 
     def _P_time(self, t):
         return 1.0

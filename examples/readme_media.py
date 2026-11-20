@@ -58,21 +58,24 @@ class RingLaser(AbstractLaser):
         """
         super().__init__(laser_config, X, Y, precision)
         self.radius = float(laser_config.extra["ring_radius"])
-        if self.radius <= 0.0:
-            raise ValueError(f"ring_radius must be positive, got {self.radius}")
+        if not np.isfinite(self.radius) or self.radius <= 0.0:
+            raise ValueError(f"ring_radius must be finite and positive, got {self.radius}")
         self.width = laser_config.sigma_space
+        if not np.isfinite(self.width) or self.width <= 0.0:
+            raise ValueError(f"sigma_space must be finite and positive, got {self.width}")
         self._finalize_spatial_envelope(X, Y)
 
-    def _distance(self, X, Y):
-        return self.xp.sqrt((X - self.x0) ** 2 + (Y - self.y0) ** 2)
-
     def _amplitude(self, t):
+        """Return the continuous pump amplitude in density per ps."""
         return self.P0
 
     def _P_space(self, X, Y):
-        return self.xp.exp(-0.5 * ((self._distance(X, Y) - self.radius) / self.width) ** 2)
+        """Return the dimensionless Gaussian ring envelope."""
+        distance = self.xp.sqrt((X - self.x0) ** 2 + (Y - self.y0) ** 2)
+        return self.xp.exp(-0.5 * ((distance - self.radius) / self.width) ** 2)
 
     def _P_time(self, t):
+        """Return the continuous time envelope."""
         return 1.0
 
 
@@ -161,13 +164,9 @@ def main():
     cfg = make_config()
     compute_engine.configure(cfg.compute_engine)
     sim = ps.SimulationController(cfg)
-    sim.pump_field.lasers = sim.lasers
-
     frames = []
-    step = 0
     for i in range(FIRST_FRAME + N_FRAMES):
         sim.solver.advance(sim.model, sim.state, FRAME_EVERY)
-        step += FRAME_EVERY
         if i >= FIRST_FRAME:
             frames.append(render(cp.asnumpy(sim.state.psi)))
 

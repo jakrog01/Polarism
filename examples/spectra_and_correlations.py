@@ -1,9 +1,9 @@
 """Emission spectrum E(k), momentum distribution and g1 of a pumped condensate.
 
-A Gaussian spot above threshold is integrated with adaptive DOP853 steps.
+A Gaussian spot above threshold is integrated with adaptive DOP853 steps on GPU.
 After the condensate has formed, accumulators sample the field every 0.1 ps
 and the script plots the spectrum against the bare dispersion, marks the
-emission energy and shows the radial momentum distribution and |g1|.
+emission energy and shows ky = 0 cuts of the momentum distribution and |g1|.
 """
 import matplotlib.pyplot as plt
 import numpy as np
@@ -45,7 +45,7 @@ def main() -> None:
         "momentum-distribution": {"start": 200.0, "every": 1.0},
     }
 
-    cfg.compute_engine.use_gpu = False
+    cfg.compute_engine.use_gpu = True
     compute_engine.configure(cfg.compute_engine)
 
     controller = ps.SimulationController(cfg)
