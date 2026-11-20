@@ -64,12 +64,12 @@ def test_reservoir_factory_supports_builtin_models() -> None:
         assert reservoir.get_reservoir_density().shape == (g.ny, g.nx)
 
 
-def test_result_registries_warn_on_replacement(monkeypatch) -> None:
+def test_result_registries_reject_replacement(monkeypatch) -> None:
     @register_storage("example")
     class FirstStorage:
         pass
 
-    with pytest.warns(UserWarning, match="already registered"):
+    with pytest.raises(ValueError, match="already registered"):
         @register_storage("example")
         class SecondStorage:
             pass
@@ -78,12 +78,12 @@ def test_result_registries_warn_on_replacement(monkeypatch) -> None:
     def first(controller):
         return None
 
-    with pytest.warns(UserWarning, match="already registered"):
+    with pytest.raises(ValueError, match="already registered"):
         @register_observable("example")
         def second(controller):
             return None
 
-    assert available_storages["example"] is SecondStorage
-    assert available_observables["example"] is second
-    monkeypatch.delitem(available_storages, "example")
-    monkeypatch.delitem(available_observables, "example")
+    assert available_storages["example"] is FirstStorage
+    assert available_observables["example"] is first
+    del available_storages["example"]
+    del available_observables["example"]

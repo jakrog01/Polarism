@@ -115,11 +115,13 @@ def test_multiple_laser_yaml_routes_unknown_keys_to_extra(plugin_root) -> None:
     assert laser.P0 == 2.0
 
 
-def test_duplicate_registration_warns(plugin_root) -> None:
-    with pytest.warns(UserWarning, match="already registered"):
+def test_duplicate_registration_rejected(plugin_root) -> None:
+    original = available_lasers["uniform"]
+    with pytest.raises(ValueError, match="already registered"):
         @register_laser("uniform")
         class OtherUniform:
             pass
+    assert available_lasers["uniform"] is original
 
 
 RESERVOIR_PLUGIN = """

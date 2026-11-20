@@ -20,9 +20,9 @@ component-specific contracts below.
 - Python caches imported modules. Loading the same module a second time does
   not rerun its registration decorator. An import error propagates and stops
   setup; it is not silently skipped.
-- A custom root is inserted into `sys.path`. Avoid reusing the same
-  `polarism_plugins` module names from different roots in one process unless
-  you deliberately manage Python's module cache.
+- A custom root is inserted into `sys.path`. Loading the same plugin module
+  name from a different root in one process raises an error; use unique module
+  names or a fresh Python process for each root.
 
 ## Registries and factories
 
@@ -71,8 +71,10 @@ Use `compute_engine.xp` or an initialized `self.xp` so arrays stay on NumPy or C
 
 `LaserParameters`, `GridParameters`, `ReservoirParameters`, and `InitialConditionParameters` have an `extra` dictionary. In multiple-laser YAML, unknown keys are merged into each laser's `extra`, alongside top-level `laser.extra` and an explicit entry-level `extra` mapping. These free-form keys are not individual CLI flags. Other configuration blocks do not have `extra`; use their existing fields or a component's own Python setup.
 
-Registering a name already in a registry replaces the prior object and emits
-`UserWarning`. Use distinct names unless you deliberately override a built-in.
+Registering a name already used by a different implementation raises
+`ValueError`. Re-importing the same implementation is allowed. Use distinct
+names for plugins; deliberate replacement requires the registry's
+`register(name, override=True)` decorator.
 Plugin files execute Python code on import, so run Polarism only from
 directories whose plugins you trust.
 

@@ -30,6 +30,9 @@ class SplitStepFFTSolver(AbstractSolver):
     quantitative plugin reservoirs are supported. Each step advances
     ``state.field``, ``state.t``, ``state.step`` and the reservoir; Wigner
     noise is inserted before the final kinetic half step.
+
+    With extra plugin terms, density-dependent contributions make the method
+    first order in time step ``dt`` rather than second order.
     """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),

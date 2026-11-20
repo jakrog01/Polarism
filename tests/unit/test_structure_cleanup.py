@@ -31,13 +31,13 @@ REGISTRIES = [
 
 
 @pytest.mark.parametrize("kind,registry,register", REGISTRIES)
-def test_registry_duplicate_warning_and_unknown_name(kind, registry, register, monkeypatch) -> None:
+def test_registry_duplicate_error_and_unknown_name(kind, registry, register, monkeypatch) -> None:
     first = type("First", (), {"boundary": "periodic"})
     second = type("Second", (), {"boundary": "periodic"})
     monkeypatch.setitem(registry, "structure-test", first)
-    with pytest.warns(UserWarning, match="already registered"):
-        assert register("structure-test")(second) is second
-    assert registry["structure-test"] is second
+    with pytest.raises(ValueError, match="already registered"):
+        register("structure-test")(second)
+    assert registry["structure-test"] is first
     with pytest.raises(ValueError) as exc:
         registry.lookup("structure-missing")
     assert str(exc.value) == f"Unknown {kind} 'structure-missing'. Available: {sorted(registry)}"

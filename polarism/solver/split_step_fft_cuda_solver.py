@@ -614,6 +614,9 @@ class SplitStepFFTCudaSolver(AbstractSolver):
     on 1D or 2D periodic grids. Scalar and spinor fields with built-in or
     quantitative plugin reservoirs are supported. Each step advances field,
     reservoir state, time and tick.
+
+    With extra plugin terms, density-dependent contributions make the method
+    first order in time step ``dt`` rather than second order.
     """
     injects_noise = True
     capabilities = SolverCapabilities(

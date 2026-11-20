@@ -30,7 +30,8 @@ def load_plugins(root: str | Path | None = None) -> list[str]:
     Raises
     ------
     RuntimeError
-        Raised when a plugin declares an incompatible ``POLARISM_PLUGIN_API``.
+        Raised when a plugin declares an incompatible ``POLARISM_PLUGIN_API``
+        or a module name was already imported from another root.
     """
     root = Path.cwd() if root is None else Path(root)
     root = root.resolve()
@@ -46,6 +47,14 @@ def load_plugins(root: str | Path | None = None) -> list[str]:
         if parts[-1] == "__init__":
             parts = parts[:-1]
         name = ".".join(parts)
+        cached = sys.modules.get(name)
+        if cached is not None:
+            origin = getattr(cached, "__file__", None)
+            if origin is not None and Path(origin).resolve() != path.resolve():
+                raise RuntimeError(
+                    f"Plugin module {name!r} is already loaded from {origin}; "
+                    f"cannot load the same module name from {path}."
+                )
         module = importlib.import_module(name)
         declared = getattr(module, "POLARISM_PLUGIN_API", None)
         if declared is not None and declared != PLUGIN_API:

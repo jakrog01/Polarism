@@ -1,6 +1,9 @@
 """Result visitor management."""
 from __future__ import annotations
 
+import logging
+import warnings
+
 from polarism.compute_engine import compute_engine
 from polarism.results.result_node import ResultNode
 from polarism.results.visitors.result_visitor import ResultVisitor
@@ -17,9 +20,10 @@ class ResultsManager:
         (``reduce_dim_fn``) is skipped so GPU stream synchronisation is avoided.
         Nodes also needed by CPU visitors always compute both field and reduction.
 
-        Visitor exceptions are isolated: a visitor that raises is disabled for the
-        rest of the run so that it cannot abort the simulation loop.  Visitors that
-        expose an ``abort(exc)`` method have it called before being disabled.
+        Optional visitors are disabled after their own visit failure or a
+        failure in an observable that only they need. Storage and other
+        required visitors keep observable failures fatal. Visitors that expose
+        an ``abort(exc)`` method have it called before being disabled.
 
     Attributes
     ----------
@@ -56,36 +60,82 @@ class ResultsManager:
 
         needed_device: set[str] = set()
         needed_cpu: set[str] = set()
+        dependencies: dict[str, list[ResultVisitor]] = {}
         for visitor in active:
             ns = visitor.needs(self.nodes)
+            for name in ns:
+                dependencies.setdefault(name, []).append(visitor)
             if getattr(visitor, "data_location", "cpu") == "device":
                 needed_device |= ns
             else:
                 needed_cpu |= ns
 
-        needed_full = needed_cpu
-        needed_field_only = needed_device - needed_cpu
-
         device_cache: dict[str, tuple] = {}
+        cpu_cache: dict[str, tuple] = {}
+
+        def disable_optional(visitor: ResultVisitor, exc: Exception) -> None:
+            warnings.warn(
+                f"ResultsManager: optional visitor {type(visitor).__name__} "
+                f"failed at t={t:.3f}; disabling it. Error: {exc}",
+                UserWarning, stacklevel=2,
+            )
+            logging.getLogger(__name__).error(
+                "ResultsManager: optional visitor %s raised at t=%.3f; disabling it. Error: %s",
+                type(visitor).__name__, t, exc, exc_info=True,
+            )
+            abort = getattr(visitor, "abort", None)
+            if callable(abort):
+                try:
+                    abort(exc)
+                except Exception:
+                    pass
+            self._disabled_visitor_ids.add(id(visitor))
+
+        def handle_failure(name: str, exc: Exception, *, cpu_only: bool = False) -> None:
+            affected = [visitor for visitor in dependencies.get(name, [])
+                        if id(visitor) not in self._disabled_visitor_ids and
+                        (not cpu_only or getattr(visitor, "data_location", "cpu") != "device")]
+            if any(getattr(visitor, "fatal_on_error", True) for visitor in affected):
+                raise exc
+            for visitor in affected:
+                disable_optional(visitor, exc)
 
         for node in self.nodes:
-            if node.name in needed_full:
-                field_dev, reduced_dev = node.compute_device(**context)
-                device_cache[node.name] = (field_dev, reduced_dev)
-            elif node.name in needed_field_only:
+            if node.name not in needed_device and node.name not in needed_cpu:
+                continue
+            needed_now = [visitor for visitor in dependencies[node.name]
+                          if id(visitor) not in self._disabled_visitor_ids]
+            if not needed_now:
+                continue
+            cpu_needed_now = any(getattr(visitor, "data_location", "cpu") != "device"
+                                 for visitor in needed_now)
+            try:
                 field_dev = node.compute_field_device(**context)
-                device_cache[node.name] = (field_dev, None)
-
-        cpu_cache: dict[str, tuple] = {}
-        for name in needed_cpu:
-            if name in device_cache:
-                fd, rd = device_cache[name]
-                cpu_cache[name] = (compute_engine.to_cpu(fd), compute_engine.to_cpu(rd))
-
-        import logging as _logging
-        _log = _logging.getLogger(__name__)
+            except Exception as exc:
+                handle_failure(node.name, exc)
+                continue
+            reduced_dev = None
+            if cpu_needed_now:
+                try:
+                    reduced_dev = node.reduce_dim_fn(field_dev)
+                except Exception as exc:
+                    handle_failure(node.name, exc, cpu_only=True)
+            device_cache[node.name] = (field_dev, reduced_dev)
+            if cpu_needed_now and any(
+                id(visitor) not in self._disabled_visitor_ids and
+                getattr(visitor, "data_location", "cpu") != "device"
+                for visitor in dependencies[node.name]
+            ):
+                try:
+                    cpu_cache[node.name] = (
+                        compute_engine.to_cpu(field_dev), compute_engine.to_cpu(reduced_dev)
+                    )
+                except Exception as exc:
+                    handle_failure(node.name, exc, cpu_only=True)
 
         for visitor in active:
+            if id(visitor) in self._disabled_visitor_ids:
+                continue
             loc = getattr(visitor, "data_location", "cpu")
             cache = device_cache if loc == "device" else cpu_cache
             try:
@@ -93,14 +143,4 @@ class ResultsManager:
             except Exception as exc:
                 if getattr(visitor, "fatal_on_error", True):
                     raise
-                _log.error(
-                    "ResultsManager: optional visitor %s raised at t=%.3f; disabling it. Error: %s",
-                    type(visitor).__name__, t, exc, exc_info=True,
-                )
-                abort = getattr(visitor, "abort", None)
-                if callable(abort):
-                    try:
-                        abort(exc)
-                    except Exception:
-                        pass
-                self._disabled_visitor_ids.add(id(visitor))
+                disable_optional(visitor, exc)
