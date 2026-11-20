@@ -9,7 +9,7 @@ from polarism.potential.create_potential import create_potential
 from polarism.potential.potential_registry import available_potentials
 from tests.unit.conftest import grid
 
-TOL_MACHINE_F64 = 1e-12  # Exact algebraic identity in float64.
+TOL_MACHINE_F64 = 1e-12
 
 
 def _expected(g, cfg):

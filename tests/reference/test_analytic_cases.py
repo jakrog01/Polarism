@@ -11,9 +11,9 @@ from polarism.reservoir.double_reservoir import DoubleReservoir
 from polarism.simulation_controller import SimulationController
 from tests.unit.conftest import grid, small_config
 
-TOL_PHASE_ROT = 1e-10  # Exact algebraic identity for a uniform nonlinear field.
-TOL_NORM_COND = 1e-10  # Conservative-limit norm preservation over many steps.
-TOL_DECAY_FIT = 1e-4  # Least-squares fit of ln condensate norm.
+TOL_PHASE_ROT = 1e-10
+TOL_NORM_COND = 1e-10
+TOL_DECAY_FIT = 1e-4
 
 
 @pytest.mark.compliance

@@ -6,7 +6,7 @@ import pytest
 from polarism.noise.initial_field import make_initial_psi
 from polarism.compute_engine import has_cuda_device
 
-TOL_MACHINE_F64 = 1e-12  # Exact algebraic identity in float64.
+TOL_MACHINE_F64 = 1e-12
 
 
 def test_gaussian_initialisation_invariants_and_filter() -> None:

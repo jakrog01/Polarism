@@ -95,7 +95,7 @@ def _controller(model="single", potential="zero", lasers=1, precision="double",
         cfg.physics.reservoir_diffusion_I = 0.01
     ctl = SimulationController(cfg)
     if lasers == 2:
-        # A second real laser forces PumpField's array-valued path.
+
         ctl.lasers.append(type(ctl.lasers[0])(cfg.laser, ctl.grid.X, ctl.grid.Y, precision))
         ctl.pump_field = PumpField(ctl.lasers, ctl.grid, precision)
     assert (ctl.pump_field.separable_term() is None) == (lasers == 2)
@@ -214,8 +214,8 @@ def test_small_dt_agreement_with_existing_split_step():
             ctl.solver.step(ctl.model, ctl.state, dt)
         return cp.asnumpy(ctl.state.psi)
 
-    # Both schemes are second-order Strang splittings with different error
-    # constants, so their difference must itself shrink as dt**2.
+
+
     differences = [np.linalg.norm(run("split-step-fft-cuda", dt) - run("split-step-fft", dt))
                    for dt in (0.04, 0.02, 0.01)]
     assert differences[-1] > 1e-10

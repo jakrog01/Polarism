@@ -12,7 +12,7 @@ from polarism.simulation_controller import SimulationController
 from tests._helpers import initial_packet, rel_l2_err
 from tests.unit.conftest import small_config
 
-TOL_ORDER_SLOPE = 0.15  # Log-log convergence-slope fit tolerance.
+TOL_ORDER_SLOPE = 0.15
 ORDER_EXPECTED = {
     "rk4-fdm": 4.0,
     "rk4-fdm-fused": 4.0,
@@ -85,7 +85,7 @@ def test_time_convergence_and_artifact(solver: str, reservoir: str) -> None:
         rel_l2_err(np.abs(field) ** 2, reference)
         for field in fields
     ]
-    # Fit the four finest steps; the coarsest RK4 steps are pre-asymptotic.
+
     usable = np.maximum(errors[2:6], np.finfo(float).tiny)
     order = -np.polyfit(np.arange(2, 6), np.log2(usable), 1)[0]
     path = Path("artifacts/convergence"); path.mkdir(parents=True, exist_ok=True)

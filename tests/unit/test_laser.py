@@ -9,8 +9,8 @@ from polarism.laser.continuous_exp import ContinuousExponentialPump
 from polarism.laser.continuous_exp_length import ContinuousExponentialLengthPump
 from tests.unit.conftest import grid
 
-TOL_MACHINE_F64 = 1e-12  # Exact algebraic identity in float64.
-TOL_LASER_INTEG = 1e-6  # Numerical integration of a Gaussian.
+TOL_MACHINE_F64 = 1e-12
+TOL_LASER_INTEG = 1e-6
 
 
 def _laser(cfg: LaserParameters):

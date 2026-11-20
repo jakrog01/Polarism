@@ -10,7 +10,7 @@ from polarism.reservoir.quadratic_double_reservoir import QuadraticDoubleReservo
 from polarism.reservoir.single_reservoir import SingleReservoir
 from tests.unit.conftest import grid
 
-TOL_MACHINE_F64 = 1e-12  # Exact algebraic identity in float64.
+TOL_MACHINE_F64 = 1e-12
 
 
 @pytest.mark.parametrize("kind,arity", [(SingleReservoir, 1), (DoubleReservoir, 2), (QuadraticDoubleReservoir, 2)])

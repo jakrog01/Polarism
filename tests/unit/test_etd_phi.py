@@ -10,7 +10,7 @@ from polarism.solver.etd_rk2_solver import ETDRK2Solver
 from polarism.simulation_controller import SimulationController
 from tests.unit.conftest import small_config
 
-TOL_PHI = 1e-13  # Relative accuracy of phi1/phi2 across all |z|.
+TOL_PHI = 1e-13
 
 
 def _series(z: complex, offset: int) -> complex:

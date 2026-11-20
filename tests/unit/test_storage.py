@@ -11,7 +11,7 @@ from polarism.results.storage.json_storage import JSONStorage
 from polarism.results.storage.npy_storage import NPYStorage
 from polarism.results.storage import StorageContext
 
-TOL_MACHINE_F64 = 1e-12  # Exact algebraic identity in float64.
+TOL_MACHINE_F64 = 1e-12
 
 
 def _nodes():
