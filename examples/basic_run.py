@@ -4,6 +4,11 @@ from polarism.compute_engine import compute_engine
 
 
 def main() -> None:
+    """Run a two-ps CPU example with a continuous Gaussian reservoir pump.
+
+    The 128-by-128 periodic mesh spans 100 um per axis. HDF5 output is
+    written beneath quickstart_results.
+    """
     cfg = ps.Config()
 
     cfg.grid.nx = 128

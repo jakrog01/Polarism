@@ -13,6 +13,12 @@ from polarism.compute_engine import compute_engine
 
 
 def main() -> None:
+    """Sample and plot emission spectrum, momentum, and first-order coherence.
+
+    A pumped two-dimensional condensate is integrated through 600 ps;
+    the resulting three-panel figure is saved as
+    spectra_and_correlations.png.
+    """
     cfg = ps.Config()
     cfg.grid.nx = cfg.grid.ny = 128
     cfg.grid.lx = cfg.grid.ly = 80.0

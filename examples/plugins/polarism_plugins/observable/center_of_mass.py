@@ -5,7 +5,20 @@ from polarism.results import ResultNode, register_observable
 
 @register_observable("example-center-x")
 def center_of_mass_x(controller):
-    """Create a device-computed condensate centre of mass scalar."""
+    """Measure density-weighted x position on the active backend.
+
+    The denominator is bounded below by 1e-30 to handle an empty field.
+
+    Parameters
+    ----------
+    controller : SimulationController
+        Simulation owning the field and grid; used by the registry API.
+
+    Returns
+    -------
+    ResultNode
+        Scalar observable in um, computed from |psi|^2 on each sample.
+    """
     def compute(**context):
         xp = compute_engine.xp
         density = xp.abs(context["state"].psi) ** 2

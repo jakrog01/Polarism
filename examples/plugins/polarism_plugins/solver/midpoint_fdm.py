@@ -16,6 +16,22 @@ class MidpointFDMSolver(AbstractSolver):
     )
 
     def step(self, model, state, dt):
+        """Advance field and reservoir with explicit midpoint integration.
+
+        Parameters
+        ----------
+        model : Model
+            Coupled condensate/reservoir right-hand side.
+        state : SimulationState
+            Mutable canonical field and time in ps.
+        dt : float
+            Step duration in ps.
+
+        Returns
+        -------
+        str
+            ACCEPTED step status after updating state.
+        """
         psi = state.field
         fields = model.reservoir.get_state()
         rate, derivatives = model.rhs(psi, fields, state.t)

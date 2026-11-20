@@ -26,9 +26,36 @@ BACKGROUND = (13, 17, 23)
 
 @register_laser("ring")
 class RingLaser(AbstractLaser):
-    """Continuous Gaussian ring of radius `ring_radius` and width `sigma_space`."""
+    """Produce a continuous Gaussian annular reservoir pump.
+
+    Attributes
+    ----------
+    radius : float
+        Ring radius in um from laser.extra["ring_radius"].
+    width : float
+        Radial Gaussian width in um from laser.sigma_space.
+    """
 
     def __init__(self, laser_config, X, Y, precision="double"):
+        """Prepare the annulus and reject nonpositive radius.
+
+        Parameters
+        ----------
+        laser_config : LaserParameters
+            Pump config with ring_radius and sigma_space in um, P0 in
+            reservoir density per ps.
+        X : ndarray
+            x coordinates in um, shape (ny, nx).
+        Y : ndarray
+            y coordinates in um, shape (ny, nx).
+        precision : str, default "double"
+            "single" or "double" backend precision.
+
+        Raises
+        ------
+        ValueError
+            If ring_radius is nonpositive.
+        """
         super().__init__(laser_config, X, Y, precision)
         self.radius = float(laser_config.extra["ring_radius"])
         if self.radius <= 0.0:
@@ -50,6 +77,14 @@ class RingLaser(AbstractLaser):
 
 
 def make_config():
+    """Build the seeded GPU setup used by the README movie.
+
+    Returns
+    -------
+    Config
+        Periodic 256-by-256 mesh spanning 100 um per axis with a
+        continuous annular pump and 0.05 ps time step.
+    """
     cfg = ps.Config()
     cfg.grid.nx = cfg.grid.ny = 256
     cfg.grid.lx = cfg.grid.ly = 100.0
@@ -70,11 +105,42 @@ def make_config():
 
 
 def colorize(values, cmap, lo, hi):
+    """Map a scalar image into a resized RGB panel.
+
+    Parameters
+    ----------
+    values : ndarray
+        Two-dimensional scalar image; density in 1/um^2 or phase in radians.
+    cmap : str
+        Matplotlib colormap name, such as "inferno" or "twilight".
+    lo : float
+        Lower colormap bound in the values' units.
+    hi : float
+        Upper colormap bound in the values' units.
+
+    Returns
+    -------
+    PIL.Image.Image
+        RGB image of shape (PANEL, PANEL) pixels.
+    """
     rgba = colormaps[cmap]((values - lo) / (hi - lo), bytes=True)
     return Image.fromarray(rgba[..., :3]).resize((PANEL, PANEL), Image.BICUBIC)
 
 
 def render(psi):
+    """Render cropped density and global-phase-aligned phase panels.
+
+    Parameters
+    ----------
+    psi : ndarray
+        Square complex real-space field of shape (n, n), in
+        sqrt(1/um^2).
+
+    Returns
+    -------
+    PIL.Image.Image
+        Two-panel RGB frame of size (2*PANEL+GAP, PANEL) pixels.
+    """
     n = psi.shape[0]
     a = int(n * (1 - CROP) / 2)
     psi = psi[a:n - a, a:n - a]
@@ -87,6 +153,11 @@ def render(psi):
 
 
 def main():
+    """Advance a GPU ring-pumped field and save README PNG and WebP media.
+
+    Frames are taken after a warm-up period every FRAME_EVERY solver
+    steps, then rendered as density and phase panels.
+    """
     cfg = make_config()
     compute_engine.configure(cfg.compute_engine)
     sim = ps.SimulationController(cfg)

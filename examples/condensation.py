@@ -25,7 +25,23 @@ class _Physics(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class CrossingResult:
-    """Diagnostics from Schmitt-triggered gain crossings."""
+    """Summarize threshold crossings of the reservoir gain signal.
+
+    Attributes
+    ----------
+    n_crossings : int
+        Number of qualified upward crossings.
+    crossing_times_ps : tuple[float, ...]
+        Interpolated crossing times in ps.
+    nR_max : float
+        Maximum active reservoir density in 1/um^2, or NaN when unavailable.
+    duty_above : float
+        Fraction of sampled duration with positive net gain.
+    first_crossing_ps : float or None
+        First qualifying crossing time in ps.
+    ratio_to_critical : float
+        Maximum density divided by gamma_C/R; default NaN.
+    """
 
     n_crossings: int
     crossing_times_ps: tuple[float, ...]
@@ -37,7 +53,27 @@ class CrossingResult:
 
 @dataclass(frozen=True, slots=True)
 class CondensationVerdict:
-    """Combined necessary-gain and observable-condensate verdict."""
+    """Combine the gain criterion with an observable density floor.
+
+    Attributes
+    ----------
+    gain_crossings : int
+        Number of qualified upward net-gain crossings.
+    first_crossing_ps : float or None
+        First crossing time in ps.
+    nR_max : float
+        Maximum active reservoir density in 1/um^2.
+    ratio_to_critical : float
+        Maximum active density divided by gamma_C/R.
+    psi_sq_max : float
+        Maximum condensate density in 1/um^2.
+    psi_sq_floor : float
+        Density threshold for observation in 1/um^2.
+    observed : bool
+        Whether condensate density reaches the selected floor.
+    klass : {"dark", "gain_only", "latched", "spiking"}
+        Combined crossing and observation category.
+    """
 
     gain_crossings: int
     first_crossing_ps: float | None
@@ -50,7 +86,25 @@ class CondensationVerdict:
 
 
 def critical_reservoir_density(physics: _Physics) -> float:
-    """Return the active-reservoir density where gain equals loss."""
+    """Find the active density where stimulated gain balances loss.
+
+    The population gain signal is R*n_active - gamma_C.
+
+    Parameters
+    ----------
+    physics : _Physics
+        Coefficients R in um^2/ps and gamma_C in 1/ps.
+
+    Returns
+    -------
+    float
+        Critical active reservoir density gamma_C/R in 1/um^2.
+
+    Raises
+    ------
+    ValueError
+        If R is not positive.
+    """
     scattering = float(physics.R)
     if scattering <= 0.0:
         raise ValueError(f"physics.R must be positive, got {scattering}")
@@ -58,7 +112,20 @@ def critical_reservoir_density(physics: _Physics) -> float:
 
 
 def gain_loss_signal(n_active: np.ndarray, physics: _Physics) -> np.ndarray:
-    """Return ``R*n_active - gamma_C`` as float64 values."""
+    """Calculate local net population growth from the active reservoir.
+
+    Parameters
+    ----------
+    n_active : ndarray
+        Active density samples in 1/um^2, any shape.
+    physics : _Physics
+        R in um^2/ps and gamma_C in 1/ps.
+
+    Returns
+    -------
+    ndarray
+        Float64 signal R*n_active - gamma_C in 1/ps, same shape as input.
+    """
     return float(physics.R) * np.asarray(n_active, dtype=np.float64) - float(
         physics.gamma_C
     )
@@ -71,7 +138,32 @@ def psi_sq_floor(
     decades: float = 4.0,
     initial_amplitude: float = 1.0e-3,
 ) -> float:
-    """Return the observable condensate-density floor."""
+    """Choose an observable condensate-density threshold.
+
+    "absolute" uses 0.05 in 1/um^2. "seed_relative" multiplies the
+    initial density by 10**decades.
+
+    Parameters
+    ----------
+    physics : _Physics
+        Physics coefficients; currently unused by this criterion.
+    mode : {"absolute", "seed_relative"}, default "absolute"
+        Threshold definition.
+    decades : float, default 4
+        Base-10 density growth required for the seed-relative mode.
+    initial_amplitude : float, default 1e-3
+        Initial field amplitude in sqrt(1/um^2).
+
+    Returns
+    -------
+    float
+        Condensate density floor in 1/um^2.
+
+    Raises
+    ------
+    ValueError
+        If mode is unsupported.
+    """
     if mode == "absolute":
         return CONDENSATION_PSI_SQ_FLOOR
     if mode == "seed_relative":
@@ -84,7 +176,31 @@ def classify(
     psi_sq_max: float,
     floor: float,
 ) -> CondensationVerdict:
-    """Classify a point using both gain and observable criteria."""
+    """Interpret gain crossings alongside visible condensate growth.
+
+    A point is dark with zero crossings, gain_only when crossings occur
+    below the density floor, latched after one visible crossing, and
+    spiking after multiple visible crossings.
+
+    Parameters
+    ----------
+    crossings : CrossingResult
+        Qualified upward gain events and reservoir diagnostics.
+    psi_sq_max : float
+        Maximum condensate density in 1/um^2.
+    floor : float
+        Positive observable density threshold in 1/um^2.
+
+    Returns
+    -------
+    CondensationVerdict
+        Combined gain and observation classification.
+
+    Raises
+    ------
+    ValueError
+        If floor is nonpositive.
+    """
     if floor <= 0.0:
         raise ValueError(f"psi_sq_floor must be positive, got {floor}")
     observed = float(psi_sq_max) >= float(floor)
@@ -109,7 +225,21 @@ def classify(
 
 
 def validate_sampling(dt_sample_ps: float, sigma_time_ps: float) -> None:
-    """Validate temporal resolution used for gain-crossing detection."""
+    """Require at least ten samples across a pump pulse width.
+
+    Parameters
+    ----------
+    dt_sample_ps : float
+        Positive sample interval in ps.
+    sigma_time_ps : float
+        Positive Gaussian pulse width in ps.
+
+    Raises
+    ------
+    ValueError
+        If either time is nonpositive or the sample interval exceeds
+        sigma_time_ps/10.
+    """
     if dt_sample_ps <= 0.0 or sigma_time_ps <= 0.0:
         raise ValueError("dt_sample_ps and sigma_time_ps must be positive")
     if dt_sample_ps > sigma_time_ps / 10.0:
@@ -128,7 +258,41 @@ def integrate_zero_dim(
     spontaneous_source: float = 1.0e-6,
     initial_amplitude: float = 1.0e-3,
 ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Integrate the zero-dimensional quadratic-double reservoir with RK4."""
+    """Integrate a spatially uniform quadratic-double reservoir with RK4.
+
+    In pump_only mode, inactive density receives the pump and transfers to
+    active density at kappa*n_inactive^2. Coupled mode additionally depletes
+    active density by R*n_active*n_condensate and grows condensate density
+    by (R*n_active-gamma_C)*n_condensate plus a spontaneous source.
+
+    Parameters
+    ----------
+    t : ndarray
+        Strictly increasing sample times in ps, shape (N,), N >= 2.
+    pump : ndarray
+        Pump rate in density per ps, shape (N,), sampled at t.
+    physics : _Physics
+        kappa in um^2/ps; gamma_R, gamma_I, gamma_C in 1/ps;
+        R in um^2/ps.
+    model : {"pump_only", "coupled"}, default "pump_only"
+        Whether to include condensate depletion and growth.
+    spontaneous_source : float, default 1e-6
+        Condensate density injection rate in 1/(um^2 ps), coupled mode.
+    initial_amplitude : float, default 1e-3
+        Initial condensate field amplitude in sqrt(1/um^2).
+
+    Returns
+    -------
+    tuple[ndarray, ndarray] or tuple[ndarray, ndarray, ndarray]
+        Times in ps and active density in 1/um^2, plus condensate density
+        in 1/um^2 for coupled mode; each has shape (N,).
+
+    Raises
+    ------
+    ValueError
+        If time and pump arrays have invalid shape, nonfinite values,
+        nonincreasing times, or model is unsupported.
+    """
     times = np.asarray(t, dtype=np.float64)
     source = np.asarray(pump, dtype=np.float64)
     if times.ndim != 1 or source.shape != times.shape or times.size < 2:
@@ -206,7 +370,34 @@ def count_upward_crossings(
     hysteresis: float,
     min_above_ps: float = 0.0,
 ) -> CrossingResult:
-    """Count Schmitt-triggered upward gain crossings with linear timing."""
+    """Detect sustained upward crossings of net gain.
+
+    The trigger arms below -hysteresis and fires at +hysteresis. Crossing
+    times are linearly interpolated and short positive runs are discarded.
+
+    Parameters
+    ----------
+    t : ndarray
+        Sample times in ps, shape (N,), N >= 1.
+    s : ndarray
+        Net gain samples in 1/ps, shape (N,).
+    hysteresis : float
+        Nonnegative trigger magnitude in 1/ps.
+    min_above_ps : float, default 0
+        Minimum subsequent positive-signal duration in ps.
+
+    Returns
+    -------
+    CrossingResult
+        Event times in ps and positive-gain duty fraction; nR_max is NaN
+        because this function receives gain rather than reservoir density.
+
+    Raises
+    ------
+    ValueError
+        If arrays are not matching nonempty one-dimensional samples or
+        thresholds are negative.
+    """
     times = np.asarray(t, dtype=np.float64)
     signal = np.asarray(s, dtype=np.float64)
     if times.ndim != 1 or signal.shape != times.shape or times.size == 0:

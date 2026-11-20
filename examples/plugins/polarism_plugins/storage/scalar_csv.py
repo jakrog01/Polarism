@@ -11,13 +11,39 @@ class ScalarCSVStorage(BaseStorage):
     """Write scalar nodes to a single CSV file."""
 
     def __init__(self, output_dir, batch_size, config, x, y, context):
-        """Set up scalar CSV storage."""
+        """Prepare a CSV destination for scalar result nodes.
+
+        Parameters
+        ----------
+        output_dir : pathlib.Path
+            Directory in which scalars.csv is written.
+        batch_size : int
+            Number of samples buffered before flushing.
+        config : Config
+            Simulation settings; unused by this example.
+        x : ndarray
+            x coordinates in um; unused by this example.
+        y : ndarray
+            y coordinates in um; unused by this example.
+        context : dict
+            Extra result context; unused by this example.
+        """
         super().__init__(output_dir, batch_size)
         self.path = output_dir / "scalars.csv"
         self.columns = None
 
     def add_to_batch(self, t, nodes, **context):
-        """Keep only scalar nodes for the shared batch implementation."""
+        """Buffer saveable scalar nodes at one sample time.
+
+        Parameters
+        ----------
+        t : float
+            Sample time in ps.
+        nodes : iterable[ResultNode]
+            Result nodes; field nodes and unsaved nodes are skipped.
+        **context : object
+            Evaluation context passed through to the base storage class.
+        """
         scalars = [node for node in nodes if node.save and not node.is_field]
         super().add_to_batch(t, scalars, **context)
 
@@ -38,7 +64,15 @@ class ScalarCSVStorage(BaseStorage):
         self._clear_buffers()
 
     def write_static(self, name, field):
-        """Ignore static fields in this scalar-only format."""
+        """Ignore a static spatial result.
+
+        Parameters
+        ----------
+        name : str
+            Result field name.
+        field : ndarray
+            Static field of grid shape; unused by this scalar-only format.
+        """
 
     def finalize(self):
         """Flush the remaining rows."""

@@ -12,6 +12,27 @@ class RingLaser(AbstractLaser):
     """
 
     def __init__(self, laser_config, X, Y, precision="double"):
+        """Prepare a continuous Gaussian annular pump.
+
+        Parameters
+        ----------
+        laser_config : LaserParameters
+            Pump settings with positive extra["ring_radius"] and
+            sigma_space in um, and P0 in density per ps.
+        X : ndarray
+            x coordinates in um, shape (ny, nx).
+        Y : ndarray
+            y coordinates in um, shape (ny, nx).
+        precision : str, default "double"
+            "single" or "double" pump precision.
+
+        Raises
+        ------
+        KeyError
+            If extra["ring_radius"] is missing (propagated from the dict lookup).
+        ValueError
+            If ring_radius is nonpositive.
+        """
         super().__init__(laser_config, X, Y, precision)
         self.radius = float(laser_config.extra["ring_radius"])
         if self.radius <= 0.0:
