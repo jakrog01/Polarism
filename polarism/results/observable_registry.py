@@ -16,5 +16,15 @@ available_observables: Registry[ObservableFactory] = Registry("observable")
 
 
 def register_observable(name: str) -> Callable[[ObservableFactory], ObservableFactory]:
-    """Return a decorator that registers an observable factory under ``name``."""
+    """Return a decorator that registers an observable factory under ``name``.
+
+    Parameters
+    ----------
+    name : str
+        str; registry key or result name.
+
+    Returns
+    -------
+    callable
+        factory decorator registering the configured observable name."""
     return available_observables.register(name)

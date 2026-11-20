@@ -11,7 +11,20 @@ available_profiles: Registry[ProfileFactory] = Registry("profile")
 
 
 def register_profile(name: str, *, params: tuple[str, ...] = ()):
-    """Register a ``(grid, params, xp)`` function and its accepted spec keys."""
+    """Create a decorator for a spatial profile factory.
+
+    Parameters
+    ----------
+    name : str
+        Unique registry name used as profile.type.
+    params : tuple[str, ...], default ()
+        Extra accepted profile specification keys.
+
+    Returns
+    -------
+    callable
+        Decorator accepting and returning a grid/params/xp factory.
+    """
     def decorator(factory: ProfileFactory) -> ProfileFactory:
         factory.params = tuple(params)
         return available_profiles.register(name)(factory)

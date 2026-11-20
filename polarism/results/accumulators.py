@@ -11,7 +11,24 @@ from polarism.registry import Registry
 
 @dataclass(frozen=True)
 class AccumulatedResult:
-    """One finalized accumulated array and its axis metadata."""
+    """One finalized accumulated array and its axis metadata.
+
+    Attributes
+    ----------
+    name : str
+        Stable key used to select and save this observable.
+    value : array
+        Finalized observable values on the active array backend.
+    dims : tuple[str, ...]
+        Axis names in array order, including member and component when present.
+    units : str or None
+        Physical units used for saved values and plot labels.
+    label : str or None
+        Human-readable plot label; empty or None uses the result name.
+    wigner_corrected : bool
+        Whether vacuum half-quanta were subtracted from this estimate.
+    linear : bool
+        Whether sample-weighted averaging across sweep members is valid."""
     name: str
     value: object
     dims: tuple[str, ...]
@@ -25,16 +42,82 @@ available_accumulators: Registry[type] = Registry("accumulator")
 
 
 def register_accumulator(name: str):
-    """Register an accumulator class under a configuration name."""
+    """Register an accumulator class under a configuration name.
+
+    Parameters
+    ----------
+    name : str
+        str; registry key or result name.
+
+    Returns
+    -------
+    callable
+        class decorator registering the configured accumulator name."""
     return available_accumulators.register(name)
 
 
 class Accumulator:
-    """Base class for scheduled device-side accumulators."""
+    """Base class for scheduled device-side accumulators.
+
+    Attributes
+    ----------
+    parameter_keys : frozenset[str]
+        Accepted configuration keys for this accumulator.
+    controller : SimulationController
+        Owning simulation, including grid, state, and physics configuration.
+    xp : module
+        NumPy or CuPy backend used for all accumulation arrays.
+    samples : int
+        Number of sampled time points.
+    t_first : float or None
+        First sampled simulation time in ps.
+    t_last : float or None
+        Most recent sampled simulation time in ps.
+    start : float
+        First eligible sampling time in ps.
+    stop : float or None
+        Last eligible sampling time in ps, if bounded.
+    every : float or None
+        Requested sample interval in ps; None uses the run schedule.
+    ndim : int
+        Number of spatial dimensions, one or two.
+    dims : tuple[str, ...]
+        Axis names in array order, including member and component when present.
+    shape : tuple[int, ...]
+        Observable array shape, with optional member and component axes followed by spatial axes.
+    wigner_corrected : bool
+        Whether vacuum half-quanta were subtracted from this estimate.
+    cell : float
+        Spatial cell length or area in µm or µm².
+    cells : int
+        Number of spatial grid cells.
+    delta : array
+        Broadcast Wigner vacuum density correction in µm^-ndim.
+    strength : array
+        Broadcast dimensionless Wigner noise strength per grid cell."""
     name = ""
     parameter_keys: frozenset[str] = frozenset()
 
     def __init__(self, controller, *, start=0.0, stop=None, every=None, **params):
+        """Initialize public state and configure result processing.
+
+        Parameters
+        ----------
+        controller : SimulationController
+            simulation and grid configuration, state, and model.
+        start : float
+            first eligible sample time in ps; default 0.
+        stop : float or None
+            last eligible sample time in ps; None leaves it unbounded.
+        every : float or None
+            sampling interval in ps; None uses the run schedule.
+        params : mapping
+            additional accumulator options, rejected by the base class.
+
+        Raises
+        ------
+        ValueError
+            When the requested result is unavailable or its arguments are invalid."""
         if params:
             raise ValueError(f"Unknown {self.name} parameters: {sorted(params)}")
         self.controller = controller
@@ -67,7 +150,19 @@ class Accumulator:
         self.strength = self.delta * cell
 
     def update(self, state, t) -> None:
-        """Accumulate one sample using device operations only."""
+        """Accumulate one sample using device operations only.
+
+        Parameters
+        ----------
+        state : SimulationState
+            device field state at the sample time.
+        t : float
+            simulation time in ps.
+
+        Raises
+        ------
+        NotImplementedError
+            When the abstract operation has no implementation."""
         raise NotImplementedError
 
     def _sampled(self, t):
@@ -77,30 +172,66 @@ class Accumulator:
         self.samples += 1
 
     def state_dict(self) -> dict:
-        """Return raw array sums and common sampling metadata."""
+        """Return raw array sums and common sampling metadata.
+
+        Returns
+        -------
+        dict
+            sample metadata and device sums for checkpointing."""
         return {"samples": self.samples, "t_first": self.t_first, "t_last": self.t_last}
 
     def load_state_dict(self, values) -> None:
-        """Restore common sampling metadata."""
+        """Restore common sampling metadata.
+
+        Parameters
+        ----------
+        values : mapping
+            saved sample counts, times, and backend arrays."""
         self.samples = int(values["samples"])
         self.t_first = values["t_first"]
         self.t_last = values["t_last"]
 
     def results(self) -> list[AccumulatedResult]:
-        """Return normalized results after the run."""
+        """Return normalized results after the run.
+
+        Raises
+        ------
+        NotImplementedError
+            When the abstract operation has no implementation."""
         raise NotImplementedError
 
 
 @register_accumulator("momentum-distribution")
 class MomentumDistribution(Accumulator):
-    """Accumulate the per-mode particle number and first-order correlation."""
+    """Accumulate the per-mode particle number and first-order correlation.
+
+    Attributes
+    ----------
+    sum_k : array
+        Sum of squared unnormalized spatial FFT amplitudes at each mode."""
     name = "momentum-distribution"
 
     def __init__(self, controller, **params):
+        """Initialize public state and configure result processing.
+
+        Parameters
+        ----------
+        controller : SimulationController
+            simulation and grid configuration, state, and model.
+        params : mapping
+            additional accumulator options, rejected by the base class."""
         super().__init__(controller, **params)
         self.sum_k = self.xp.zeros(self.shape, dtype=self.xp.float64)
 
     def update(self, state, t) -> None:
+        """Add a scheduled field sample or refresh the live display.
+
+        Parameters
+        ----------
+        state : SimulationState
+            device field state at the sample time.
+        t : float
+            simulation time in ps."""
         axes = tuple(range(-self.ndim, 0))
         field_k = self.xp.fft.fftn(state.field, axes=axes)
         public = field_k if state.batched else field_k[0]
@@ -112,13 +243,31 @@ class MomentumDistribution(Accumulator):
         self._sampled(t)
 
     def state_dict(self):
+        """Capture sample counts and raw device sums for checkpointing.
+
+        Returns
+        -------
+        dict
+            sample metadata and device sums for checkpointing."""
         return {**super().state_dict(), "sum_k": self.sum_k}
 
     def load_state_dict(self, values):
+        """Restore sample metadata and accumulated backend arrays.
+
+        Parameters
+        ----------
+        values : mapping
+            saved sample counts, times, and backend arrays."""
         super().load_state_dict(values)
         self.sum_k = self.xp.asarray(values["sum_k"], dtype=self.xp.float64)
 
     def results(self):
+        """Finalize accumulated estimates with their normalization and units.
+
+        Returns
+        -------
+        list[AccumulatedResult]
+            finalized arrays and their axis and unit metadata."""
         axes = tuple(range(-self.ndim, 0))
         value = self.xp.fft.fftshift(self.sum_k * (self.cell / (self.cells * self.samples)), axes=axes)
         if self.wigner_corrected:
@@ -132,15 +281,38 @@ class MomentumDistribution(Accumulator):
 
 @register_accumulator("g2")
 class G2Accumulator(Accumulator):
-    """Accumulate normally ordered density moments and their ratio."""
+    """Accumulate normally ordered density moments and their ratio.
+
+    Attributes
+    ----------
+    sum_density : array
+        Sum of |ψ|² samples in µm^-ndim.
+    sum_density_squared : array
+        Sum of |ψ|⁴ samples in µm^(-2 ndim)."""
     name = "g2"
 
     def __init__(self, controller, **params):
+        """Initialize public state and configure result processing.
+
+        Parameters
+        ----------
+        controller : SimulationController
+            simulation and grid configuration, state, and model.
+        params : mapping
+            additional accumulator options, rejected by the base class."""
         super().__init__(controller, **params)
         self.sum_density = self.xp.zeros(self.shape, dtype=self.xp.float64)
         self.sum_density_squared = self.xp.zeros(self.shape, dtype=self.xp.float64)
 
     def update(self, state, t) -> None:
+        """Add a scheduled field sample or refresh the live display.
+
+        Parameters
+        ----------
+        state : SimulationState
+            device field state at the sample time.
+        t : float
+            simulation time in ps."""
         real = state.psi.real.astype(self.xp.float64)
         imag = state.psi.imag.astype(self.xp.float64)
         density = real * real + imag * imag
@@ -149,15 +321,33 @@ class G2Accumulator(Accumulator):
         self._sampled(t)
 
     def state_dict(self):
+        """Capture sample counts and raw device sums for checkpointing.
+
+        Returns
+        -------
+        dict
+            sample metadata and device sums for checkpointing."""
         return {**super().state_dict(), "sum_density": self.sum_density,
                 "sum_density_squared": self.sum_density_squared}
 
     def load_state_dict(self, values):
+        """Restore sample metadata and accumulated backend arrays.
+
+        Parameters
+        ----------
+        values : mapping
+            saved sample counts, times, and backend arrays."""
         super().load_state_dict(values)
         self.sum_density = self.xp.asarray(values["sum_density"], dtype=self.xp.float64)
         self.sum_density_squared = self.xp.asarray(values["sum_density_squared"], dtype=self.xp.float64)
 
     def results(self):
+        """Finalize accumulated estimates with their normalization and units.
+
+        Returns
+        -------
+        list[AccumulatedResult]
+            finalized arrays and their axis and unit metadata."""
         mean = self.sum_density / self.samples
         squared = self.sum_density_squared / self.samples
         if self.wigner_corrected:
@@ -173,11 +363,44 @@ class G2Accumulator(Accumulator):
 
 
 class Spectrum(Accumulator):
-    """Accumulate a time-resolved field cut using overlapping Hann windows."""
+    """Accumulate a time-resolved field cut using overlapping Hann windows.
+
+    Attributes
+    ----------
+    segment : int
+        Number of time samples per Hann-window FFT segment.
+    y : float or ndarray or None
+        Selected y-cut in µm, or y-grid coordinates for loaded results.
+    position : int
+        Next circular-buffer position or selected batch member position.
+    since_segment : int
+        Samples collected since the latest completed segment.
+    segments : int
+        Number of completed overlapping FFT segments.
+    row : int or None
+        Grid row nearest the requested y-cut, when applicable.
+    ring : array
+        Circular complex field history with time as the first axis.
+    psd_sum : array
+        Sum of windowed temporal FFT power with the energy axis before x or kx.
+    window : array
+        Broadcast periodic Hann weights along the segment time axis."""
     parameter_keys = frozenset({"segment", "y"})
     axis = ""
 
     def __init__(self, controller, *, segment=1024, y=0.0, **params):
+        """Initialize public state and configure result processing.
+
+        Parameters
+        ----------
+        controller : SimulationController
+            simulation and grid configuration, state, and model.
+        segment : int
+            samples per Hann-window FFT segment; default 1024.
+        y : array or None
+            y-grid coordinates in µm for two-dimensional runs.
+        params : mapping
+            additional accumulator options, rejected by the base class."""
         super().__init__(controller, **params)
         self.segment = segment
         self.y = y
@@ -195,6 +418,14 @@ class Spectrum(Accumulator):
         self.window = self.window.reshape((segment,) + (1,) * len(cut_shape))
 
     def update(self, state, t) -> None:
+        """Add a scheduled field sample or refresh the live display.
+
+        Parameters
+        ----------
+        state : SimulationState
+            device field state at the sample time.
+        t : float
+            simulation time in ps."""
         if self.axis == "k":
             line = state.field.sum(axis=-2) if self.ndim == 2 else state.field
             line = self.xp.fft.fft(line, axis=-1)
@@ -220,12 +451,24 @@ class Spectrum(Accumulator):
             self.since_segment = 0
 
     def state_dict(self):
+        """Capture sample counts and raw device sums for checkpointing.
+
+        Returns
+        -------
+        dict
+            sample metadata and device sums for checkpointing."""
         return {**super().state_dict(), "psd_sum": self.psd_sum, "ring": self.ring,
                 "position": self.xp.asarray([self.position]),
                 "since_segment": self.xp.asarray([self.since_segment]),
                 "segments": self.xp.asarray([self.segments])}
 
     def load_state_dict(self, values):
+        """Restore sample metadata and accumulated backend arrays.
+
+        Parameters
+        ----------
+        values : mapping
+            saved sample counts, times, and backend arrays."""
         super().load_state_dict(values)
         self.psd_sum = self.xp.asarray(values["psd_sum"], dtype=self.xp.float64)
         self.ring = self.xp.asarray(values["ring"], dtype=self.ring.dtype)
@@ -234,6 +477,12 @@ class Spectrum(Accumulator):
         self.segments = int(values["segments"][0])
 
     def results(self):
+        """Finalize accumulated estimates with their normalization and units.
+
+        Returns
+        -------
+        list[AccumulatedResult]
+            finalized arrays and their axis and unit metadata."""
         if not self.segments:
             warnings.warn(f"{self.name} has no completed segments; no spectrum emitted", UserWarning, stacklevel=2)
             return []

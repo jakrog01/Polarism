@@ -24,6 +24,22 @@ def autotune_batch_size(limit, timer, *, max_steps=16384, initial_steps=8):
     """Choose the measured maximum throughput, stopping after two drops.
 
     ``timer(batch_size, steps)`` warms and times that number of steps.
+
+    Parameters
+    ----------
+    limit : int
+        Maximum candidate batch size, in members.
+    timer : callable
+        Callback timer(batch_size, steps) returning elapsed seconds after warmup.
+    max_steps : int
+        Maximum timed solver steps per candidate; default 16384.
+    initial_steps : int
+        Initial timed solver steps per candidate; default 8.
+
+    Returns
+    -------
+    int
+        Measured best batch size, in members.
     """
     choices = [1]
     while choices[-1] * 2 <= limit:
@@ -80,14 +96,16 @@ def _array_bytes(obj):
 
 
 def _json_value(value):
-    """Convert NumPy scalars while preserving the manifest's numeric values."""
+    """Convert NumPy scalars while preserving the manifest's numeric values.
+    """
     if hasattr(value, "item"):
         return value.item()
     raise TypeError(f"Sweep value {value!r} cannot be encoded as JSON")
 
 
 def _config_signature(cfg):
-    """Capture settings that determine stored simulation frames."""
+    """Capture settings that determine stored simulation frames.
+    """
     data = asdict(cfg)
     relevant = {name: data[name] for name in ("grid", "solver", "reservoir", "physics",
                                               "terms", "initial_condition", "laser", "potential", "drive",
@@ -102,9 +120,40 @@ class Sweep:
     ``lasers[1].extra.name`` with zero-based indices into the laser YAML file.
     ``run`` returns saved sweep results when output is enabled, otherwise a
     list of dictionaries with final ``psi`` and ``reservoir`` arrays.
+
+
+    Attributes
+    ----------
+    cfg : Config
+        Current run configuration.
+    mode : str
+        Combination rule, 'product' or 'zip'.
+    members : list[dict]
+        Ordered override mapping for each sweep member.
+    groups : list[dict]
+        Members grouped by overrides that cannot vary within a batch.
+    run_directory : pathlib.Path or None
+        Output directory assigned when run starts.
     """
 
     def __init__(self, cfg, parameters, mode="product"):
+        """Build ordered members and partition overrides by batchability.
+
+        Parameters
+        ----------
+        cfg : Config
+            Base configuration copied for each member; field values carry their declared physical units.
+        parameters : dict[str, sequence]
+            Dotted sweep paths mapped to nonempty sequences of values in each configuration field’s native units.
+        mode : str
+            Sweep combination rule, 'product' or 'zip'; default 'product'.
+
+        Raises
+        ------
+    ValueError
+        Raised for an unknown override path, invalid mode, empty parameter
+        sequence, unequal zip lengths, or a view member outside the sweep.
+        """
         load_plugins()
         self._requested_cfg = cfg
         if mode not in {"product", "zip"}:
@@ -213,7 +262,27 @@ class Sweep:
         return choice
 
     def run(self, resume: str | Path | None = None):
-        """Execute batches, optionally resuming a sweep directory."""
+        """Execute batches, optionally resuming a sweep directory.
+
+        Parameters
+        ----------
+        resume : str or pathlib.Path or None
+            Existing sweep directory to resume; None starts a new sweep or uses checkpoint.resume_from.
+
+        Returns
+        -------
+    SweepResults or list[dict[str, object]] or None
+        Saved sweep reader when output is enabled. Otherwise one dict per
+        member contains final ``psi`` and ``reservoir`` arrays with spatial
+        shape ``(ny, nx)`` or ``(nx,)`` and optional component axes. Returns
+        None after a requested stop.
+
+        Raises
+        ------
+    ValueError
+        Raised when output has no storage format, or when the requested
+        resume manifest differs in sweep parameters or simulation settings.
+        """
         from polarism import __version__
 
         checkpoint = self.cfg.checkpoint

@@ -15,6 +15,22 @@ def load_plugins(root: str | Path | None = None) -> list[str]:
     Plugin modules register their components with the usual registry
     decorators (``register_laser``, ``register_potential``, ...) on import.
     ``root`` defaults to the current working directory.
+
+    Parameters
+    ----------
+    root : str or pathlib.Path or None
+        Directory containing ``polarism_plugins``; None uses the current
+        working directory.
+
+    Returns
+    -------
+    list[str]
+        Imported dotted module names in sorted path order.
+
+    Raises
+    ------
+    RuntimeError
+        Raised when a plugin declares an incompatible ``POLARISM_PLUGIN_API``.
     """
     root = Path.cwd() if root is None else Path(root)
     root = root.resolve()

@@ -11,13 +11,49 @@ from polarism.initial_condition.initial_condition_registry import register_initi
 
 @register_initial_condition("zero")
 def zero(grid, cfg, xp, cdtype):
-    """Return an all-zero field."""
+    """Construct a zero condensate field on the mesh.
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Spatial mesh with shape (nx,) or (ny, nx).
+    cfg : InitialConditionParameters
+        Initial-condition settings; no values are used here.
+    xp : module
+        NumPy or CuPy backend.
+    cdtype : dtype
+        Requested complex output dtype.
+
+    Returns
+    -------
+    ndarray
+        Zero complex field of grid.shape, in sqrt(1/um^2).
+    """
     return xp.zeros(grid.shape, dtype=cdtype)
 
 
 @register_initial_condition("plane-wave")
 def plane_wave(grid, cfg, xp, cdtype):
-    """Return ``amplitude * exp(i (kx x + ky y))``; 1D grids use ``kx`` only."""
+    """Create a uniform-amplitude field with linear phase.
+
+    The phase is kx*x + ky*y in 2D and kx*x in 1D.
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Mesh coordinates in um, shape (nx,) or (ny, nx).
+    cfg : InitialConditionParameters
+        amplitude in sqrt(1/um^2), kx and ky in 1/um.
+    xp : module
+        NumPy or CuPy backend.
+    cdtype : dtype
+        Requested complex dtype; this factory does not cast to it.
+
+    Returns
+    -------
+    ndarray
+        Complex field of grid.shape in sqrt(1/um^2).
+    """
     phase = cfg.kx * grid.X
     if grid.ndim == 2:
         phase = phase + cfg.ky * grid.Y
@@ -26,7 +62,28 @@ def plane_wave(grid, cfg, xp, cdtype):
 
 @register_initial_condition("vortex")
 def vortex(grid, cfg, xp, cdtype):
-    """Return ``amplitude * tanh(r / core_width) * exp(i charge theta)`` about (x0, y0)."""
+    """Create a vortex with a hyperbolic-tangent core.
+
+    The field is amplitude*tanh(r/core_width)*exp(i*charge*theta),
+    centered at (x0, y0).
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Two-dimensional mesh coordinates in um, shape (ny, nx).
+    cfg : InitialConditionParameters
+        Center x0/y0 and core_width in um, integer charge, and amplitude
+        in sqrt(1/um^2).
+    xp : module
+        NumPy or CuPy backend.
+    cdtype : dtype
+        Requested complex dtype; this factory does not cast to it.
+
+    Returns
+    -------
+    ndarray
+        Complex vortex field of shape (ny, nx) in sqrt(1/um^2).
+    """
     dx = grid.X - cfg.x0
     dy = grid.Y - cfg.y0
     radius = xp.hypot(dx, dy)
@@ -59,7 +116,32 @@ def _read_hdf5(path: Path, frame: int):
 
 @register_initial_condition("file")
 def from_file(grid, cfg, xp, cdtype):
-    """Load a field from a ``.npy`` array, a results ``.h5`` file or a checkpoint v2."""
+    """Load an existing condensate field without interpolation.
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Target mesh of shape (nx,) or (ny, nx).
+    cfg : InitialConditionParameters
+        path to a .npy, .h5, or .hdf5 field and frame index for results.
+    xp : module
+        NumPy or CuPy destination backend.
+    cdtype : dtype
+        Destination complex dtype.
+
+    Returns
+    -------
+    ndarray
+        Complex field of grid.shape or (2, *grid.shape), in sqrt(1/um^2).
+
+    Raises
+    ------
+    FileNotFoundError
+        If the configured path does not exist.
+    ValueError
+        If the suffix or shape is unsupported; HDF5 content and frame
+        validation errors from the reader propagate.
+    """
     path = Path(cfg.path)
     if not path.is_file():
         raise FileNotFoundError(f"initial_condition.path {str(path)!r} does not exist")

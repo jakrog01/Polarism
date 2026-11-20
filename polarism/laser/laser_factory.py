@@ -25,7 +25,32 @@ class LaserFactory:
         precision: str = "double",
         grid=None,
     ) -> list[AbstractLaser]:
-        """Create one or more lasers from the config."""
+        """Create one or more lasers from the config.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        laser_config : LaserParameters
+            Laser profile, amplitude, width, delay in ps, and power_definition.
+        X : numpy.ndarray or cupy.ndarray
+            X coordinates in um, shape (nx,) or (ny, nx).
+        Y : numpy.ndarray or cupy.ndarray
+            Y coordinates in um; shape matches X, with zeros allowed in 1D.
+        precision : str
+            Floating precision, single or double.
+        grid : object
+            Simulation grid with spatial axes (nx,) or (ny, nx), coordinates in um.
+
+        Returns
+        -------
+        list[AbstractLaser]
+            Configured laser objects.
+
+        Raises
+        ------
+        ValueError
+            If multiple mode has no file or an entry type is invalid."""
         if laser_config.mode == "multiple":
             if laser_config.config_file is None:
                 raise ValueError(

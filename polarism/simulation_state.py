@@ -18,7 +18,28 @@ if TYPE_CHECKING:
 
 
 class SimulationState:
-    """Store canonical fields and expose scalar public wavefunction views."""
+    """Store canonical fields and expose public wavefunction views.
+
+    Attributes
+    ----------
+    t : float
+        Current simulation time in ps.
+    t0 : float
+        Time origin in ps, initially zero.
+    step : int
+        Number of completed time steps, initially zero.
+    batch_size : int
+        Number of members, initially one unless requested.
+    components : int
+        Number of circular polarization channels, 1 or 2.
+    batched : bool
+        Whether callers explicitly requested a batch axis.
+    field : ndarray
+        Real-space field, shape (batch, component, nx) or
+        (batch, component, ny, nx), in sqrt(1/um^2).
+    field_k : ndarray or None
+        Spectral cache with the same canonical shape, or None.
+    """
     _field: Union[np.ndarray, cp.ndarray] | None
     _field_k: Union[np.ndarray, cp.ndarray] | None
     t: float
@@ -38,9 +59,34 @@ class SimulationState:
         initial_condition: InitialConditionParameters | None = None,
         components: int = 1,
     ):
-        """Initialize each member from a seeded spatial field.
+        """Create seeded noise and optionally add a deterministic field.
 
-        A non-``zero`` *initial_condition* is added to the noise field.
+        Parameters
+        ----------
+        grid : SimulationGrid
+            Spatial mesh, shape (nx,) or (ny, nx), spacing in um.
+        eps : float, default 1e-3
+            Initial noise amplitude in field units, sqrt(1/um^2).
+        precision : str, default "double"
+            "single" or "double" floating precision.
+        mode : str, default "complex_gaussian_zero_mean"
+            Initial noise mode accepted by make_initial_psi.
+        k_cutoff_um : float or None, default None
+            Wave-number cutoff in 1/um for filtered noise.
+        seed : int or None, default None
+            Random generator seed.
+        batch_size : int or None, default None
+            Explicit positive batch length; None exposes an unbatched view.
+        initial_condition : InitialConditionParameters or None, default None
+            Deterministic field added to each noise realization.
+        components : int, default 1
+            One scalar or two spinor components.
+
+        Raises
+        ------
+        ValueError
+            If batch size or component count is invalid or a scalar state
+            receives a two-component deterministic field.
         """
         if batch_size is not None and (
             isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1
@@ -91,7 +137,19 @@ class SimulationState:
 
     @property
     def field(self) -> Union[np.ndarray, cp.ndarray]:
-        """Return the canonical real-space field, materializing it if needed."""
+        """Access the canonical real-space field, using inverse FFT if needed.
+
+        Returns
+        -------
+        ndarray
+            Complex field of shape (batch, component, nx) or
+            (batch, component, ny, nx), in sqrt(1/um^2).
+
+        Raises
+        ------
+        ValueError
+            If neither a real-space field nor a spectral cache is available.
+        """
         if self._field is None:
             self.materialize_psi(compute_engine.xp)
         if self._field is None:
@@ -100,6 +158,18 @@ class SimulationState:
 
     @field.setter
     def field(self, value: Union[np.ndarray, cp.ndarray] | None) -> None:
+        """Replace the canonical real-space field and clear spectral cache.
+
+        Parameters
+        ----------
+        value : ndarray or None
+            Complex field of canonical shape in sqrt(1/um^2), or None.
+
+        Raises
+        ------
+        ValueError
+            If an array has the wrong canonical shape.
+        """
         if value is not None and value.shape != self._canonical_shape:
             raise ValueError(f"field shape must be {self._canonical_shape}, got {value.shape}")
         self._field = value
@@ -107,11 +177,30 @@ class SimulationState:
 
     @property
     def field_k(self) -> Union[np.ndarray, cp.ndarray] | None:
-        """Return the cached canonical spectral field."""
+        """Access the canonical Fourier-space cache.
+
+        Returns
+        -------
+        ndarray or None
+            Complex cache of canonical shape, with x and optional y
+            transformed axes, or None when absent.
+        """
         return self._field_k
 
     @field_k.setter
     def field_k(self, value: Union[np.ndarray, cp.ndarray] | None) -> None:
+        """Set the canonical Fourier-space cache.
+
+        Parameters
+        ----------
+        value : ndarray or None
+            Complex spectral field of canonical shape, or None.
+
+        Raises
+        ------
+        ValueError
+            If an array has the wrong canonical shape.
+        """
         if value is not None and value.shape != self._canonical_shape:
             raise ValueError(f"field_k shape must be {self._canonical_shape}, got {value.shape}")
         self._field_k = value
@@ -130,7 +219,14 @@ class SimulationState:
 
     @property
     def psi(self) -> Union[np.ndarray, cp.ndarray]:
-        """Return a public-shape view of the real-space wavefunction."""
+        """Access the real-space wavefunction without singleton axes.
+
+        Returns
+        -------
+        ndarray
+            Complex field in sqrt(1/um^2), shape (nx,), (ny, nx),
+            (component, ny, nx), or corresponding batch-prefixed form.
+        """
         field = self.field
         if self.components == 2:
             return field if self.batched else field[0]
@@ -138,20 +234,57 @@ class SimulationState:
 
     @property
     def psi_plus(self):
-        """Return the σ+ circular component."""
+        """Access the positive circular polarization.
+
+        Returns
+        -------
+        ndarray
+            Complex field of shape (nx,), (ny, nx), or batch-prefixed
+            equivalent, in sqrt(1/um^2).
+
+        Raises
+        ------
+        AttributeError
+            If the state has only one component.
+        """
         if self.components != 2:
             raise AttributeError("psi_plus requires a spinor state")
         return self.psi[:, 0] if self.batched else self.psi[0]
 
     @property
     def psi_minus(self):
-        """Return the σ− circular component."""
+        """Access the negative circular polarization.
+
+        Returns
+        -------
+        ndarray
+            Complex field of shape (nx,), (ny, nx), or batch-prefixed
+            equivalent, in sqrt(1/um^2).
+
+        Raises
+        ------
+        AttributeError
+            If the state has only one component.
+        """
         if self.components != 2:
             raise AttributeError("psi_minus requires a spinor state")
         return self.psi[:, 1] if self.batched else self.psi[1]
 
     @psi.setter
     def psi(self, value: Union[np.ndarray, cp.ndarray] | None) -> None:
+        """Replace the public-shape real-space field.
+
+        Parameters
+        ----------
+        value : ndarray or None
+            Complex field in sqrt(1/um^2) with the public shape, or None
+            to clear the real-space field.
+
+        Raises
+        ------
+        ValueError
+            If an array has the wrong public shape.
+        """
         if value is None:
             self.field = None
             return
@@ -161,7 +294,14 @@ class SimulationState:
 
     @property
     def psi_k(self) -> Union[np.ndarray, cp.ndarray] | None:
-        """Return a public-shape view of the cached spectral field."""
+        """Access the cached Fourier field without singleton axes.
+
+        Returns
+        -------
+        ndarray or None
+            Complex spectral field with the public spatial, spin, and batch
+            axes, or None when no cache exists.
+        """
         field_k = self.field_k
         if field_k is None:
             return None
@@ -171,6 +311,18 @@ class SimulationState:
 
     @psi_k.setter
     def psi_k(self, value: Union[np.ndarray, cp.ndarray] | None) -> None:
+        """Replace the public-shape Fourier cache.
+
+        Parameters
+        ----------
+        value : ndarray or None
+            Complex spectral field with the public shape, or None.
+
+        Raises
+        ------
+        ValueError
+            If an array has the wrong public shape.
+        """
         if value is None:
             self.field_k = None
             return
@@ -179,7 +331,18 @@ class SimulationState:
         self.field_k = value.reshape(self._canonical_shape)
 
     def materialize_psi(self, xp) -> None:
-        """Materialize the canonical real-space field from its spectral cache."""
+        """Inverse-transform the spectral cache when real-space data is absent.
+
+        Parameters
+        ----------
+        xp : module
+            NumPy or CuPy backend providing fft.ifft and fft.ifft2.
+
+        Raises
+        ------
+        ValueError
+            If both real-space field and spectral cache are absent.
+        """
         if self._field is None:
             if self._field_k is None:
                 raise ValueError("Cannot materialize psi without psi_k")
@@ -192,5 +355,11 @@ class SimulationState:
         self.field_k = None
 
     def get_simulation_state(self) -> tuple[Union[np.ndarray, cp.ndarray], float]:
-        """Return the public wavefunction and current time."""
+        """Expose the current field and time to legacy callers.
+
+        Returns
+        -------
+        tuple[ndarray, float]
+            Public-shape complex field in sqrt(1/um^2) and time in ps.
+        """
         return self.psi, self.t

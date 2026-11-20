@@ -40,6 +40,28 @@ _QDOUBLE_RHS_KERNELS: dict[tuple[str, int], object] = {}
 
 @register_reservoir("quadratic-double")
 class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
+    """Evolve quadratic transfer from inactive to active density.
+
+    State order is (nR, nI). The rates are dnR/dt = kappa*nI^2 -
+    gamma_R*nR - R*nR*|psi|^2 + reservoir_diffusion_R*Laplacian(nR)
+    and dnI/dt = Pxy - kappa*nI^2 - gamma_I*nI
+    + reservoir_diffusion_I*Laplacian(nI).
+
+    Attributes
+    ----------
+    nR, nI : numpy.ndarray or cupy.ndarray
+        Active and inactive densities, each (batch, component, *grid.shape).
+    R, gamma_R, gamma_I : float or array_like
+        Scattering and decay rates in 1/ps.
+    kappa : float or array_like
+        Quadratic transfer coefficient for kappa*nI^2.
+    reservoir_diffusion_R, reservoir_diffusion_I : float or array_like
+        Diffusion coefficients in um^2/ps.
+    dx, dy : float
+        Grid spacing in um; dy is absent for a 1D grid.
+    grid_type : str
+        Periodic or closed-interval boundary convention.
+    """
     state_names = ("nR", "nI")
     """Two-reservoir model with quadratic inactive→active transfer."""
 
@@ -64,7 +86,22 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
         precision: str = "double",
         batch_physics=None,
     ) -> None:
-        """Set up the quadratic double reservoir."""
+        """Set up the quadratic double reservoir.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        reservoir_config : ReservoirParameters
+            Reservoir type, component count, and result settings.
+        physics : PhysicsConstants
+            Physical rates in 1/ps and diffusion coefficients in um^2/ps.
+        grid : SimulationGrid
+            Simulation grid with spatial axes (nx,) or (ny, nx), coordinates in um.
+        precision : str
+            Floating precision, single or double.
+        batch_physics : object
+            Optional member-specific physical parameters."""
         self.xp = compute_engine.xp
         self.config = reservoir_config
         self.components = getattr(reservoir_config, "components", None) or (2 if getattr(physics, "spin", "scalar") == "spinor" else 1)
@@ -85,7 +122,19 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
         self.nI = self.xp.zeros((1, self.components, *grid.shape), dtype=rdtype)
 
     def reset(self, batch_size: int | None = None) -> None:
-        """Reset zero density fields, optionally with a leading batch axis."""
+        """Reset zero density fields, optionally with a leading batch axis.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        batch_size : int | None
+            Positive batch count, or None for one unbatched state.
+
+        Raises
+        ------
+        ValueError
+            If batch_size is invalid."""
         if batch_size is not None and (isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1):
             raise ValueError("batch_size must be a positive integer")
         self._batched = batch_size is not None
@@ -96,7 +145,14 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
     def get_state(
         self,
     ) -> tuple[Union["np.ndarray", "cp.ndarray"], Union["np.ndarray", "cp.ndarray"]]:
-        """Return the current reservoir state as ``(nR, nI)``."""
+        """Return the current reservoir state as ``(nR, nI)``.
+
+        Uses the configured model and grid state.
+
+        Returns
+        -------
+        tuple[array_like, ...]
+            State fields in model order, each (batch, component, *grid.shape)."""
         return (self.nR, self.nI)
 
     def set_state(
@@ -105,7 +161,18 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
             Union["np.ndarray", "cp.ndarray"], Union["np.ndarray", "cp.ndarray"]
         ],
     ) -> None:
-        """Set the reservoir state from ``(nR, nI)``."""
+        """Set the reservoir state from ``(nR, nI)``.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+           Union["np.ndarray"
+        state : tuple[array_like, ...]
+            State tuple in model order; each field is (batch, component, *grid.shape).
+        "cp.ndarray"]
+        ] : object
+            Model parameter used by this operation; see its configuration for units."""
         self._check_state_shape(state, self.nR.shape)
         self.nR = self.xp.maximum(state[0], 0).astype(self.nR.dtype, copy=False)
         self.nI = self.xp.maximum(state[1], 0).astype(self.nI.dtype, copy=False)
@@ -116,7 +183,21 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
             Union["np.ndarray", "cp.ndarray"], Union["np.ndarray", "cp.ndarray"]
         ],
     ) -> Union["np.ndarray", "cp.ndarray"]:
-        """Return the active reservoir density ``nR``."""
+        """Return the active reservoir density ``nR``.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+           Union["np.ndarray"
+        state : tuple[array_like, ...]
+            State tuple in model order; each field is (batch, component, *grid.shape).
+       ] : object
+
+        Returns
+        -------
+        array_like or int
+            Active state field in canonical shape, or zero."""
         return state[0]
 
     def get_inactive_density(
@@ -125,7 +206,21 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
             Union["np.ndarray", "cp.ndarray"], Union["np.ndarray", "cp.ndarray"]
         ],
     ) -> Union["np.ndarray", "cp.ndarray"]:
-        """Return the inactive reservoir density ``nI``."""
+        """Return the inactive reservoir density ``nI``.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+           Union["np.ndarray"
+        state : tuple[array_like, ...]
+            State tuple in model order; each field is (batch, component, *grid.shape).
+       ] : object
+
+        Returns
+        -------
+        array_like or int
+            Inactive state field in canonical shape, or zero."""
         return state[1]
 
     def get_derivatives(
@@ -139,7 +234,34 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
     ) -> tuple[
         Union["np.ndarray", "cp.ndarray"], Union["np.ndarray", "cp.ndarray"]
     ]:
-        """Return time derivatives ``(dnR, dnI)``."""
+        """Return time derivatives ``(dnR, dnI)``.
+
+        State order is (nR, nI). dnR/dt = kappa*nI^2 - gamma_R*nR - R*nR*|psi|^2 + reservoir_diffusion_R*Laplacian(nR); dnI/dt = Pxy - kappa*nI^2 - gamma_I*nI + reservoir_diffusion_I*Laplacian(nI).
+
+        Parameters
+        ----------
+        psi : numpy.ndarray or cupy.ndarray
+            Complex field shaped (batch, component, nx) or (batch, component, ny, nx).
+        Pxy : numpy.ndarray or cupy.ndarray
+            Pump rate field broadcastable to reservoir state shape.
+           Union["np.ndarray"
+        state : tuple[array_like, ...]
+            State tuple in model order; each field is (batch, component, *grid.shape).
+       ] : object
+        rho : numpy.ndarray or cupy.ndarray
+            Optional condensate density |psi|^2 shaped like psi.
+
+        Returns
+        -------
+        tuple[array_like, ...]
+            State time derivatives in model order, in density/ps.
+
+        Raises
+        ------
+        TypeError
+            If a CuPy kernel receives mismatched density dtype.
+        ValueError
+            If pump or state trailing grid shape disagrees."""
         self.batch_physics.check(psi, self.components)
         self._check_state_shape(state, psi.shape)
         nR, nI = state
@@ -218,7 +340,20 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
         psi: Union["np.ndarray", "cp.ndarray"],
         Pxy: Union["np.ndarray", "cp.ndarray"],
     ) -> None:
-        """Advance the reservoir by one time step with midpoint RK2."""
+        """Advance the reservoir by one time step with midpoint RK2.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        dt : float
+            Solver step duration in ps.
+        psi : numpy.ndarray or cupy.ndarray
+            Complex field shaped (batch, component, nx) or (batch, component, ny, nx).
+        Pxy : numpy.ndarray or cupy.ndarray
+            Pump rate field broadcastable to reservoir state shape.
+        "cp.ndarray"] : object
+            Model parameter used by this operation; see its configuration for units."""
         s0 = self.get_state()
         k1 = self.get_derivatives(psi, Pxy, s0)
         s_mid = (s0[0] + 0.5 * dt * k1[0], s0[1] + 0.5 * dt * k1[1])
@@ -226,17 +361,38 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
         self.set_state((s0[0] + dt * k2[0], s0[1] + dt * k2[1]))
 
     def get_reservoir_density(self) -> Union["np.ndarray", "cp.ndarray"]:
-        """Return the active reservoir density ``nR``."""
+        """Return the active reservoir density ``nR``.
+
+        Uses the configured model and grid state.
+
+        Returns
+        -------
+        array_like or int
+            Active density in public scalar/spinor shape, or zero."""
         return self._public_density(self.nR)
 
     def get_reservoir_densities(
         self,
     ) -> tuple[Union["np.ndarray", "cp.ndarray"], Union["np.ndarray", "cp.ndarray"]]:
-        """Return ``(nR, nI)``."""
+        """Return ``(nR, nI)``.
+
+        Uses the configured model and grid state.
+
+        Returns
+        -------
+        tuple[array_like, array_like]
+            Public density fields in state order."""
         return self._public_density(self.nR), self._public_density(self.nI)
 
     def make_result_nodes(self) -> list[ResultNode]:
-        """Build result nodes exposed by this reservoir."""
+        """Build result nodes exposed by this reservoir.
+
+        Uses the configured model and grid state.
+
+        Returns
+        -------
+        list[ResultNode]
+            Result descriptors, empty when disabled."""
         nodes: list[ResultNode] = []
         if self.config.expose_results:
             nodes.append(

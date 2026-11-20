@@ -52,7 +52,22 @@ def _validate_time_multiple(name: str, value: float, dt: float) -> int:
 
 
 def validate_config(cfg: Config) -> None:
-    """Raise ConfigValidationError for invalid values; warn for instability risk."""
+    """Check configuration constraints and warn about explicit-step instability.
+
+    This includes shape, option, rate, and interval constraints and an
+    RK4 stability estimate for kinetic and diffusion terms.
+
+    Parameters
+    ----------
+    cfg : Config
+        Complete simulation configuration; times are in ps, lengths in um,
+        energies in meV, and rates in 1/ps.
+
+    Raises
+    ------
+    ConfigValidationError
+        If a section contains an invalid value or incompatible options.
+    """
     _validate_grid(cfg)
     _validate_physics(cfg)
     _validate_terms(cfg)

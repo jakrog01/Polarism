@@ -15,9 +15,47 @@ _FLOAT_FIELDS = frozenset(
 
 
 class BatchPhysics:
-    """Hold one-dimensional host values and broadcast backend values."""
+    """Hold per-member physics values for a batch.
+
+    Attributes
+    ----------
+    host : dict[str, numpy.ndarray]
+        Named finite host arrays, each of shape (batch,).
+    size : int or None
+        Batch length, or None if no coefficient varies.
+    physics : PhysicsConstants
+        Scalar fallback coefficients.
+    xp : module
+        NumPy or CuPy array backend.
+    ndim : int
+        Number of spatial axes.
+    arrays : dict[str, ndarray]
+        Backend arrays of shape (batch, 1, 1[, 1]) for broadcasting.
+    """
 
     def __init__(self, physics, values, xp, precision="double", ndim=2):
+        """Validate and broadcast per-member coefficients.
+
+        Parameters
+        ----------
+        physics : PhysicsConstants
+            Scalar fallback model constants with each field's physical units.
+        values : dict[str, array_like] or BatchPhysics
+            Float physics fields mapped to finite nonempty arrays of shape
+            (batch,), in the same units as their scalar counterparts.
+        xp : module
+            NumPy or CuPy backend.
+        precision : str, default "double"
+            "single" selects float32; other values select float64.
+        ndim : int, default 2
+            Spatial dimension used for broadcast singleton axes.
+
+        Raises
+        ------
+        ValueError
+            If a field is unknown, non-float, nonfinite, empty, or has a
+            different batch length.
+        """
         if isinstance(values, BatchPhysics):
             self.host = values.host
             self.size = values.size
@@ -46,15 +84,52 @@ class BatchPhysics:
                        for name, value in self.host.items()}
 
     def get(self, name):
-        """Return a broadcast array if the field varies, otherwise the scalar."""
+        """Select a batched coefficient or its scalar fallback.
+
+        Parameters
+        ----------
+        name : str
+            Physics field name.
+
+        Returns
+        -------
+        ndarray or float
+            Backend array of shape (batch, 1, 1[, 1]) or scalar, in the
+            field's physical units; absent fields default to zero.
+        """
         return self.arrays.get(name, getattr(self.physics, name, 0.0))
 
     def any_nonzero(self, name):
-        """Check whether an optional term is active in any member."""
+        """Check whether a coefficient contributes for any member.
+
+        Parameters
+        ----------
+        name : str
+            Physics field name to inspect.
+
+        Returns
+        -------
+        bool
+            True if any batch value or scalar fallback is nonzero.
+        """
         return bool(np.any(self.host[name])) if name in self.host else getattr(self.physics, name, 0.0) != 0.0
 
     def check(self, field, components=1):
-        """Require a canonical scalar field with the matching batch axis."""
+        """Validate a field against the coefficient batch.
+
+        Parameters
+        ----------
+        field : ndarray
+            Field of shape (batch, component, nx) in 1D or
+            (batch, component, ny, nx) in 2D.
+        components : int, default 1
+            Required number of field components.
+
+        Raises
+        ------
+        ValueError
+            If field rank, component count, or batch length differs.
+        """
         if field.ndim != self.ndim + 2 or field.shape[1] != components:
             raise ValueError(f"batch_physics requires canonical field shape; got {field.shape}")
         if self.size is None:

@@ -12,7 +12,17 @@ from polarism.plugins import load_plugins
 
 
 def main() -> None:
-    """Run one simulation from command-line configuration options."""
+    """Run a single simulation or YAML-defined sweep from CLI options.
+
+    ``--config`` selects the base YAML configuration; ``--sweep`` selects
+    sweep parameters and optional sweep settings.
+
+    Raises
+    ------
+    ValueError
+        Raised when a path is missing after ``--config`` or ``--sweep``, or
+        when sweep YAML lacks required mappings or names an unknown setting.
+    """
     load_plugins()
     args = sys.argv[1:]
     sweep_path = None

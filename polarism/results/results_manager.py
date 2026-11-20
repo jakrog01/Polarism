@@ -9,30 +9,49 @@ from polarism.results.visitors.result_visitor import ResultVisitor
 class ResultsManager:
     """Send result nodes to each registered visitor.
 
-    Visitors that declare ``data_location = "device"`` receive backend-native
-    arrays without a CPU conversion.  Each node is computed at most once per
-    :meth:`step` call regardless of how many visitors request it.
+        Visitors that declare ``data_location = "device"`` receive backend-native
+        arrays without a CPU conversion.  Each node is computed at most once per
+        :meth:`step` call regardless of how many visitors request it.
 
-    When a node is only requested by device visitors, the scalar reduction
-    (``reduce_dim_fn``) is skipped so GPU stream synchronisation is avoided.
-    Nodes also needed by CPU visitors always compute both field and reduction.
+        When a node is only requested by device visitors, the scalar reduction
+        (``reduce_dim_fn``) is skipped so GPU stream synchronisation is avoided.
+        Nodes also needed by CPU visitors always compute both field and reduction.
 
-    Visitor exceptions are isolated: a visitor that raises is disabled for the
-    rest of the run so that it cannot abort the simulation loop.  Visitors that
-    expose an ``abort(exc)`` method have it called before being disabled.
-    """
+        Visitor exceptions are isolated: a visitor that raises is disabled for the
+        rest of the run so that it cannot abort the simulation loop.  Visitors that
+        expose an ``abort(exc)`` method have it called before being disabled.
+
+    Attributes
+    ----------
+    nodes : list[ResultNode]
+        Registered observable descriptors dispatched to visitors.
+    visitors : list[ResultVisitor]
+        Consumers registered for result dispatch."""
 
     def __init__(self):
+        """Initialize public state and configure result processing."""
         self.nodes: list[ResultNode] = []
         self.visitors: list[ResultVisitor] = []
         self._disabled_visitor_ids: set[int] = set()
 
     def add_visitor(self, visitor: ResultVisitor) -> None:
-        """Register a result visitor."""
+        """Register a result visitor.
+
+        Parameters
+        ----------
+        visitor : ResultVisitor
+            ResultVisitor; consumer of saved or live result values."""
         self.visitors.append(visitor)
 
     def step(self, t: float, **context) -> None:
-        """Compute needed nodes once and dispatch to all visitors."""
+        """Compute needed nodes once and dispatch to all visitors.
+
+        Parameters
+        ----------
+        t : float
+            float; simulation time in ps.
+        context : mapping
+            simulation context passed to the observable, including state and grid when needed."""
         active = [v for v in self.visitors if id(v) not in self._disabled_visitor_ids]
 
         needed_device: set[str] = set()

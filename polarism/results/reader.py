@@ -33,10 +33,63 @@ class _LazyDatasets(Mapping):
 
 
 class Results:
-    """Saved arrays and metadata, with an optional open HDF5 handle."""
+    """Saved arrays and metadata, with an optional open HDF5 handle.
+
+    Attributes
+    ----------
+    time : ndarray
+        Saved frame times in ps, shape (frame,).
+    fields : mapping
+        Named field arrays or lazy datasets; frames precede spatial axes.
+    scalars : mapping
+        Named scalar traces or lazy datasets, indexed by frame.
+    scalar_groups : mapping
+        Named groups of labeled scalar traces.
+    static : mapping or bool
+        Time-independent arrays, or the static-dataset flag.
+    config : mapping
+        Serialized simulation configuration for this result.
+    x : ndarray or None
+        X-grid coordinates in µm, shape (nx,).
+    y : float or ndarray or None
+        Selected y-cut in µm, or y-grid coordinates for loaded results.
+    attrs : mapping
+        Storage metadata such as format version and grid dimensionality.
+    accumulated : mapping
+        Final accumulated arrays or lazy datasets keyed by observable name.
+    accumulated_meta : mapping
+        Accumulated axis names, units, sample counts, and linearity flags."""
 
     def __init__(self, time, fields, scalars, scalar_groups, static, config, x, y, attrs,
                  handle=None, accumulated=None, accumulated_meta=None):
+        """Initialize public state and configure result processing.
+
+        Parameters
+        ----------
+        time : ndarray
+            Saved frame times in ps, shape (frame,).
+        fields : mapping
+            field arrays, keyed by observable name; shapes include spatial axes.
+        scalars : mapping
+            scalar values or saved scalar arrays keyed by name.
+        scalar_groups : mapping
+            groups of labeled scalar values or arrays.
+        static : bool
+            whether the dataset lacks a time axis; default False.
+        config : mapping
+            serialized simulation configuration.
+        x : array or None
+            x-grid coordinates in µm.
+        y : array or None
+            y-grid coordinates in µm for two-dimensional runs.
+        attrs : mapping
+            file metadata including grid dimensionality.
+        handle : h5py.File or None
+            open file owning lazy datasets; default None.
+        accumulated : mapping or None
+            finalized accumulated arrays keyed by name.
+        accumulated_meta : mapping or None
+            dimensions, units, and sample counts for accumulated arrays."""
         self.time = time
         self.fields = fields
         self.scalars = scalars
@@ -52,7 +105,11 @@ class Results:
 
     @property
     def kx(self):
-        """FFT-shifted angular x wavenumbers in inverse micrometres."""
+        """FFT-shifted angular x wavenumbers in inverse micrometres.
+
+        Returns
+        -------
+        ndarray or None; FFT-shifted x angular wavenumbers in µm^-1."""
         if self.x is not None and len(self.x) > 1:
             size, spacing = len(self.x), self.x[1] - self.x[0]
         else:
@@ -65,7 +122,11 @@ class Results:
 
     @property
     def ky(self):
-        """FFT-shifted angular y wavenumbers in inverse micrometres."""
+        """FFT-shifted angular y wavenumbers in inverse micrometres.
+
+        Returns
+        -------
+        ndarray or None; FFT-shifted y angular wavenumbers in µm^-1."""
         if self.y is not None and len(self.y) > 1:
             size, spacing = len(self.y), self.y[1] - self.y[0]
         else:
@@ -195,9 +256,30 @@ class _SweepMapping(Mapping):
 
 
 class SweepResults:
-    """Read a sweep manifest and provide lazy member and combined result views."""
+    """Read a sweep manifest and provide lazy member and combined result views.
+
+    Attributes
+    ----------
+    path : pathlib.Path
+        Sweep directory containing the manifest and batch results.
+    manifest : mapping
+        Decoded sweep.json manifest.
+    parameters : list[dict]
+        Parameter overrides for each global sweep member.
+    parameter_table : dict[str, ndarray]
+        One vector of parameter values per sweep parameter key.
+    fields : mapping
+        Named field arrays or lazy datasets; frames precede spatial axes.
+    scalars : mapping
+        Named scalar traces or lazy datasets, indexed by frame."""
 
     def __init__(self, path: Path):
+        """Initialize public state and configure result processing.
+
+        Parameters
+        ----------
+        path : Path
+            str or pathlib.Path; result directory, HDF5 file, or sweep directory."""
         self.path = path
         self.manifest = json.loads((path / "sweep.json").read_text())
         self.parameters = self.manifest["parameters"]
@@ -217,7 +299,17 @@ class SweepResults:
         return (self.member(i) for i in range(len(self)))
 
     def member(self, index: int) -> Results:
-        """Return a Results-compatible view of one global member index."""
+        """Return a Results-compatible view of one global member index.
+
+        Parameters
+        ----------
+        index : int
+            int; zero-based sweep member position.
+
+        Returns
+        -------
+        Results
+            lazy view of one sweep member without a member axis."""
         batch, position = self._locations[index]
         result = self._results[batch]
         config = deepcopy(result.config)
@@ -250,7 +342,24 @@ class SweepResults:
                        accumulated=accumulated, accumulated_meta=result.accumulated_meta)
 
     def mean(self, name: str, members=None):
-        """Return the sample-weighted mean of a linear accumulated result."""
+        """Return the sample-weighted mean of a linear accumulated result.
+
+        Parameters
+        ----------
+        name : str
+            str; registry key or result name.
+        members : iterable of int or None
+            selected sweep members; None selects all.
+
+        Returns
+        -------
+        ndarray
+            sample-count-weighted mean in the accumulated result units.
+
+        Raises
+        ------
+        ValueError
+            When the requested result is unavailable or its arguments are invalid."""
         if not self._results[0].accumulated_meta.get(name, {}).get("linear", False):
             raise ValueError(f"{name!r} is not a linear accumulated result")
         selected = range(len(self)) if members is None else members
@@ -383,7 +492,24 @@ def _load_json(path: Path) -> Results:
 
 
 def load_results(path: str | Path) -> Results | SweepResults:
-    """Load one result run from its directory or HDF5 file."""
+    """Load one result run from its directory or HDF5 file.
+
+    Parameters
+    ----------
+    path : str | Path
+        str or pathlib.Path; result directory, HDF5 file, or sweep directory.
+
+    Returns
+    -------
+    Results or SweepResults
+        lazy view of a run or sweep.
+
+    Raises
+    ------
+    FileNotFoundError
+        When the requested result is unavailable or its arguments are invalid.
+    ValueError
+        When the requested result is unavailable or its arguments are invalid."""
     path = Path(path)
     if path.is_file():
         if path.suffix not in (".h5", ".hdf5"):

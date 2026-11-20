@@ -8,14 +8,57 @@ from polarism.noise.philox import counter_words, cuda_source, normal_pair, philo
 
 
 def draw_seed() -> int:
-    """Resolve a non-negative int64 seed from operating-system entropy."""
+    """Resolve a nonnegative seed from operating-system entropy.
+
+    Returns
+    -------
+    int
+        Random seed in the signed 64-bit range.
+    """
     return int(np.random.SeedSequence().entropy % (1 << 63))
 
 
 class NoiseApplier:
-    """Hold immutable per-member parameters and apply stateless increments."""
+    """Apply counter-based truncated-Wigner increments after accepted steps.
+
+    Real and imaginary noise each have variance
+    ``strength * (gamma_C + R*n_active) * dt / (4*dV)``. The complex
+    variance is twice this value. Philox counters depend on cell, step and
+    component, so draws do not depend on execution order.
+
+    Attributes
+    ----------
+    xp : module
+        Active NumPy or CuPy backend.
+    members : list
+        Per-batch simulation configurations.
+    precision : str
+        ``'single'`` or ``'double'`` arithmetic.
+    spatial_n : int
+        Number of spatial cells per member.
+    volume : float
+        Cell volume in um for 1D or um² for 2D.
+    dt : float
+        Fixed increment interval in ps.
+    seeds, gamma, scattering, strength : numpy.ndarray
+        Per-member seeds, loss rates in 1/ps, scattering rates in compatible
+        density units, and dimensionless noise multipliers.
+    active : bool
+        Whether Wigner increments are enabled with positive strength.
+    """
 
     def __init__(self, config, grid, members=None):
+        """Cache noise parameters and optionally compile a CUDA increment kernel.
+
+        Parameters
+        ----------
+        config : SimulationConfig
+            Shared solver precision, time step in ps, and noise settings.
+        grid : Grid
+            Spatial grid providing cell shape and spacing in um.
+        members : sequence of SimulationConfig or None
+            Per-batch configurations; defaults to ``[config]``.
+        """
         self.xp = compute_engine.xp
         self.members = members or [config]
         self.precision = config.solver.precision
@@ -38,7 +81,21 @@ class NoiseApplier:
             self._kernel = self.xp.RawKernel(cuda_source(suffix), f"add_wigner_{suffix}")
 
     def apply_arrays(self, field, active_density, step: int):
-        """Add one increment to a canonical real-space field."""
+        """Add one in-place complex Gaussian increment to a real-space field.
+
+        The gain/loss coefficient uses ``gamma_C + R*n_active`` with a
+        positive variance; spinor components use separate Philox streams.
+
+        Parameters
+        ----------
+        field : ndarray
+            Mutable complex field, axes ``(batch, component, *space)``.
+        active_density : ndarray or scalar
+            Active reservoir density broadcastable to ``field``; scalar zero
+            selects no reservoir contribution. Units match the model density.
+        step : int
+            Global accepted step index used in the Philox counter.
+        """
         if not self.active:
             return
         if compute_engine.use_gpu:
@@ -97,7 +154,17 @@ class NoiseApplier:
             field[member, 0] += (sigma * (re + 1j * im)).reshape(field.shape[2:])
 
     def apply_to_state(self, state, reservoir, step: int):
-        """Update the field and clear any stale Fourier cache."""
+        """Apply noise in place and invalidate the state's Fourier cache.
+
+        Parameters
+        ----------
+        state : SimulationState
+            State with mutable field axes ``(batch, component, *space)``.
+        reservoir : Reservoir
+            Reservoir supplying active density at the current step.
+        step : int
+            Accepted global step index used as the noise counter.
+        """
         if not self.active:
             return
         field = state.field

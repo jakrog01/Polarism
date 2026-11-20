@@ -5,7 +5,25 @@ import numpy as np
 
 
 def philox4x32(counter, key: int):
-    """Return four uint32 words for each four-word counter and 64-bit key."""
+    """Scramble counters with ten rounds of Philox4x32.
+
+    Parameters
+    ----------
+    counter : array_like
+        Unsigned counters with trailing axis of length four.
+    key : int
+        64-bit seed split into two 32-bit key words.
+
+    Returns
+    -------
+    numpy.ndarray
+        Four unsigned 32-bit words per counter, with the input shape.
+
+    Raises
+    ------
+    ValueError
+        If the counter's trailing axis does not have length four.
+    """
     words = np.asarray(counter, dtype=np.uint32)
     if words.shape[-1] != 4:
         raise ValueError("Philox counters must have four uint32 words")
@@ -28,7 +46,22 @@ def philox4x32(counter, key: int):
 
 
 def counter_words(cells, step: int, stream: int = 1):
-    """Build canonical counters from spatial indices and the global step."""
+    """Encode cell, 64-bit step and stream into four counter words.
+
+    Parameters
+    ----------
+    cells : array_like
+        Spatial cell indices, in any shape, cast to uint32.
+    step : int
+        Global accepted step index split across two uint32 words.
+    stream : int
+        Stream identifier; the default 1 selects scalar field noise.
+
+    Returns
+    -------
+    numpy.ndarray
+        Uint32 counters with shape ``(*cells.shape, 4)``.
+    """
     indices = np.asarray(cells, dtype=np.uint32)
     result = np.empty((*indices.shape, 4), dtype=np.uint32)
     result[..., 0] = indices
@@ -39,7 +72,21 @@ def counter_words(cells, step: int, stream: int = 1):
 
 
 def normal_pair(words, precision: str):
-    """Convert Philox words to two Box–Muller standard normals."""
+    """Transform Philox output into independent standard normal draws.
+
+    Parameters
+    ----------
+    words : array_like
+        Philox uint32 output with four words on its final axis.
+    precision : str
+        ``'single'`` uses float32 uniforms; other values select float64.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Real and imaginary standard normals, each shaped like the counter
+        axes preceding the final word axis and dimensionless.
+    """
     source = np.asarray(words, dtype=np.uint32)
     if precision == "single":
         u1 = ((source[..., 0] >> 8).astype(np.float32) + np.float32(1.0)) * np.float32(2.0 ** -24)
@@ -110,7 +157,23 @@ extern "C" __global__ void add_wigner_{suffix}(
 
 
 def cuda_source(precision: str):
-    """Render the CUDA source for one precision."""
+    """Substitute precision-specific arithmetic into the Philox CUDA kernel.
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` for float32 or ``'double'`` for float64.
+
+    Returns
+    -------
+    str
+        CUDA source containing Philox and truncated-Wigner kernels.
+
+    Raises
+    ------
+    ValueError
+        If the precision is not ``'single'`` or ``'double'``.
+    """
     if precision == "single":
         uniforms = "float u1 = (float)((a >> 8) + 1U) * 0x1p-24f; float u2 = (float)((b >> 8) + 1U) * 0x1p-24f;"
         real, suffix, math_suffix = "float", "single", "f"
@@ -153,7 +216,19 @@ __device__ __forceinline__ void wigner_add(
 
 
 def device_source(precision: str):
-    """Render the Philox and Wigner device functions for inclusion in a fused kernel."""
+    """Render Philox and Wigner device functions for a fused CUDA kernel.
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` for float32 or ``'double'`` for float64; forwarded to
+        ``cuda_source``, which raises ``ValueError`` for other values.
+
+    Returns
+    -------
+    str
+        CUDA device-function source with the selected real type.
+    """
     philox = cuda_source(precision).split('extern "C" __global__ void philox_words', 1)[0]
     if precision == "single":
         uniforms = "float u1 = (float)((a >> 8) + 1U) * 5.9604644775390625e-08f; float u2 = (float)((b >> 8) + 1U) * 5.9604644775390625e-08f;"
@@ -172,7 +247,20 @@ def device_source(precision: str):
 
 
 def gpu_philox4x32(counters, key: int):
-    """Return CUDA Philox words for testing the integer contract."""
+    """Evaluate the Philox word mapping on a CUDA device.
+
+    Parameters
+    ----------
+    counters : array_like
+        Counter words with trailing axis of length four.
+    key : int
+        Unsigned 64-bit Philox key.
+
+    Returns
+    -------
+    cupy.ndarray
+        Four uint32 output words per counter, matching input shape.
+    """
     import cupy as cp
 
     source = cuda_source("single")

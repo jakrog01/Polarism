@@ -153,7 +153,38 @@ def _stage_finish_source(source, physics_fields):
 def fused_source(real, model, eta, stages, fields, spatial_index, pump_index,
                  sincos, physics_fields=(), stage0_direct=False,
                  finish_in_stage=False):
-    """Render the unchanged scalar source or a member-indexed physics variant."""
+    """Render scalar fused Lawson stage and reservoir CUDA kernels.
+
+    Parameters
+    ----------
+    real : str
+        CUDA real type, ``float`` or ``double``.
+    model : int
+        Reservoir model identifier; 3 selects no reservoir.
+    eta : int
+        Flag enabling kinetic relaxation in the nonlinear stage.
+    stages : int
+        Number of Runge-Kutta stages.
+    fields : int
+        Number of reservoir fields per spatial point.
+    spatial_index : str
+        CUDA index expression for spatial state.
+    pump_index : str
+        CUDA index expression for pump samples.
+    sincos : str
+        CUDA sine/cosine function name for the selected precision.
+    physics_fields : tuple of str
+        Optional per-member physics parameter names.
+    stage0_direct : bool
+        Whether the first stage reads input directly.
+    finish_in_stage : bool
+        Whether to merge reservoir completion into the stage kernel.
+
+    Returns
+    -------
+    str
+        Complete CUDA source for stage, combination and reservoir kernels.
+    """
     source = _SOURCE.format(real=real, model=model, eta=eta, stages=stages,
                             fields=fields, spatial_index=spatial_index,
                             pump_index=pump_index, sincos=sincos)
@@ -214,7 +245,28 @@ def fused_source(real, model, eta, stages, fields, spatial_index, pump_index,
 
 
 def spinor_fused_source(real, model, eta, stages, fields, reservoir_components):
-    """Render paired Lawson stages with the matrix exponential in combine_k."""
+    """Render paired-component Lawson stages and spectral matrix action.
+
+    Parameters
+    ----------
+    real : str
+        CUDA real type, ``float`` or ``double``.
+    model : int
+        Reservoir model selector used by kernel preprocessor branches.
+    eta : int
+        Kinetic relaxation feature flag.
+    stages : int
+        Runge-Kutta stage count.
+    fields : int
+        Reservoir field count.
+    reservoir_components : int
+        Number of separately evolved reservoir components.
+
+    Returns
+    -------
+    str
+        CUDA source with paired field stages and matrix exponential.
+    """
     source = r'''
 typedef REAL real;
 #define MODEL MODEL_ID
@@ -375,7 +427,26 @@ extern "C" __global__ void finish_res(
 
 
 def spinor_feature_source(source, real, terms, varying_potential, drive):
-    """Add local potential, coherent drive, and term snippets to paired stages."""
+    """Insert optional local physics into paired-component CUDA stages.
+
+    Parameters
+    ----------
+    source : str
+        Base spinor CUDA source template to augment.
+    real : str
+        CUDA real type used by inserted arguments.
+    terms : sequence of ModelTerm
+        Extra terms carrying CUDA expressions and argument layouts.
+    varying_potential : bool
+        Whether to load a time-varying complex potential.
+    drive : bool
+        Whether to load a coherent drive and rotating-frame energy.
+
+    Returns
+    -------
+    str
+        CUDA source with added arguments and local energy/rate contributions.
+    """
     source = source.replace("rho[2]", "densities[2]")
     source = source.replace("rho[component]", "densities[component]")
     source = source.replace("rho[1-component]", "densities[1-component]")
@@ -522,9 +593,48 @@ def _feature_source(source, real, terms, varying_potential, drive, batched):
 
 
 class FusedIFRK:
-    """Own fixed tableau coefficients, stage storage, and cuFFT plans."""
+    """Own fixed tableau coefficients, stage storage, and cuFFT plans.
+
+    The host stage times use the configured time step in ps; the kernel
+    receives its separate copy at kernel precision. cuFFT is warmed on the
+    caller's current stream before graph capture so later FFTs cannot race
+    default-stream kernels.
+
+    Attributes
+    ----------
+    solver : IFRKFFTCudaSolver
+        Owning Lawson solver and configured tableau.
+    model : Model
+        Physical model whose optional terms are fused into kernels.
+    spinor : bool
+        Whether two field components are evolved.
+    xp : module
+        CuPy backend used for device arrays.
+    fft : module
+        Planned CuPy FFT operations on the current stream.
+    ndim : int
+        Spatial dimension, 1 or 2.
+    shape : tuple[int, ...]
+        Canonical field axes ``(batch, component, *space)``.
+    spatial_n : int
+        Number of grid cells per member.
+    """
 
     def __init__(self, solver, grid):
+        """Prepare fused spectral stage data for a solver and grid.
+
+        Parameters
+        ----------
+        solver : AbstractSolver
+            Solver with tableau, precision, model, and step size in ps.
+        grid : SimulationGrid
+            Spatial grid with shape ``(nx,)`` or ``(ny, nx)``.
+
+        Raises
+        ------
+        ValueError
+            If a configured extra term lacks a CUDA source snippet.
+        """
         from cupyx.scipy import fft
 
         self.solver = solver
@@ -577,7 +687,7 @@ class FusedIFRK:
         self.unique_c = tuple(dict.fromkeys(solver._c))
         self.c_index = tuple(self.unique_c.index(c) for c in solver._c)
         self.dt = self.scalar(solver.config.solver.dt)
-        # Host-side times use the configured dt, not its kernel-precision copy.
+
         self.host_dt = float(solver.config.solver.dt)
         physics = solver.batch_physics
         self.p = solver.config.physics
@@ -635,6 +745,18 @@ class FusedIFRK:
         return models[type(reservoir)]
 
     def eligible(self, reservoir):
+        """Check whether the reservoir has a fused-kernel implementation.
+
+        Parameters
+        ----------
+        reservoir : AbstractReservoir
+            Candidate built-in reservoir with optional diffusion rates.
+
+        Returns
+        -------
+        bool
+            Whether fused stages support this exact reservoir type.
+        """
         return self._model(reservoir) is not None
 
     def _array(self, value, dtype):
@@ -801,9 +923,9 @@ class FusedIFRK:
                    for name in ("combine_k", "stage_rhs", "finish_res")}
         plan = self.fft.get_fft_plan(stage_k, axes=tuple(range(-self.ndim, 0)))
         graph_scales = xp.empty((64, len(self.unique_c)), self.real)
-        # Warm cuFFT before graph capture. Run on the current stream: warming the
-        # plan on the private non-blocking stream left later FFTs racing the
-        # default-stream kernels, giving wrong results in some solver instances.
+
+
+
         stage_k.fill(0)
         plan.fft(stage_k, stage_psi, cufft.CUFFT_INVERSE)
         plan.fft(stage_psi, f[0], cufft.CUFFT_FORWARD)
@@ -963,6 +1085,19 @@ class FusedIFRK:
             self._zero_pump = self.xp.zeros(self.shape, dtype=self.real)
 
     def step(self, physical_model, state):
+        """Run one fused spectral Lawson step without changing the tick.
+
+        CUDA stages use the selected tableau for field and reservoir
+        together; FFTs resolve periodic space spectrally. The owning solver
+        advances ``state.t`` and ``state.step`` afterward.
+
+        Parameters
+        ----------
+        physical_model : Model
+            Potential, pump, reservoir and boundary action.
+        state : SimulationState
+            Mutable field or Fourier field, axes ``(batch, component, *space)``.
+        """
         potential = (physical_model.potential_static if physical_model.time_dependent_potential
                      else physical_model.potential)
         pump = physical_model.pump
@@ -1025,6 +1160,20 @@ class FusedIFRK:
         return graph
 
     def advance(self, physical_model, state, n_steps):
+        """Run multiple fused Lawson steps, using CUDA graphs when reusable.
+
+        Each completed step advances the spectral field and coupled
+        reservoir; the owning solver coordinates time and tick updates.
+
+        Parameters
+        ----------
+        physical_model : Model
+            Pump, potential, reservoir and boundary action.
+        state : SimulationState
+            Mutable spectral or real field with time in ps.
+        n_steps : int
+            Number of configured intervals to execute.
+        """
         potential = (physical_model.potential_static if physical_model.time_dependent_potential
                      else physical_model.potential)
         pump = physical_model.pump

@@ -20,15 +20,23 @@ if TYPE_CHECKING:
     from polarism.grid.simulation_grid import SimulationGrid
     from polarism.reservoir.abstract_reservoir import AbstractReservoir
 
-# The direct phi formulas lose about eps/|z|**2 to cancellation, so small |z|
-# uses the Taylor series; ten terms keep its truncation error below 1e-16.
 _PHI_TAYLOR_RADIUS = 0.1
 _PHI_TAYLOR_TERMS = 10
 
 
 @register_solver("etd-rk2")
 class ETDRK2Solver(AbstractSolver):
-    """Solve the model with ETD-RK2."""
+    """Integrate periodic-grid dynamics with exponential time differencing.
+
+    The linear spectral propagator is evaluated at the solver precision.
+    The first two phi functions use ten Taylor terms for ``|z| < 0.1``:
+    direct formulas lose roughly ``eps / |z|**2`` to cancellation there,
+    while the chosen series has truncation error below ``1e-16``.
+    The predictor-corrector is second order in time; FFT spatial derivatives
+    are spectral on 1D and 2D periodic grids. Scalar and spinor fields and
+    built-in or quantitative plugin reservoirs are supported. A step advances
+    field, reservoir state, time and tick.
+    """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),
         grid_types=frozenset({"periodic"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -40,7 +48,20 @@ class ETDRK2Solver(AbstractSolver):
         description='ETD-RK2 spectral solver. FFT-only, periodic grid only. Reservoir advanced between predictor and corrector using a midpoint condensate estimate (psi_n + a)/2, giving O(dt²) psi↔reservoir coupling (measured p≈2.00 on quadratic-double, per convergence study). Does not evaluate kinetic_relaxation_eta.',
     )
     def __init__(self, config: Config, grid: SimulationGrid, model):
-        """Set up the etdrk 2 solver."""
+        """Precompute spectral exponentials and phi coefficients.
+
+        Scalar coefficients are evaluated in float64 before conversion to
+        the configured solver precision.
+
+        Parameters
+        ----------
+        config : Config
+            Solver settings, including step size in ps and precision.
+        grid : SimulationGrid
+            Periodic grid with spectral wavenumbers in inverse µm.
+        model : Model
+            Physical model supplying dispersion and field components.
+        """
         super().__init__(config, grid, model)
         self._has_drive = model.drive is not None
         self._time_dependent_potential = model.time_dependent_potential
@@ -74,7 +95,7 @@ class ETDRK2Solver(AbstractSolver):
             self._L = -1j * model.dispersion.energy(grid, self.batch_physics) / hbar
         L_dt = self._L * dt
 
-        # Coefficients are evaluated in float64, then stored in solver precision.
+
         cdtype = complex_dtype(self.xp, getattr(config.solver, "precision", "double"))
         self._exp_L = self.xp.exp(L_dt).astype(cdtype)
         self._phi1 = self._compute_phi1(L_dt).astype(cdtype)
@@ -162,7 +183,26 @@ class ETDRK2Solver(AbstractSolver):
         return (-1j / hbar) * eff_energy * psi + gain_loss * psi
 
     def step(self, model, state, dt):
-        """Advance the solver by one time step."""
+        """Apply a second-order exponential predictor-corrector step.
+
+        The spectral linear term uses exponential and phi-function weights;
+        a midpoint field estimate advances the reservoir between predictor
+        and corrector. The configured interval is used.
+
+        Parameters
+        ----------
+        model : Model
+            Dispersion, nonlinear terms, pump and reservoir.
+        state : SimulationState
+            Mutable field ``(batch, component, *space)`` and time in ps.
+        dt : float
+            Requested duration in ps; configured dt is used.
+
+        Returns
+        -------
+        StepReport
+            Accepted report after field, reservoir, time and tick advance.
+        """
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir

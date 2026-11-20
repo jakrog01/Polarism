@@ -18,7 +18,28 @@ _VALID_POWER_DEFINITIONS = frozenset({"peak_amplitude", "pulse_energy"})
 
 @register_laser("pulse-gaussian")
 class PulseGaussian(AbstractLaser):
-    """Represent a pulse gaussian."""
+    """Use spatial and temporal Gaussian pulse profiles.
+
+    The spatial factor is exp(-r^2/(2*sigma_space^2)). Each temporal
+    factor is exp(-offset^2/(2*sigma_time^2)) within cutoff_sigma widths.
+    peak_amplitude uses P0 as the first pulse peak coefficient;
+    pulse_energy normalizes by spatial and truncated temporal integrals.
+
+    Attributes
+    ----------
+    sigma_space : float
+        Gaussian spatial width in um.
+    sigma_time, pulse_separation : float
+        Temporal width and pulse spacing in ps.
+    P0, Pmax : float
+        First and capped later pulse amplitudes or energies.
+    n_pulses : int
+        Positive pulse limit; nonpositive values permit unlimited pulses.
+    power_definition : str
+        peak_amplitude or pulse_energy.
+    spatial_integral, temporal_integral : float or None
+        Normalizations used only in pulse_energy mode.
+    """
     sigma_space: float
     Pmax: float
     sigma_time: float
@@ -32,6 +53,21 @@ class PulseGaussian(AbstractLaser):
 
     @classmethod
     def batch_power_coefficient(cls, lasers, times):
+        """Describe the batch power coefficient operation.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        lasers : object
+            Laser sequence, one per coefficient column.
+        times : object
+            Evaluation times in ps.
+
+        Returns
+        -------
+        numpy.ndarray
+            Coefficient matrix of shape (len(times), len(lasers))."""
         times = np.asarray(times, dtype=float)[:, None]
         def parameter(name):
             return np.asarray([getattr(laser, name) for laser in lasers])[None, :]
@@ -55,7 +91,25 @@ class PulseGaussian(AbstractLaser):
                         np.where(definitions, integral, 1.0), 0.0)
 
     def __init__(self, laser_config: LaserParameters, X: Union[np.ndarray, cp.ndarray], Y: Union[np.ndarray, cp.ndarray], precision: str = "double"):
-        """Set up the pulse gaussian."""
+        """Set up the pulse gaussian.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        laser_config : LaserParameters
+            Laser profile, amplitude, width, delay in ps, and power_definition.
+        X : numpy.ndarray or cupy.ndarray
+            X coordinates in um, shape (nx,) or (ny, nx).
+        Y : numpy.ndarray or cupy.ndarray
+            Y coordinates in um; shape matches X, with zeros allowed in 1D.
+        precision : str
+            Floating precision, single or double.
+
+        Raises
+        ------
+        ValueError
+            If power_definition or pulse-energy normalization is invalid."""
         super().__init__(laser_config, X, Y, precision)
         self.sigma_space = laser_config.sigma_space
         self.Pmax = laser_config.Pmax
@@ -132,7 +186,14 @@ class PulseGaussian(AbstractLaser):
 
     @property
     def peak_amplitude_at_center(self) -> float:
-        """Peak source density at the Gaussian center for the first pulse."""
+        """Peak source density at the Gaussian center for the first pulse.
+
+        Uses the configured model and grid state.
+
+        Returns
+        -------
+        float
+            First-pulse peak source density at the center."""
         if self.power_definition == "pulse_energy":
             return self.P0 / (self.spatial_integral * self.temporal_integral)
         return self.P0

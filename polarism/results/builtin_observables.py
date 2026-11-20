@@ -2,8 +2,7 @@
 
 Every node is computed on the active backend from ``state.psi``. In a batched
 run scalars are device vectors with one value per member and fields keep the
-member axis. The always-present ``norm`` node is not repeated here.
-"""
+member axis. The always-present ``norm`` node is not repeated here."""
 from __future__ import annotations
 
 import math
@@ -67,8 +66,7 @@ def _winding(xp, psi, periodic):
     The plaquette ``(j, i)`` has corners ``(j, i)``, ``(j, i+1)``, ``(j+1, i+1)``,
     ``(j+1, i)`` traversed counter-clockwise. The wrapped phase steps of the four
     edges sum to ``2 pi`` times the enclosed charge. On closed-interval grids the
-    last row and column have no plaquette and are zero.
-    """
+    last row and column have no plaquette and are zero."""
     conj = psi.conj()
     step_x = xp.angle(xp.roll(psi, -1, axis=-1) * conj)
     step_y = xp.angle(xp.roll(psi, -1, axis=-2) * conj)
@@ -85,11 +83,20 @@ def _winding(xp, psi, periodic):
 def angular_momentum(controller):
     """Create the scalar ``angular_momentum`` = ``<L_z> / N`` in units of hbar, 2D only.
 
-    ``L_z = x p_y - y p_x = -i hbar (x d_y - y d_x)``, so
-    ``<L_z> / (N hbar) = Im sum(psi* (x d_y psi - y d_x psi)) / sum(|psi|^2)``
-    about the grid origin, with the derivatives of ``current``. A vortex of
-    charge m centred on the origin gives m.
-    """
+        ``L_z = x p_y - y p_x = -i hbar (x d_y - y d_x)``, so
+        ``<L_z> / (N hbar) = Im sum(psi* (x d_y psi - y d_x psi)) / sum(|psi|^2)``
+        about the grid origin, with the derivatives of ``current``. A vortex of
+        charge m centred on the origin gives m.
+
+    Parameters
+    ----------
+    controller : SimulationController
+        Simulation and grid configuration, state, and model.
+
+    Returns
+    -------
+    ResultNode or list[ResultNode]
+        angular momentum per particle, in units of ħ."""
     periodic = controller.grid.boundary == "periodic"
 
     def compute(**context):
@@ -121,8 +128,17 @@ def angular_momentum(controller):
 def center_of_mass(controller):
     """Create ``center_x`` (and ``center_y`` in 2D) in µm.
 
-    ``<r> = sum(|psi|^2 r) / sum(|psi|^2)`` over the grid; the cell area cancels.
-    """
+        ``<r> = sum(|psi|^2 r) / sum(|psi|^2)`` over the grid; the cell area cancels.
+
+    Parameters
+    ----------
+    controller : SimulationController
+        Simulation and grid configuration, state, and model.
+
+    Returns
+    -------
+    list[ResultNode]
+        density-weighted x and optional y coordinates in µm."""
     def make(coordinate):
         def compute(**context):
             xp = compute_engine.xp
@@ -162,10 +178,19 @@ def center_of_mass(controller):
 def current(controller):
     """Create the probability current fields ``current_x`` (and ``current_y`` in 2D).
 
-    ``j = (hbar / m_eff) Im(psi* grad psi)`` with central differences: periodic
-    on periodic grids, one-sided at the edges of closed-interval grids. The
-    units are µm^-1 ps^-1 in 2D and ps^-1 in 1D.
-    """
+        ``j = (hbar / m_eff) Im(psi* grad psi)`` with central differences: periodic
+        on periodic grids, one-sided at the edges of closed-interval grids. The
+        units are µm^-1 ps^-1 in 2D and ps^-1 in 1D.
+
+    Parameters
+    ----------
+    controller : SimulationController
+        Simulation and grid configuration, state, and model.
+
+    Returns
+    -------
+    list[ResultNode]
+        current fields in µm^-1 ps^-1 in 2D or ps^-1 in 1D."""
     periodic = controller.grid.boundary == "periodic"
 
     def make(axis):
@@ -191,10 +216,19 @@ def current(controller):
 def momentum_density(controller):
     """Create the field ``momentum_density`` = ``n(k)``, fftshifted, in µm^ndim.
 
-    ``n(k) = |sum_r psi(r) exp(-i k r) prod(h)|^2 / (2 pi)^ndim`` evaluated with an
-    FFT, so that ``sum(n) * prod(dk) = N`` with ``dk = 2 pi / (n_i h_i)``. The k axes
-    are ``2 pi * fftshift(fftfreq(n_i, h_i))`` along ``kx`` (last axis) and ``ky``.
-    """
+        ``n(k) = |sum_r psi(r) exp(-i k r) prod(h)|^2 / (2 pi)^ndim`` evaluated with an
+        FFT, so that ``sum(n) * prod(dk) = N`` with ``dk = 2 pi / (n_i h_i)``. The k axes
+        are ``2 pi * fftshift(fftfreq(n_i, h_i))`` along ``kx`` (last axis) and ``ky``.
+
+    Parameters
+    ----------
+    controller : SimulationController
+        Simulation and grid configuration, state, and model.
+
+    Returns
+    -------
+    ResultNode or list[ResultNode]
+        FFT-shifted momentum density in µm^ndim."""
     def compute(**context):
         xp = compute_engine.xp
         psi = context["state"].psi
@@ -222,12 +256,21 @@ def momentum_density(controller):
 def vortices(controller):
     """Create the int8 field ``vortex_charge`` and the scalar ``vortex_count``, 2D only.
 
-    ``vortex_charge[j, i]`` is the phase winding, in units of 2 pi, around the
-    plaquette with corners ``(j, i)`` to ``(j+1, i+1)``, positive for a
-    counter-clockwise phase increase. ``vortex_count`` counts the non-zero
-    plaquettes whose largest corner density exceeds ``1e-3 max |psi|^2`` of the
-    member, which suppresses phase noise in empty regions.
-    """
+        ``vortex_charge[j, i]`` is the phase winding, in units of 2 pi, around the
+        plaquette with corners ``(j, i)`` to ``(j+1, i+1)``, positive for a
+        counter-clockwise phase increase. ``vortex_count`` counts the non-zero
+        plaquettes whose largest corner density exceeds ``1e-3 max |psi|^2`` of the
+        member, which suppresses phase noise in empty regions.
+
+    Parameters
+    ----------
+    controller : SimulationController
+        Simulation and grid configuration, state, and model.
+
+    Returns
+    -------
+    list[ResultNode]
+        plaquette charge field and counted vortices."""
     periodic = controller.grid.boundary == "periodic"
 
     def charge(**context):

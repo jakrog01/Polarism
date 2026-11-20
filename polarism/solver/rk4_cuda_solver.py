@@ -786,7 +786,40 @@ def build_kernel_source_1d(
     batched: bool = False,
     physics_fields=(),
 ) -> tuple[str, str, str]:
-    """Build the RHS, intermediate stage, and final stage CUDA sources."""
+    """Build the RHS, intermediate stage, and final stage CUDA sources.
+
+    The third source evaluates stage four and writes the final state.
+    ``combine_preamble`` remains accepted for positional callers but is
+    unused. Pump scaling uses an explicitly rounded multiplication to match
+    the array produced by the laser without fused multiply-add contraction.
+
+    Parameters
+    ----------
+    bc_type : str
+        Boundary type, ``"periodic"`` or ``"closed-interval"``.
+    real_type : str, optional
+        CUDA scalar type, ``"double"`` or ``"float"``.
+    reservoir_type : str, optional
+        Reservoir template, ``"single"``, ``"double"``, or
+        ``"quadratic-double"``.
+    laplacian_type : str, optional
+        Finite-difference stencil selection.
+    preamble : str, optional
+        CUDA declarations inserted before kernels.
+    combine_preamble : str, optional
+        Positional compatibility argument; ignored.
+    launch_bounds : str, optional
+        CUDA launch-bound declaration.
+    batched : bool, optional
+        Whether generated indexing includes a batch axis.
+    physics_fields : iterable, optional
+        Physical constants supplied per batch member.
+
+    Returns
+    -------
+    tuple of str
+        Three CUDA source strings in RHS, stage, final-stage order.
+    """
     neighbor_code = (
         _NEUMANN_NEIGHBORS if bc_type == "closed-interval" else _PERIODIC_NEIGHBORS
     )
@@ -837,8 +870,8 @@ def build_kernel_source_1d(
         LAP_BLOCK_RHS=lap_block_rhs,
         LAP_BLOCK_FUSED=lap_block_fused,
     )
-    # Keep the former combine_preamble argument for positional callers. The
-    # third returned source now computes stage 4 and writes the final state.
+
+
     _ = combine_preamble
     output_names = {"PSI_OUTPUT": "dpsi"}
     final_output_names = {"PSI_OUTPUT": "psi_out"}
@@ -881,8 +914,8 @@ def build_kernel_source_1d(
                      ),
                      RESERVOIR_EPILOGUE="\n    ".join(final_reservoir),
                      **final_output_names)
-    # Round the pump product on its own (no FMA contraction) so the scaled
-    # envelope is bitwise equal to the pump array computed by the laser.
+
+
     mul = "__fmul_rn" if real_type == "float" else "__dmul_rn"
     sources = (rhs_tmpl.format(**fmt), fused_tmpl.format(**stage_fmt), fused_tmpl.format(**final_fmt))
     sources = tuple(s.replace("pump_scale * pump[tid]", f"{mul}(pump_scale, pump[tid])") for s in sources)
@@ -894,7 +927,32 @@ def build_kernel_source_1d(
 
 def build_flat_1d_sources(bc_type, real_type="double", reservoir_type="single",
                           batched=False, physics_fields=()):
-    """Generate flat one-dimensional kernels from the staged RK4 templates."""
+    """Flatten staged RK4 CUDA templates for a one-dimensional grid.
+
+    Parameters
+    ----------
+    bc_type : str
+        ``'periodic'`` or ``'closed-interval'`` stencil boundary.
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    reservoir_type : str
+        ``'single'``, ``'double'`` or ``'quadratic-double'`` model.
+    batched : bool
+        Whether to include per-member indexing.
+    physics_fields : tuple of str
+        Physics coefficients loaded separately for each batch member.
+
+    Returns
+    -------
+    tuple of str
+        Flat CUDA source for RHS, intermediate and final RK4 stages.
+
+    Raises
+    ------
+    ValueError
+        If expected template preamble or neighbors are absent, or a
+        two-dimensional access remains after flattening.
+    """
     import re
 
     sources = build_kernel_source_1d(
@@ -1099,7 +1157,37 @@ def build_tiled_1d_kernel_source(bc_type: str, real_type: str,
                                  reservoir_type: str, tile_x: int,
                                  complex_potential: bool, graph: bool = False,
                                  batched: bool = False, physics_fields=()) -> str:
-    """Build a whole-step one-dimensional kernel from the flat RHS."""
+    """Fuse all scalar RK4 stages into a tiled one-dimensional CUDA kernel.
+
+    Parameters
+    ----------
+    bc_type : str
+        ``'periodic'`` or ``'closed-interval'`` boundary.
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    reservoir_type : str
+        ``'single'``, ``'double'`` or ``'quadratic-double'`` model.
+    tile_x : int
+        Interior cells processed per CUDA block.
+    complex_potential : bool
+        Whether to load an imaginary potential contribution.
+    graph : bool
+        Whether coefficients are addressed through graph-friendly buffers.
+    batched : bool
+        Whether field and coefficients have a batch axis.
+    physics_fields : tuple of str
+        Per-member physics coefficient names.
+
+    Returns
+    -------
+    str
+        Whole-step CUDA kernel source with a shared-memory halo.
+
+    Raises
+    ------
+    ValueError
+        If expected flat RHS preamble or neighbor expressions are absent.
+    """
     import re
 
     rhs_source = build_flat_1d_sources(bc_type, real_type, reservoir_type)[0]
@@ -1297,7 +1385,36 @@ def build_tiled_kernel_source(bc_type: str, real_type: str, reservoir_type: str,
                               laplacian_type: str, tile_x: int, tile_y: int,
                               complex_potential: bool, graph: bool = False,
                               batched: bool = False, physics_fields=()) -> str:
-    """Build a whole-step kernel from the staged RHS expressions."""
+    """Fuse scalar RK4 stages into a tiled two-dimensional CUDA kernel.
+
+    Parameters
+    ----------
+    bc_type : str
+        ``'periodic'`` or ``'closed-interval'`` stencil boundary.
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    reservoir_type : str
+        Built-in single, double or quadratic-double reservoir key.
+    laplacian_type : str
+        Configured finite-difference Laplacian stencil variant.
+    tile_x : int
+        Interior tile width in x cells.
+    tile_y : int
+        Interior tile height in y cells.
+    complex_potential : bool
+        Whether the potential has an imaginary gain/loss part.
+    graph : bool
+        Whether graph replay supplies coefficient buffers.
+    batched : bool
+        Whether state and coefficients carry a member axis.
+    physics_fields : tuple of str
+        Per-member physics coefficient names.
+
+    Returns
+    -------
+    str
+        Whole-step CUDA source with shared-memory tile and halo.
+    """
     import re
 
     rhs_source = build_kernel_source_1d(
@@ -1555,7 +1672,32 @@ def _auto_tune_block_size(kern_rhs, _N: int) -> int:
 
 def build_spinor_tiled_rhs_source(real_type: str, boundary: str,
                                   tile_x: int, tile_y: int, terms=()) -> str:
-    """Build a two-field shared-memory stencil with corner halo samples."""
+    """Render a paired-field finite-difference RHS with corner halo cells.
+
+    Parameters
+    ----------
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    boundary : str
+        ``'periodic'`` wrap or ``'closed-interval'`` mirror boundary.
+    tile_x : int
+        Interior tile width in x cells.
+    tile_y : int
+        Interior tile height in y cells.
+    terms : sequence of ModelTerm
+        Optional local terms with CUDA argument snippets.
+
+    Returns
+    -------
+    str
+        Spinor RHS CUDA source, including centered spatial stencils.
+
+    Raises
+    ------
+    ValueError
+        If the type or boundary is invalid, or a term requires an array
+        where a non-array CUDA argument was supplied.
+    """
     if real_type not in ("float", "double") or boundary not in ("periodic", "closed-interval"):
         raise ValueError("Invalid spinor CUDA stencil variant")
     periodic = 1 if boundary == "periodic" else 0
@@ -1689,7 +1831,32 @@ extern "C" __global__ void spinor_tiled_rhs(
 def build_spinor_tiled_stage_source(real_type, boundary, tile_x, tile_y,
                                      terms=(), graph=False,
                                      varying_potential=False, drive=False):
-    """Build one paired field and reservoir RK derivative stage."""
+    """Extend the paired-field RHS into one coupled RK4 derivative stage.
+
+    Parameters
+    ----------
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    boundary : str
+        Periodic wrap or closed-interval mirror convention.
+    tile_x : int
+        Interior shared-memory tile width in cells.
+    tile_y : int
+        Interior shared-memory tile height in cells.
+    terms : sequence of ModelTerm
+        Optional local CUDA term snippets.
+    graph : bool
+        Whether to read time coefficients from graph-replay buffers.
+    varying_potential : bool
+        Whether to load time-dependent potential values.
+    drive : bool
+        Whether to add the coherent drive contribution.
+
+    Returns
+    -------
+    str
+        CUDA source for one field and reservoir derivative stage.
+    """
     source = build_spinor_tiled_rhs_source(real_type, boundary, tile_x, tile_y, terms)
     source = source.replace("void spinor_tiled_rhs(", "void spinor_tiled_stage(")
     source = source.replace(
@@ -1779,7 +1946,19 @@ def build_spinor_tiled_stage_source(real_type, boundary, tile_x, tile_y,
 
 
 def build_spinor_finish_source(real_type):
-    """Combine four paired field and reservoir derivatives."""
+    """Render the fourth-order weighted field and reservoir combination.
+
+    Parameters
+    ----------
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` scalar type.
+
+    Returns
+    -------
+    str
+        CUDA source applying weights ``(1, 2, 2, 1) / 6`` and clamping
+        completed reservoir densities to nonnegative values.
+    """
     return f'''typedef {real_type} real;
 extern "C" __global__ void spinor_finish(
     const real* field0, const real* k0, const real* k1, const real* k2, const real* k3,
@@ -1808,7 +1987,20 @@ _SPINOR_STEP_STAGES = {"whole": (0, 4), "first": (0, 2), "second": (2, 4)}
 
 
 def spinor_step_planes(reservoir_model: int, res_components: int) -> int:
-    """Count the shared-memory planes of one spinor state bank."""
+    """Size one shared-memory bank for paired field and reservoirs.
+
+    Parameters
+    ----------
+    reservoir_model : int
+        Built-in model identifier 0 through 3; 3 means no reservoir.
+    res_components : int
+        Number of separate reservoir components per field point.
+
+    Returns
+    -------
+    int
+        Four real/imaginary field planes plus reservoir density planes.
+    """
     return 4 + _SPINOR_STEP_RESERVOIR_PLANES[reservoir_model] * (
         res_components if reservoir_model != 3 else 0)
 
@@ -1819,7 +2011,28 @@ def _spinor_step_bytes(tile_x, tile_y, two_d, planes, real_type, halo):
 
 
 def choose_spinor_step_tile(real_type, two_d, planes, block_limit, sm_limit, halo):
-    """Pick the largest spinor step tile that fits shared memory."""
+    """Select the first candidate tile fitting device shared-memory limits.
+
+    Parameters
+    ----------
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` storage.
+    two_d : bool
+        Whether tiles include a y axis.
+    planes : int
+        Number of real shared-memory planes per state bank.
+    block_limit : int
+        Maximum shared-memory bytes per block.
+    sm_limit : int
+        Maximum shared-memory bytes per multiprocessor.
+    halo : int
+        Number of stencil halo cells on each side.
+
+    Returns
+    -------
+    tuple[int, int] or None
+        Tile dimensions in x and y cells, or None if none fits.
+    """
     candidates = ((32, 16), (32, 8), (16, 16), (16, 8), (8, 8)) if two_d else (
         (256, 1), (128, 1), (64, 1))
     for tile in candidates:
@@ -1846,6 +2059,44 @@ def build_spinor_step_source(real_type, tile_x, tile_y, two_d, reservoir_model,
     including the unread final store of ``first``. Guarding that store with
     the stage index made NVRTC 12.9 emit FP64 code that read unwritten shared
     memory when a thread covers more than one tile cell.
+
+    Parameters
+    ----------
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    tile_x : int
+        Interior tile width in x cells.
+    tile_y : int
+        Interior tile height in y cells.
+    two_d : bool
+        Whether to include y-axis halo and derivatives.
+    reservoir_model : int
+        Built-in reservoir model identifier 0 through 3.
+    res_components : int
+        Number of separately evolved reservoir components.
+    terms : sequence of ModelTerm
+        Optional extra CUDA local terms.
+    graph : bool
+        Whether replay buffers provide time-dependent coefficients.
+    varying_potential : bool
+        Whether to sample a time-varying potential.
+    drive : bool
+        Whether to include a coherent drive.
+    phase : str
+        ``'whole'``, ``'first'`` or ``'second'`` RK stage range.
+    relaxation : bool
+        Whether to include kinetic relaxation in field derivatives.
+
+    Returns
+    -------
+    str
+        CUDA source for the selected whole or partial RK4 stage sequence.
+
+    Raises
+    ------
+    ValueError
+        If the type or phase is invalid, or a CUDA term has an invalid
+        array argument layout.
     """
     import re
 
@@ -2196,7 +2447,24 @@ extern "C" __global__ void __launch_bounds__(256, 2) spinor_tiled_step(
 
 @register_solver("rk4-cuda")
 class RK4CudaSolver(AbstractSolver):
-    """Generic fused RK4 CUDA solver with overridable kernel and launch hooks."""
+    """Integrate field and built-in reservoirs with fused CUDA RK4 kernels.
+
+    The scheme couples all four field and reservoir stages, giving fourth
+    order in time and centered second-order finite differences in space.
+    Scalar and spinor fields on 1D or 2D periodic or closed-interval grids
+    are supported. Steps advance field, reservoir state, time and tick.
+
+    Attributes
+    ----------
+    ndim : int
+        Number of spatial grid axes for scalar kernels.
+    nx, ny : int or None
+        Grid dimensions; ``ny`` is absent in 1D.
+    N : int
+        Number of spatial cells per member.
+    grid_type : str
+        ``'periodic'`` or ``'closed-interval'`` boundary.
+    """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),
         grid_types=frozenset({"periodic", "closed-interval"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -2209,7 +2477,22 @@ class RK4CudaSolver(AbstractSolver):
     )
 
     def __init__(self, config: Config, grid: SimulationGrid, model):
-        """Set up the rk 4 cuda solver."""
+        """Choose scalar or spinor CUDA kernels for the configured grid.
+
+        Parameters
+        ----------
+        config : Config
+            Solver precision, CUDA options, reservoir model and dt in ps.
+        grid : SimulationGrid
+            1D or 2D finite-difference grid with spacing in um.
+        model : Model
+            GPE model, component count and batched physics.
+
+        Raises
+        ------
+        ValueError
+            If reservoir or stencil configuration lacks a CUDA variant.
+        """
         super().__init__(config, grid, model)
         self._spinor = model.components == 2
         if self._spinor:
@@ -3449,7 +3732,21 @@ class RK4CudaSolver(AbstractSolver):
         return graph
 
     def advance(self, model, state, n_steps: int) -> None:
-        """Run CUDA chunks; custom reservoirs or boundary actions need individual steps."""
+        """Run coupled RK4 steps using CUDA chunks or individual launches.
+
+        CUDA graph replay is used when the spinor field and boundary action
+        permit it. Each accepted interval updates field, reservoir, time and
+        tick; individual steps handle other cases.
+
+        Parameters
+        ----------
+        model : Model
+            Pump, potential, boundary and built-in reservoir.
+        state : SimulationState
+            Mutable field ``(batch, component, *space)`` and time in ps.
+        n_steps : int
+            Number of configured time intervals to advance.
+        """
         if self._spinor:
             if (self.config.solver.cuda_graphs and not self._spinor_graphs_failed and
                     getattr(model.boundary.absorption, "after_step_is_noop", False) and
@@ -3791,7 +4088,25 @@ class RK4CudaSolver(AbstractSolver):
         ))
 
     def step(self, model, state, dt):
-        """Advance with CUDA kernels or CuPy stages for a custom reservoir model."""
+        """Advance the coupled state by one RK4 step on the current CUDA stream.
+
+        Producers, RK4 kernels, and consumers share the caller's current
+        stream. Custom reservoir models use CuPy stages.
+
+        Parameters
+        ----------
+        model : Model
+            Field and reservoir equations and pump source.
+        state : SimulationState
+            Mutable field and reservoir state with batch and spatial axes.
+        dt : float
+            Step duration in ps.
+
+        Returns
+        -------
+        StepReport
+            ``ACCEPTED`` after the state and time are advanced.
+        """
         if self._spinor:
             return self._step_spinor(model, state, dt)
         potential = model.potential
@@ -3879,7 +4194,7 @@ class RK4CudaSolver(AbstractSolver):
             for _ in reservoir0
         )
 
-        # All producers, RK4 kernels, and consumers use the caller's current stream.
+
         self._step_gpu(
             psi0, reservoir0, V_re_flat, V_im_flat, pumps, pump_scales,
             v_im_scale, psi_out, reservoir_out

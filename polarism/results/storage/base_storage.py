@@ -18,6 +18,20 @@ class StorageContext:
     maps batch positions to sweep positions, and ``member_seeds`` records their
     noise seeds. ``resume`` reopens existing output, while ``resume_time`` is
     the last restored simulation time used to trim saved frames.
+
+
+    Attributes
+    ----------
+    members : int or None
+        Number of sweep members, or None for an unbatched run.
+    member_indices : tuple[int, ...] or None
+        Global sweep indices in local member order.
+    member_seeds : tuple[int, ...] or None
+        Noise seeds in local member order.
+    resume : bool
+        Whether existing storage is reopened.
+    resume_time : float or None
+        Restored simulation time in ps.
     """
     members: int | None = None
     member_indices: tuple[int, ...] | None = None
@@ -27,7 +41,39 @@ class StorageContext:
 
 
 class BaseStorage(ABC):
-    """Store result batches in a common format."""
+    """Store result batches in a common format.
+
+    Attributes
+    ----------
+    output_dir : pathlib.Path
+        Destination directory.
+    batch_size : int
+        Maximum buffered frame count.
+    batch_count : int
+        Current buffered frame count.
+    total_saved : int
+        Frames written by this storage instance.
+    time_buffer : list[float]
+        Buffered times in ps.
+    field_buffers : dict[str, list[numpy.ndarray]]
+        Buffered spatial fields in result-node units.
+    scalar_buffers : dict[str, list[float]]
+        Buffered scalar observables.
+    scalar_group_buffers : dict
+        Buffered labelled scalar groups.
+    static_fields : dict[str, numpy.ndarray]
+        Spatial fields saved once, in each node's declared units.
+    node_metadata : dict[str, dict[str, str]]
+        Display labels and declared units keyed by node name.
+    members : int or None
+        Number of sweep members, or None for an unbatched run.
+    ndim : int
+        Number of spatial dimensions, 1 or 2.
+    components : int
+        Condensate component count, 1 or 2.
+    reservoir_components : int
+        Reservoir component count, 1 or 2.
+    """
     output_dir: Path
     batch_size: int
     batch_count: int
@@ -39,7 +85,15 @@ class BaseStorage(ABC):
     scalar_group_buffers: dict[str, dict[str, list[float]]]
 
     def __init__(self, output_dir: Path, batch_size: int) -> None:
-        """Set up common storage buffers."""
+        """Set up common storage buffers.
+
+        Parameters
+        ----------
+        output_dir : pathlib.Path
+            Directory receiving result files.
+        batch_size : int
+            Maximum number of saved time samples buffered before a write.
+        """
         self.output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.batch_size = batch_size
@@ -59,7 +113,22 @@ class BaseStorage(ABC):
         self.reservoir_components = 1
 
     def dataset_metadata(self, name: str, *, static: bool = False, field: bool = False) -> dict:
-        """Describe public dimensions and physical units of a saved array."""
+        """Describe public dimensions and physical units of a saved array.
+
+        Parameters
+        ----------
+    name : str
+        Saved result-node name used to select axis names and physical units.
+        static : bool
+            Whether the saved array has no time axis; default False.
+    field : bool
+        Whether to append spatial and component axes; default False.
+
+        Returns
+        -------
+        dict[str, object]
+            Label, ordered dimension names, and physical units for the dataset.
+        """
         axes = (["y", "x"] if self.ndim == 2 else ["x"])
         if name == "momentum_density" or self.components == 2 and name in {"momentum_density_plus", "momentum_density_minus"}:
             axes = [f"k{axis}" for axis in axes]
@@ -84,7 +153,23 @@ class BaseStorage(ABC):
         return {**self.node_metadata.get(name, {"label": name}), "dims": dims, "units": units}
 
     def add_to_batch(self, t: float, nodes: list, **context) -> None:
-        """Add one result step to the current batch."""
+        """Add one result step to the current batch.
+
+        Parameters
+        ----------
+    t : float
+        Time of this saved sample in ps.
+        nodes : list[ResultNode]
+            Result nodes in manager order, with save/expose flags and unit metadata.
+        context : mapping
+            Cached node pairs and optional scalar groups for this time sample.
+
+        Raises
+        ------
+    ValueError
+        Raised if a batched scalar or scalar-group value lacks one entry
+        per member.
+        """
         cached = context.get("cached", {})
         self.time_buffer.append(t)
 
@@ -142,30 +227,49 @@ class BaseStorage(ABC):
 
     @abstractmethod
     def dump_batch(self) -> None:
-        """Write the current batch to disk."""
+        """Write the current batch to disk.
+        """
         pass
 
     @abstractmethod
     def write_static(self, name: str, field: np.ndarray) -> None:
-        """Write a field shared by every frame."""
+        """Write a field shared by every frame.
+
+        Parameters
+        ----------
+    name : str
+        Saved result-node name.
+    field : numpy.ndarray
+        Spatial values with shape ``(ny, nx)`` or ``(nx,)``, optionally
+        prefixed by member or component axes; units follow the result node.
+        """
         pass
 
     @abstractmethod
     def finalize(self) -> None:
-        """Flush remaining data and close resources."""
+        """Flush remaining data and close resources.
+        """
         pass
 
     def flush(self) -> None:
-        """Persist all buffered frames without closing the storage."""
+        """Persist all buffered frames without closing the storage.
+        """
         if self.batch_count > 0:
             self.dump_batch()
 
     def set_stop_times(self, stop_times) -> None:
-        """Optionally write final stop times to backend metadata."""
+        """Optionally write final stop times to backend metadata.
+
+        Parameters
+        ----------
+        stop_times : array_like
+            Per-member final simulation times in ps.
+        """
         pass
 
     def _clear_buffers(self) -> None:
-        """Clear all in-memory buffers."""
+        """Clear all in-memory buffers.
+        """
         self.time_buffer.clear()
         self.field_buffers.clear()
         self.scalar_buffers.clear()

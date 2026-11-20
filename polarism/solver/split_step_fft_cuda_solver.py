@@ -21,7 +21,23 @@ if TYPE_CHECKING:
 
 
 def spinor_matrix_kernel_source(precision: str) -> str:
-    """Render a batched two-spectrum complex matrix product."""
+    """Render a batched two-spectrum complex matrix product.
+
+    Parameters
+    ----------
+    precision : str
+        CUDA precision, ``"single"`` or ``"double"``.
+
+    Returns
+    -------
+    str
+        CUDA source for the spinor matrix product.
+
+    Raises
+    ------
+    ValueError
+        If ``precision`` has another value.
+    """
     if precision not in ("single", "double"):
         raise ValueError("Invalid spinor spectral precision")
     real = "float" if precision == "single" else "double"
@@ -49,7 +65,25 @@ extern "C" __global__ void spinor_matrix_product(
 
 
 def apply_spinor_matrix_cuda(kernel, matrix, field, xp):
-    """Apply a contiguous 2×2 Fourier-space matrix to two components."""
+    """Multiply a two-component Fourier field by a spectral matrix on CUDA.
+
+    Parameters
+    ----------
+    kernel : cupy.RawKernel
+        Compiled matrix-product CUDA kernel.
+    matrix : cupy.ndarray
+        Complex matrix, axes ``(batch, 2, 2, *space)``.
+    field : cupy.ndarray
+        Complex field, axes ``(batch, 2, *space)``.
+    xp : module
+        CuPy backend used for contiguous arrays and output allocation.
+
+    Returns
+    -------
+    cupy.ndarray
+        Transformed field with the input shape and units if the matrix is
+        dimensionless; dtype is cast to the matrix dtype.
+    """
     field = field.astype(matrix.dtype, copy=False)
     spatial_n = int(np.prod(field.shape[2:]))
     total_n = field.shape[0] * spatial_n
@@ -64,7 +98,26 @@ def apply_spinor_matrix_cuda(kernel, matrix, field, xp):
 
 
 def spinor_spectral_kernel_source(precision: str) -> str:
-    """Render a two-spectrum Hermitian propagator built from compact (eps, z, u) planes."""
+    """Render the Hermitian two-component spectral propagation kernel.
+
+    The compact planes hold mean energy, half splitting and complex
+    off-diagonal coupling; the kernel applies exp(-i H dt / hbar).
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` or ``'double'`` CUDA arithmetic.
+
+    Returns
+    -------
+    str
+        CUDA source for the two-component spectral step.
+
+    Raises
+    ------
+    ValueError
+        If precision is not ``'single'`` or ``'double'``.
+    """
     if precision not in ("single", "double"):
         raise ValueError("Invalid spinor spectral precision")
     real = "float" if precision == "single" else "double"
@@ -101,8 +154,6 @@ extern "C" __global__ void spinor_spectral_step(
 '''
 
 
-# The same source is also compiled directly by the CPU-only NVRTC smoke test.
-# Reservoir state order is (active, inactive) for both two-field models.
 _LOCAL_KERNEL = r"""
 typedef {real} real;
 #define MODEL {model}
@@ -186,7 +237,30 @@ extern "C" __global__ void local_step(
 
 def kernel_source(precision: str, model: str, batched: bool = False,
                   physics_fields=()) -> str:
-    """Render a precision and reservoir CUDA variant for RawKernel or NVRTC."""
+    """Specialize scalar local Strang dynamics for precision and reservoir.
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` or ``'double'`` arithmetic.
+    model : str
+        ``'single'``, ``'double'``, ``'quadratic-double'``, ``'nonlinear'``
+        or ``'none'`` reservoir selector.
+    batched : bool
+        Whether source indexes per-member state and pump values.
+    physics_fields : tuple of str
+        Physics coefficients loaded separately for each member.
+
+    Returns
+    -------
+    str
+        CUDA source for exact local gain, phase and reservoir substeps.
+
+    Raises
+    ------
+    ValueError
+        If precision or reservoir selector is invalid.
+    """
     models = {"single": 0, "double": 1, "quadratic-double": 2,
               "nonlinear": 3, "none": 3}
     if precision not in {"single", "double"} or model not in models:
@@ -229,7 +303,32 @@ def kernel_source(precision: str, model: str, batched: bool = False,
 def spinor_local_source(precision: str, model: str, graph: bool = False,
                         noise: bool = False, terms=(), varying_potential=False,
                         drive=False, complex_potential=True) -> str:
-    """Render a paired local update with component and shared reservoirs."""
+    """Render paired local Strang dynamics and optional physics features.
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` or ``'double'`` CUDA arithmetic.
+    model : str
+        Built-in reservoir selector accepted by ``kernel_source``.
+    graph : bool
+        Whether graph-replay buffers hold sampled coefficients.
+    noise : bool
+        Whether to include a Wigner increment.
+    terms : sequence of ModelTerm
+        Extra CUDA local energy and rate snippets.
+    varying_potential : bool
+        Whether to sample a time-varying complex potential.
+    drive : bool
+        Whether to include coherent drive in the rotating frame.
+    complex_potential : bool
+        Whether the potential has an imaginary gain/loss part.
+
+    Returns
+    -------
+    str
+        CUDA source for the paired field and reservoir local step.
+    """
     real = "float" if precision == "single" else "double"
     prefix = kernel_source(precision, model).split('extern "C" __global__ void local_step(', 1)[0]
     scale_args = ("const real* scales, int scale_index" if graph else
@@ -507,6 +606,14 @@ class SplitStepFFTCudaSolver(AbstractSolver):
 
     The Wigner increment is added inside the local kernel, after the second
     reservoir half-step and before the second kinetic half-step.
+    FFT plans are created from contiguous templates because input fields may
+    be strided views. The spectral product is consumed by the inverse FFT
+    before the local kernel writes its output, so those operations share one
+    buffer.
+    Strang splitting is second order in time and Fourier spectral in space
+    on 1D or 2D periodic grids. Scalar and spinor fields with built-in or
+    quantitative plugin reservoirs are supported. Each step advances field,
+    reservoir state, time and tick.
     """
     injects_noise = True
     capabilities = SolverCapabilities(
@@ -521,6 +628,24 @@ class SplitStepFFTCudaSolver(AbstractSolver):
     )
 
     def __init__(self, config: Config, grid: SimulationGrid, model) -> None:
+        """Prepare CUDA spectral plans and local kernels for a periodic grid.
+
+        Parameters
+        ----------
+        config : Config
+            Solver precision, GPU selection and time interval in ps.
+        grid : SimulationGrid
+            1D or 2D periodic FFT grid with wavevectors in 1/um.
+        model : Model
+            Component count, dispersion, reservoir and batched physics.
+
+        Raises
+        ------
+        RuntimeError
+            If no active CuPy GPU backend is selected.
+        ValueError
+            If the grid is nonperiodic or kinetic relaxation is enabled.
+        """
         super().__init__(config, grid, model)
         if not compute_engine.use_gpu or getattr(self.xp, "__name__", "") != "cupy":
             raise RuntimeError("split-step-fft-cuda requires CuPy and an active CUDA GPU; use split-step-fft on CPU")
@@ -729,7 +854,7 @@ class SplitStepFFTCudaSolver(AbstractSolver):
     def _plan(self, array):
         key = (array.shape, array.dtype.str, int(self.xp.cuda.runtime.getDevice()))
         if key not in self._plan_cache:
-            # Plan from a C-contiguous template: callers may pass strided views.
+
             template = self.xp.empty(array.shape, dtype=array.dtype)
             self._plan_cache[key] = self._fft.get_fft_plan(template, axes=tuple(range(-self._ndim, 0)))
         return self._plan_cache[key]
@@ -1034,8 +1159,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         spectrum = tuple(xp.empty(self._shape, self._complex_dtype) for _ in range(2))
         local = xp.empty(self._shape, self._complex_dtype)
         out = xp.empty_like(local)
-        # The k-space product is consumed by the inverse FFT before the local
-        # kernel overwrites out, so both can share one buffer.
+
+
         multiplied = out
         field_shape = ((self._shape[0], self._spinor_res_components, *self._shape[2:])
                        if self._spinor else self._shape)
@@ -1142,6 +1267,21 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         return getattr(model.boundary.absorption, "after_step_is_noop", False)
 
     def advance(self, model, state, n_steps: int) -> None:
+        """Advance periodic Strang steps with reusable CUDA spectral plans.
+
+        Eligible reservoirs and boundary actions run in CUDA chunks or
+        graphs; other cases use individual steps. Each step updates field,
+        reservoir state, time and tick with second-order temporal coupling.
+
+        Parameters
+        ----------
+        model : Model
+            Potential, pump, reservoir and boundary action.
+        state : SimulationState
+            Mutable field ``(batch, component, *space)`` and time in ps.
+        n_steps : int
+            Number of configured time intervals.
+        """
         if self._spinor and not self._spinor_fast_supported(model):
             return super().advance(model, state, n_steps)
         """Run supported periodic chunks with planned FFTs and optional graphs."""
@@ -1325,7 +1465,30 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         state.t = state.t0 + state.step * self.config.solver.dt
 
     def step(self, model, state, dt):
-        """Advance K(dt/2) [R(dt/2) N(dt) R(dt/2)] K(dt/2)."""
+        """Advance ``K(dt/2) [R(dt/2) N(dt) R(dt/2)] K(dt/2)``.
+
+        ``K`` is the spectral kinetic step, ``R`` a reservoir half-step,
+        and ``N`` the local condensate step. Built-in diffusion uses the
+        periodic real-space Laplacian in ``reservoir.step``; plugin
+        reservoirs retain their own step semantics. Reservoir state order is
+        active then inactive for either two-field built-in model. The local
+        CUDA source is also compiled by the CPU-only NVRTC smoke test.
+
+        Parameters
+        ----------
+        model : Model
+            Physical model with reservoir, pump, potential, and boundary.
+        state : SimulationState
+            Mutable field and reservoir state, with batch, component, and
+            spatial axes.
+        dt : float
+            Step duration in ps.
+
+        Returns
+        -------
+        StepReport
+            ``ACCEPTED`` after the state and time are advanced.
+        """
         if self._spinor:
             if self._spinor_fast_supported(model):
                 self.advance(model, state, 1)
@@ -1362,8 +1525,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
             psi, fields = self._launch(model, psi, reservoir_state, potential, pumps, scales)
             reservoir.set_state(fields)
         else:
-            # Built-in diffusion uses periodic real_laplacian in reservoir.step;
-            # plugin reservoirs keep their own RK2 or other step semantics.
+
+
             dt = self.config.solver.dt
             p1, p2 = (evaluate_pump(pump, state.t + dt / 4),
                       evaluate_pump(pump, state.t + 3 * dt / 4))

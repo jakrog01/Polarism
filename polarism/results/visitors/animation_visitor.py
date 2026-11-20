@@ -68,6 +68,24 @@ class AnimationFieldSpec:
         Fixed ``(vmin, vmax)`` colour limits.  ``None`` → auto-sample from
         the first ``sample_frames`` frames.  **Set this for scientific
         accuracy when the field range changes significantly across the run.**
+
+
+    Attributes
+    ----------
+    source : str
+        Result-node name or raw-field key.
+    cmap : str
+        Matplotlib colormap name.
+    transform : str or None
+        'abs2', 'kspace_log', or None.
+    norm : str or None
+        'power' or None.
+    norm_gamma : float
+        Exponent for power normalization; default 0.3.
+    clim : tuple[float, float] or None
+        Fixed colour limits or None for sampled limits.
+    label : str or None
+        Optional title above the panel.
     """
     source: str
     cmap: str
@@ -109,6 +127,20 @@ class AnimationVisitor(ResultVisitor):
         exceed the sampled maximum.
     log_every : int
         Print a progress line every this many encoded frames.
+
+
+    Attributes
+    ----------
+    data_location : str
+        ``"device"`` requests backend-native frame arrays.
+    fatal_on_error : bool
+        False lets animation failure leave the simulation running.
+    member : int or None
+        Selected zero-based sweep member.
+    status : str
+        Encoding status: 'running', 'failed', or 'ok'.
+    error_message : str or None
+        Failure description, if encoding was aborted.
     """
 
     data_location: str = "device"
@@ -127,6 +159,31 @@ class AnimationVisitor(ResultVisitor):
         clim_margin: float = 0.10,
         log_every: int = 50,
     ) -> None:
+        """Configure panel rendering and delay encoder creation until frames arrive.
+
+        Parameters
+        ----------
+        output_path : str
+            Animation output path; encoder selection may change its extension.
+        panel_specs : list[AnimationFieldSpec]
+            Panel definitions in left-to-right render order.
+        fps : int
+            Encoded output frames per second; default 8.
+        target_seconds : int
+            Target animation duration in seconds for reporting; default 60.
+        backend : str
+            Encoder backend: 'auto', 'pynvvideocodec', or 'ffmpeg'; default 'auto'.
+        encoder_name : str
+            Preferred video encoder name, such as 'h264_nvenc'.
+        member : int or None
+            Zero-based sweep member to display or animate; None keeps the full unbatched field.
+        sample_frames : int
+            Number of initial frames used for automatic colour limits; default 50.
+        clim_margin : float
+            Fractional margin added to each sampled colour range; default 0.10.
+        log_every : int
+            Encoded frames between progress messages; default 50.
+        """
         self._output_path = output_path
         self._panel_specs = panel_specs
         self._fps = fps
@@ -168,7 +225,18 @@ class AnimationVisitor(ResultVisitor):
         )
 
     def needs(self, nodes: list) -> set[str]:
-        """Return node names this visitor requires when used via ResultsManager."""
+        """Return node names this visitor requires when used via ResultsManager.
+
+        Parameters
+        ----------
+        nodes : list[ResultNode]
+            Result nodes in manager order, with save/expose flags and unit metadata.
+
+        Returns
+        -------
+        set[str]
+            Names whose values must be computed for this visitor.
+        """
         return {spec.source for spec in self._panel_specs}
 
     def visit_all(self, nodes: list, t: float = 0.0, cached: dict | None = None, **context) -> None:
@@ -177,6 +245,17 @@ class AnimationVisitor(ResultVisitor):
         ``cached`` maps node name → ``(field_device, reduced_device)``.
         ``transform`` in each ``AnimationFieldSpec`` is **not** re-applied
         because the node's ``compute_fn`` already transformed the field.
+
+        Parameters
+        ----------
+        nodes : list[ResultNode]
+            Result nodes in manager order, with save/expose flags and unit metadata.
+        t : float or None
+            Simulation time in ps; None omits time from animation progress output.
+        cached : dict[str, tuple[array_like, object]] or None
+            Previously computed node values; arrays may include a leading member axis.
+        context : mapping
+            Additional manager context; unused by this visitor.
         """
         if cached is None:
             return
@@ -206,7 +285,8 @@ class AnimationVisitor(ResultVisitor):
         self._encode_frame(transformed, t=t)
 
     def _encode_frame(self, transformed: list[Any], t: float | None) -> None:
-        """Core encode path shared by visit_all and record_frame."""
+        """Core encode path shared by visit_all and record_frame.
+        """
         if self._encoder is None:
             all_fixed = all(spec.clim is not None for spec in self._panel_specs)
             if all_fixed and not self._sample_buf:
@@ -354,6 +434,11 @@ class AnimationVisitor(ResultVisitor):
         Terminates the ffmpeg subprocess without checking exit status.
         Sets :attr:`status` to ``"failed"`` and records the error message.
         Safe to call from an ``except`` block; never raises.
+
+        Parameters
+        ----------
+        exc : BaseException or None
+            Failure whose message is recorded, or None.
         """
         if exc is not None:
             self.error_message = str(exc)

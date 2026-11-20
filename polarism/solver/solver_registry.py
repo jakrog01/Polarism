@@ -13,5 +13,16 @@ available_solvers: Registry[type[AbstractSolver]] = Registry("solver")
 
 
 def register_solver(name: str) -> Callable[[type[AbstractSolver]], type[AbstractSolver]]:
-    """Return a decorator that registers a solver under ``name``."""
+    """Build a decorator for a named solver implementation.
+
+    Parameters
+    ----------
+    name : str
+        Unique key accepted as ``solver.method``.
+
+    Returns
+    -------
+    callable
+        Decorator that registers and returns the solver class.
+    """
     return available_solvers.register(name)

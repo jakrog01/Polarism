@@ -9,10 +9,20 @@ from polarism.dispersion import ParabolicDispersion
 
 @dataclass(frozen=True)
 class CoherentDrive:
-    """Hold F(r, t) = spatial * envelope(t) and the frame energy E_p.
+    """Represent the coherent source and rotating-frame energy.
 
     The source in dψ/dt is -i F(r, t)/ħ, while the frame contributes
     +i E_p ψ/ħ to the same derivative.
+
+    Attributes
+    ----------
+    spatial : array_like
+        Spatial source amplitude F(r, 0), in meV times field amplitude;
+        spatial axes are ``(nx,)`` or ``(ny, nx)``.
+    envelope : callable
+        Scalar time envelope evaluated at time in ps.
+    energy : float or array_like
+        Rotating-frame energy E_p in meV.
     """
     spatial: object
     envelope: object
@@ -20,12 +30,92 @@ class CoherentDrive:
 
 
 class Model:
-    """Collect the physical components passed to a solver."""
+    """Collect physical components and evaluate the reference field dynamics.
+
+    Attributes
+    ----------
+    grid : SimulationGrid
+        Spatial grid and boundary convention.
+    physics : BatchPhysics
+        Physical constants, possibly varying by batch member.
+    potential : array_like
+        Static potential including any absorber, in meV.
+    pump : object
+        Reservoir pump evaluated at simulation time in ps.
+    reservoir : AbstractReservoir
+        Reservoir state and rate equations.
+    boundary : BoundaryCondition
+        Boundary action applied by solvers after a step.
+    components : int
+        Number of condensate components: one for scalar, two for spinor.
+    precision : str
+        "single" or "double" numeric precision.
+    xp : module
+        NumPy or CuPy backend.
+    potential_static : array_like or None
+        Unmodulated external potential in meV.
+    cap : array_like or None
+        Complex absorbing potential in meV.
+    potential_envelope : callable or None
+        Dimensionless time multiplier evaluated in ps.
+    time_dependent_potential : bool
+        Whether potential_envelope is active.
+    drive : CoherentDrive or None
+        Coherent source and rotating-frame energy.
+    noise : object or None
+        Stochastic field update implementation.
+    terms : tuple[Term, ...]
+        Extra real energy or rate coefficients.
+    dispersion : object
+        Kinetic dispersion strategy.
+    pump_weights : array_like or None
+        Per-spin reservoir pump multipliers, dimensionless.
+    reservoir_components : int
+        Number of reservoir spin channels, one or two.
+    """
 
     def __init__(self, grid, physics, precision, potential, pump, reservoir,
                  boundary, noise=None, terms=(), dispersion=None, drive=None,
                  potential_static=None, cap=None, potential_envelope=None,
                  pump_weights=None, reservoir_components=1):
+        """Bind the arrays and strategies used by the reference equations.
+
+        Parameters
+        ----------
+        grid : SimulationGrid
+            One- or two-dimensional simulation grid, in µm.
+        physics : BatchPhysics
+            Per-member physical constants.
+        precision : str
+            Solver precision setting, ``"single"`` or ``"double"``.
+        potential : array_like
+            Potential including absorption, in meV; spatial axes are
+            ``(nx,)`` or ``(ny, nx)``.
+        pump : object
+            Reservoir pump source, evaluated at time in ps.
+        reservoir : AbstractReservoir
+            Reservoir rate model and state.
+        boundary : BoundaryCondition
+            Boundary action used after solver steps.
+        noise : object, optional
+            Stochastic field update, or ``None``.
+        terms : iterable, optional
+            Extra energy or rate terms contributing to the field equation.
+        dispersion : object, optional
+            Dispersion strategy; ``None`` selects parabolic dispersion.
+        drive : CoherentDrive, optional
+            Coherent source and rotating-frame energy.
+        potential_static : array_like, optional
+            Time-independent potential in meV, before the envelope and CAP.
+        cap : array_like, optional
+            Time-independent complex absorbing potential in meV.
+        potential_envelope : callable, optional
+            Dimensionless potential multiplier evaluated at time in ps.
+        pump_weights : array_like, optional
+            Per-spin pump weights for separate spin reservoirs.
+        reservoir_components : int, optional
+            Number of reservoir components, one or two.
+        """
         self.grid = grid
         self.physics = physics
         self.precision = precision
@@ -49,13 +139,35 @@ class Model:
         self.reservoir_components = reservoir_components
 
     def potential_at(self, t):
-        """Return V(r) f(t) + CAP, keeping the absorber time independent."""
+        """Evaluate ``V(r) f(t) + CAP`` without modulating absorption.
+
+        Parameters
+        ----------
+        t : float
+            Simulation time in ps.
+
+        Returns
+        -------
+        array_like
+            Potential in meV with the model's spatial shape.
+        """
         if not self.time_dependent_potential:
             return self.potential
         return self.potential_static * self.potential_envelope(t) + self.cap
 
     def drive_rhs(self, t):
-        """Return -i F(r, t)/ħ for the enabled coherent drive."""
+        """Evaluate the source ``-i F(r, t)/ħ`` in field units per ps.
+
+        Parameters
+        ----------
+        t : float
+            Simulation time in ps.
+
+        Returns
+        -------
+        array_like
+            Coherent source over the spatial grid, in field units per ps.
+        """
         return (-1j / self.physics.get("hbar")) * self.drive.spatial * self.drive.envelope(t)
 
     def drive_contribution(self, field, t):
@@ -64,6 +176,18 @@ class Model:
         For V = g = k = 0 without reservoir, dψ/dt =
         (i E_p/ħ - γ_C/2)ψ - i F/ħ, so
         ψ_ss = (-i F/ħ)/(γ_C/2 - i E_p/ħ).
+
+        Parameters
+        ----------
+        field : array_like
+            Condensate field with axes ``(batch, component, ny, nx)`` in 2D.
+        t : float
+            Simulation time in ps.
+
+        Returns
+        -------
+        array_like
+            Rotating-frame and source derivative, in field units per ps.
         """
         return (1j / self.physics.get("hbar")) * self.drive.energy * field + self.drive_rhs(t)
 
@@ -71,6 +195,20 @@ class Model:
         """Sum the extra terms into ``(energy, rate)`` coefficients.
 
         Call only when ``terms`` is not empty.
+
+        Parameters
+        ----------
+        field : array_like
+            Condensate field with batch, component, and spatial axes.
+        reservoir_fields : tuple of array_like
+            Reservoir densities in inverse µm squared.
+        t : float
+            Simulation time in ps.
+
+        Returns
+        -------
+        tuple
+            Sum of energy coefficients in meV and rate coefficients in ps⁻¹.
         """
         energy = rate = 0
         for term in self.terms:
@@ -82,12 +220,58 @@ class Model:
         return energy, rate
 
     def extra_rhs(self, field, reservoir_fields, t):
-        """Return the extra terms' contribution to ``d field / dt``."""
+        """Evaluate ``(-i energy/ħ + rate) * field`` for extra terms.
+
+        Parameters
+        ----------
+        field : array_like
+            Condensate field with batch, component, and spatial axes.
+        reservoir_fields : tuple of array_like
+            Reservoir densities in inverse µm squared.
+        t : float
+            Simulation time in ps.
+
+        Returns
+        -------
+        array_like
+            Extra field derivative in field units per ps.
+        """
         energy, rate = self.extra_coefficients(field, reservoir_fields, t)
         return (-1j / self.physics.get("hbar")) * energy * field + rate * field
 
     def rhs(self, field, reservoir_fields, t, out=None):
-        """Evaluate the finite-difference reference right-hand side."""
+        """Evaluate the coupled finite-difference field and reservoir rates.
+
+        For a scalar field, the implemented equation is::
+
+            dψ/dt = -i/ħ [-(ħ²/2m) ∇²ψ
+                    + (V + g_C|ψ|² + g_R n_A + g_I n_I)ψ]
+                    + (R n_A - γ_C)ψ/2
+                    + η n_A ħ ∇²ψ/(2m) + extra + drive
+
+        Positive ``γ_C`` is loss; positive ``R n_A`` is gain. Spinor mode
+        additionally includes opposite-spin density, Zeeman splitting, and
+        TE–TM coupling through ``_spinor_rhs``.
+
+        Parameters
+        ----------
+        field : array_like
+            Complex condensate field with axes ``(batch, component, ny, nx)``
+            in 2D or ``(batch, component, nx)`` in 1D.
+        reservoir_fields : tuple of array_like
+            Reservoir densities with batch, reservoir-component, and spatial
+            axes, in inverse µm squared.
+        t : float
+            Simulation time in ps.
+        out : array_like, optional
+            Workspace for the field Laplacian, with the field's shape.
+
+        Returns
+        -------
+        tuple
+            Field derivative in field units per ps and reservoir derivatives
+            in inverse µm squared per ps, preserving their input shapes.
+        """
         if self.components == 2:
             return self._spinor_rhs(field, reservoir_fields, t, out)
         from polarism.laser.pump_field import evaluate_pump

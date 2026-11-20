@@ -118,7 +118,25 @@ _fp64_notice_shown = False
 
 @dataclass(frozen=True)
 class RunEventView:
-    """Immutable event snapshot with read-only host arrays."""
+    """Provide an immutable snapshot to an event predicate.
+
+    Attributes
+    ----------
+    t : float
+        Snapshot time in ps.
+    step : int
+        Completed solver step count.
+    psi : numpy.ndarray
+        Read-only complex field in sqrt(1/um^2), with public state shape.
+    density : numpy.ndarray
+        Read-only |psi|^2 in 1/um^2, same shape as psi.
+    reservoir : tuple[numpy.ndarray, ...]
+        Read-only reservoir densities in 1/um^2, each with public axes.
+    batched : bool
+        Whether arrays include a leading batch axis.
+    batch_size : int
+        Number of sweep members.
+    """
     t: float
     step: int
     psi: np.ndarray
@@ -144,7 +162,39 @@ def _model_component(name: str) -> property:
 
 
 class SimulationController:
-    """Set up and run a full simulation."""
+    """Own a configured simulation and its output lifecycle.
+
+    Attributes
+    ----------
+    cfg : Config
+        Validated simulation settings.
+    grid : SimulationGrid
+        Spatial mesh, coordinates in um.
+    boundary_condition : BoundaryCondition
+        Solver boundary action and absorbing potential.
+    potential : ndarray
+        External and absorbing energy potential in meV, with grid axes.
+    pump_field : PumpField
+        Time-dependent reservoir injection in density per ps.
+    lasers : list
+        Configured incoherent pump sources.
+    reservoir : AbstractReservoir
+        Mutable reservoir densities in 1/um^2.
+    state : SimulationState
+        Condensate field and clock.
+    solver : AbstractSolver
+        Time integrator.
+    visualizer : RealTimeVisualization or None
+        Optional live field display.
+    next_viz_time : float
+        Next live display update time in ps.
+    results_manager : ResultsManager
+        Observable and result visitor coordinator.
+    storage_visitor : StorageVisitor or None
+        Optional persistent result writer.
+    animation_visitor : AnimationVisitor or None
+        Optional animation recorder.
+    """
     cfg: Config
     grid: SimulationGrid
     boundary_condition: BoundaryCondition = _model_component("boundary")
@@ -162,7 +212,25 @@ class SimulationController:
 
     def __init__(self, cfg: Config, members: list[dict] | None = None,
                  output_dir: str | Path | None = None, member_indices: list[int] | None = None):
-        """Set up the simulation from the config."""
+        """Assemble the configured mesh, model, solver, and result pipeline.
+
+        Parameters
+        ----------
+        cfg : Config
+            Simulation setup; lengths in um, times in ps, energies in meV.
+        members : list[dict] or None, default None
+            Nonempty per-member override mappings for a parameter sweep.
+        output_dir : str or pathlib.Path or None, default None
+            Optional output directory override.
+        member_indices : list[int] or None, default None
+            Original sweep indices corresponding to members.
+
+        Raises
+        ------
+        ValueError
+            If members is empty or result.view_member is outside the batch;
+            configuration and solver compatibility validation errors propagate.
+        """
         from polarism.sweep_config import apply_overrides
         if members is not None:
             load_plugins()
@@ -469,7 +537,13 @@ class SimulationController:
         self.add_visitor(self.animation_visitor)
 
     def add_visitor(self, visitor: ResultVisitor) -> None:
-        """Register a visitor and build result nodes if this is the first one."""
+        """Attach a result consumer, building nodes on first use.
+
+        Parameters
+        ----------
+        visitor : ResultVisitor
+            Consumer of recorded fields and observables.
+        """
         if not self.results_manager.nodes:
             self.results_manager.nodes = self._build_result_nodes()
         self.results_manager.add_visitor(visitor)
@@ -598,7 +672,26 @@ class SimulationController:
         return self.run_directory / "checkpoint.h5"
 
     def set_initial_state(self, psi, reservoir_state=None, t: float = 0.0) -> None:
-        """Set a real-space initial field and optional reservoir densities."""
+        """Replace the real-space field and optional reservoir state.
+
+        Parameters
+        ----------
+        psi : array_like
+            Complex field in sqrt(1/um^2), with spatial axes (nx,) or
+            (ny, nx), optional component axis of length 2, and optional
+            leading batch axis.
+        reservoir_state : iterable[ndarray] or None, default None
+            Reservoir density fields in 1/um^2, matching model state
+            shapes and order.
+        t : float, default 0
+            Finite nonnegative starting time in ps.
+
+        Raises
+        ------
+        ValueError
+            If field shape, component count, batch length, time, or
+            reservoir state shape is incompatible.
+        """
         shape = tuple(psi.shape)
         spatial = self.grid.shape
         public_rank = self.grid.ndim + (1 if self.state.components == 2 else 0)
@@ -672,7 +765,22 @@ class SimulationController:
         self._steady_density = None
 
     def add_event(self, callback, every: float) -> None:
-        """Call a predicate at every fixed-time interval in ps."""
+        """Schedule a stopping predicate at fixed step intervals.
+
+        Parameters
+        ----------
+        callback : callable
+            Predicate receiving a read-only RunEventView.
+        every : float
+            Positive interval in ps, an integer multiple of solver.dt.
+
+        Raises
+        ------
+        TypeError
+            If callback is not callable.
+        ConfigValidationError
+            Propagated when every is not a positive step multiple.
+        """
         if not callable(callback):
             raise TypeError("event callback must be callable")
         interval = _validate_time_multiple("event every", every, self.cfg.solver.dt)
@@ -734,7 +842,16 @@ class SimulationController:
         self._steady_last_step = self.state.step
 
     def save_checkpoint(self, path: str | os.PathLike) -> None:
-        """Atomically save the current state to an HDF5 checkpoint."""
+        """Write a version-two HDF5 snapshot with atomic replacement.
+
+        The file includes canonical condensate and reservoir fields,
+        configuration, time, and adaptive/accumulator state when present.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+            Checkpoint destination path; parent directories are created.
+        """
         from polarism import __version__
 
         target = Path(path)
@@ -799,7 +916,19 @@ class SimulationController:
                 os.unlink(temporary)
 
     def load_checkpoint(self, path: str | os.PathLike) -> None:
-        """Validate and restore a checkpoint for the current configuration."""
+        """Restore a compatible version-two HDF5 snapshot.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+            Existing checkpoint path.
+
+        Raises
+        ------
+        ValueError
+            If format version, model settings, mesh, field shapes, or
+            persisted runtime state conflict with this controller.
+        """
         with h5py.File(path, "r") as h5:
             version = h5.attrs.get("checkpoint_version")
             if version != 2:
@@ -924,7 +1053,14 @@ class SimulationController:
 
     @property
     def step_statistics(self):
-        """Return adaptive trial counts and accepted step sizes."""
+        """Access accepted step sizes and trial counts for adaptive runs.
+
+        Returns
+        -------
+        object or None
+            StepController statistics for an adaptive solver, or None for
+            fixed-step integration; time step values are in ps.
+        """
         return self._step_controller().statistics if self.cfg.solver.adaptive else None
 
     def _step_controller(self):
@@ -995,7 +1131,17 @@ class SimulationController:
         return lambda t: self.xp.asarray([envelope(t) for envelope in envelopes], dtype=dtype).reshape(shape)
 
     def run(self) -> None:
-        """Run the simulation loop."""
+        """Advance the model through its configured duration.
+
+        The loop records scheduled results, evaluates stop conditions,
+        runs event predicates, and writes configured checkpoints.
+
+        Raises
+        ------
+        ValueError
+            If a restored step exceeds total_time; time-multiple
+            validation errors from schedule setup propagate.
+        """
         self.pump_field.lasers = self.lasers
         dt = self.cfg.solver.dt
         n_steps = round(self.cfg.solver.total_time / dt)

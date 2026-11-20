@@ -13,12 +13,43 @@ from polarism.results.storage.storage_registry import register_storage
 
 @register_storage("json")
 class JSONStorage(BaseStorage):
-    """Store result batches in JSON files."""
+    """Store result batches in JSON files.
+
+    Attributes
+    ----------
+    output_dir : pathlib.Path
+        Result directory.
+    batch_number : int
+        Next numbered JSON batch.
+    metadata : dict
+        Dataset dimensions, units, configuration, and member information.
+    """
     output_dir: Path
     batch_number: int
 
     def __init__(self, output_dir: Path, batch_size: int, config, x, y, context: StorageContext):
-        """Set up JSON batch storage."""
+        """Set up JSON batch storage.
+
+        Parameters
+        ----------
+        output_dir : pathlib.Path
+            Directory receiving result files.
+        batch_size : int
+            Maximum number of saved time samples buffered before a write.
+        config : Config or None
+            Simulation configuration, or None when using backend defaults.
+        x : array_like or None
+            One-dimensional x grid coordinates in µm, or None.
+        y : array_like or None
+            One-dimensional y grid coordinates in µm for 2D grids, or None.
+    context : StorageContext
+        Member indices and seeds, plus resume state and restored time in ps.
+
+    Raises
+    ------
+    ValueError
+        Raised when resumed output declares a format version other than 3.
+        """
         super().__init__(output_dir, batch_size)
         self.ndim = config.grid.ndim if config is not None else (2 if y is not None else 1)
         self.components = 2 if config is not None and config.physics.spin == "spinor" else 1
@@ -60,7 +91,8 @@ class JSONStorage(BaseStorage):
                     grid_path.write_text(json.dumps(np.asarray(y).tolist()))
 
     def dump_batch(self) -> None:
-        """Write the current batch to JSON."""
+        """Write the current batch to JSON.
+        """
         if not self.time_buffer:
             return
 
@@ -105,7 +137,16 @@ class JSONStorage(BaseStorage):
         self._clear_buffers()
 
     def write_static(self, name: str, field: np.ndarray) -> None:
-        """Keep a static field for the first JSON batch."""
+        """Keep a static field for the first JSON batch.
+
+        Parameters
+        ----------
+    name : str
+        Saved result-node name.
+    field : numpy.ndarray
+        Spatial values with shape ``(ny, nx)`` or ``(nx,)``, optionally
+        prefixed by member or component axes; units follow the result node.
+        """
         metadata = self.dataset_metadata(name, static=True, field=True)
         if self.members is not None and field.ndim == self.ndim:
             metadata["dims"].remove("member")
@@ -113,23 +154,39 @@ class JSONStorage(BaseStorage):
 
     @staticmethod
     def _json_field(field: np.ndarray):
-        """Encode real or complex arrays as JSON values."""
+        """Encode real or complex arrays as JSON values.
+        """
         if np.iscomplexobj(field):
             return {"real": field.real.tolist(), "imag": field.imag.tolist()}
         return field.tolist()
 
     def finalize(self) -> None:
-        """Flush remaining data and close JSON storage."""
+        """Flush remaining data and close JSON storage.
+        """
         if self.batch_count > 0:
             self.dump_batch()
         (self.output_dir / "metadata.json").write_text(json.dumps(self.metadata, sort_keys=True))
 
     def set_stop_times(self, stop_times) -> None:
-        """Store stop times in the JSON metadata."""
+        """Store stop times in the JSON metadata.
+
+        Parameters
+        ----------
+        stop_times : array_like
+            Per-member final simulation times in ps.
+        """
         self.metadata["stop_time"] = np.asarray(stop_times, dtype=float).tolist()
 
     def write_accumulated(self, results, metadata) -> None:
-        """Keep final accumulated arrays in the metadata JSON section."""
+        """Keep final accumulated arrays in the metadata JSON section.
+
+        Parameters
+        ----------
+        results : mapping[str, AccumulatedResult]
+            Final observable records containing values, dimensions, units, and labels.
+        metadata : mapping[str, dict]
+            Sampling and normalization metadata keyed by observable name.
+        """
         self.metadata["accumulated"] = {
             name: {**metadata[name], "dims": result.dims, "units": result.units,
                    "label": result.label, "wigner_corrected": result.wigner_corrected,

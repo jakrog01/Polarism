@@ -23,7 +23,14 @@ if TYPE_CHECKING:
 
 @register_solver("ifrk-fft-cuda")
 class IFRKFFTCudaSolver(AbstractSolver):
-    """Stage-coupled spectral Lawson RK with a CPU and plugin-compatible path."""
+    """Integrate field and reservoir with stage-coupled spectral Lawson RK.
+
+    The selected explicit tableau sets time order, while FFT differentiation
+    is spectral on 1D or 2D periodic grids. Scalar and spinor fields and
+    built-in or quantitative plugin reservoirs are supported. The generic
+    path also supports CPU; a fused CuPy path handles eligible reservoirs.
+    Accepted steps advance field, reservoir, time and tick.
+    """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),
         grid_types=frozenset({"periodic"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -37,6 +44,22 @@ class IFRKFFTCudaSolver(AbstractSolver):
     )
 
     def __init__(self, config: Config, grid: SimulationGrid, model) -> None:
+        """Prepare Fourier operators, tableau and optional CUDA stage data.
+
+        Parameters
+        ----------
+        config : Config
+            Solver tableau, precision and configured interval in ps.
+        grid : SimulationGrid
+            Periodic 1D or 2D FFT grid with wavevectors in 1/um.
+        model : Model
+            Dispersion, component count and batched physics.
+
+        Raises
+        ------
+        ValueError
+            If the grid boundary is not periodic.
+        """
         super().__init__(config, grid, model)
         self._model_features = model
         self._ndim = grid.ndim
@@ -293,6 +316,27 @@ class IFRKFFTCudaSolver(AbstractSolver):
         return float(xp.max(member_errors))
 
     def step(self, model, state, dt):
+        """Advance coupled field and reservoir through one Lawson RK step.
+
+        Adaptive trials use the generic embedded tableau; fixed trials may
+        use fused CUDA stages. An accepted fixed trial advances field,
+        reservoir, time and tick.
+
+        Parameters
+        ----------
+        model : Model
+            Potential, pump, reservoir and optional terms.
+        state : SimulationState
+            Mutable real or Fourier field and time in ps.
+        dt : float
+            Trial duration in ps; adaptive mode uses it directly.
+
+        Returns
+        -------
+        StepReport
+            Acceptance and embedded error for adaptive trials, or accepted
+            fixed-step report.
+        """
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir
@@ -311,6 +355,20 @@ class IFRKFFTCudaSolver(AbstractSolver):
         return ACCEPTED
 
     def advance(self, model, state, n_steps: int) -> None:
+        """Advance nominal ticks, batching eligible fixed steps on CUDA.
+
+        Adaptive trials use the shared controller. Fixed fused steps keep
+        the periodic spectral field on device and advance reservoir state.
+
+        Parameters
+        ----------
+        model : Model
+            Physical model and reservoir.
+        state : SimulationState
+            Mutable field and time in ps.
+        n_steps : int
+            Number of configured time intervals.
+        """
         if self.config.solver.adaptive:
             return super().advance(model, state, n_steps)
         potential = model.potential

@@ -32,15 +32,45 @@ class NoAbsorptionStrategy(AbsorptionStrategy):
         absorption_cfg: BoundaryConditionParameters | None,
         physics_constants: PhysicsConstants | None,
     ):
-        """Set up the no absorption strategy."""
+        """Set up the no absorption strategy.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        grid : SimulationGrid | None
+            Simulation grid with spatial axes (nx,) or (ny, nx), coordinates in um.
+        absorption_cfg : BoundaryConditionParameters | None
+            Absorption type, edge width, and strength in 1/ps.
+        physics_constants : PhysicsConstants | None
+            Physical constants including hbar in meV ps."""
         super().__init__()
 
     def get_potential_distribution(self) -> Union[np.ndarray, cp.ndarray]:
-        """Return potential distribution."""
+        """Return potential distribution.
+
+        Uses the configured model and grid state.
+
+        Returns
+        -------
+        array_like or float
+            Complex CAP potential in meV or scalar zero."""
         return 0.0
 
     def apply_absorption(
         self, psi: Union[np.ndarray, cp.ndarray]
     ) -> Union[np.ndarray, cp.ndarray]:
-        """Apply absorption."""
+        """Apply absorption.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        psi : numpy.ndarray or cupy.ndarray
+            Complex field shaped (batch, component, nx) or (batch, component, ny, nx).
+
+        Returns
+        -------
+        array_like
+            Field shaped like psi after optional attenuation."""
         return psi

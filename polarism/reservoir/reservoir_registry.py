@@ -13,5 +13,17 @@ available_reservoirs: Registry[type[AbstractReservoir]] = Registry("reservoir")
 
 
 def register_reservoir(name: str) -> Callable[[type[AbstractReservoir]], type[AbstractReservoir]]:
-    """Return a decorator that registers a reservoir under ``name``."""
+    """Return a decorator that registers a reservoir under ``name``.
+
+    Uses the configured model and grid state.
+
+    Parameters
+    ----------
+    name : str
+        Registry key selecting this implementation.
+
+    Returns
+    -------
+    Callable
+        Decorator registering a reservoir class."""
     return available_reservoirs.register(name)

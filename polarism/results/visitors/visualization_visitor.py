@@ -7,20 +7,55 @@ from polarism.results.visitors.result_visitor import ResultVisitor
 
 
 class VisualizationVisitor(ResultVisitor):
-    """Send result nodes to the live visualizer."""
+    """Send result nodes to the live visualizer.
+
+    Attributes
+    ----------
+    visualizer : RealTimeVisualization
+        Live display receiving selected results.
+    member : int or None
+        Selected zero-based member, if batched.
+    """
     visualizer: RealTimeVisualization
 
     def __init__(self, visualizer: RealTimeVisualization, member: int | None = None):
-        """Store the live visualizer."""
+        """Store the live visualizer.
+
+        Parameters
+        ----------
+        visualizer : RealTimeVisualization
+            Live visualizer receiving one selected member’s fields and scalars.
+        member : int or None
+            Zero-based sweep member to display or animate; None keeps the full unbatched field.
+        """
         self.visualizer = visualizer
         self.member = member
 
     def needs(self, nodes: list[ResultNode]) -> set[str]:
-        """Return names of nodes that are exposed for visualization."""
+        """Return names of nodes that are exposed for visualization.
+
+        Parameters
+        ----------
+        nodes : list[ResultNode]
+            Result nodes in manager order, with save/expose flags and unit metadata.
+
+        Returns
+        -------
+        set[str]
+            Names whose values must be computed for this visitor.
+        """
         return {n.name for n in nodes if n.expose}
 
     def visit_all(self, nodes: list[ResultNode], **context):
-        """Send one result step to the visualizer."""
+        """Send one result step to the visualizer.
+
+        Parameters
+        ----------
+        nodes : list[ResultNode]
+            Result nodes in manager order, with save/expose flags and unit metadata.
+        context : mapping
+            Cached node pairs, time in ps, and optional scalar groups.
+        """
         cached = context.get("cached", {})
         fields = {}
         scalars = {}

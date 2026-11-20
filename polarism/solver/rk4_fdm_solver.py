@@ -13,7 +13,14 @@ if TYPE_CHECKING:
 
 @register_solver("rk4-fdm")
 class RK4FDMSolver(AbstractSolver):
-    """Solve the model with finite-difference RK4."""
+    """Integrate field and reservoir with coupled classical RK4 stages.
+
+    The centered Laplacian is second order in space and RK4 is fourth order
+    in time. One- or two-dimensional periodic and closed-interval grids,
+    scalar or spinor fields, and built-in or quantitative plugin reservoirs
+    are supported. Each accepted step advances ``state.field``, ``state.t``,
+    ``state.step`` and reservoir state together.
+    """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),
         grid_types=frozenset({"periodic", "closed-interval"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -25,7 +32,17 @@ class RK4FDMSolver(AbstractSolver):
         description='Reference FDM RK4. Stage-coupled reservoir (psi and reservoir advance through the same 4 RK4 stages). Works with all grid types.',
     )
     def __init__(self, config: Config, grid: SimulationGrid, model):
-        """Set up the rk 4 fdm solver."""
+        """Bind model physics and backend for the reference RK4 scheme.
+
+        Parameters
+        ----------
+        config : Config
+            Physics and solver settings; configured ``dt`` is in ps.
+        grid : SimulationGrid
+            One- or two-dimensional finite-difference grid in um.
+        model : Model
+            GPE model with a reservoir providing stage derivatives.
+        """
         super().__init__(config, grid, model)
 
     @staticmethod
@@ -34,7 +51,28 @@ class RK4FDMSolver(AbstractSolver):
         return tuple(a + scalar * b for a, b in zip(t1, t2))
 
     def step(self, model, state, dt):
-        """Advance the solver by one time step."""
+        """Advance field and reservoir through four coupled RK4 stages.
+
+        The scheme is fourth order in time and uses the model's second-order
+        spatial finite differences. The configured ``dt`` is used; the
+        argument is accepted for the common solver interface. Boundary
+        action is applied to the completed field.
+
+        Parameters
+        ----------
+        model : Model
+            GPE right-hand side, reservoir and boundary condition.
+        state : SimulationState
+            Mutable field ``(batch, component, *space)`` and time in ps.
+        dt : float
+            Requested interval in ps; this implementation uses configured dt.
+
+        Returns
+        -------
+        StepReport
+            Accepted fixed-step report after field, reservoir, time and tick
+            have advanced.
+        """
         reservoir = model.reservoir
         boundary_condition = model.boundary
         self.batch_physics.check(state.field, getattr(state, "components", 1))

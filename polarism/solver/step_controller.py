@@ -6,9 +6,35 @@ import sys
 
 
 class StepController:
-    """Choose trial sizes using an embedded error estimate and PI feedback."""
+    """Choose adaptive trial sizes with an embedded error estimate and PI feedback.
+
+    Attributes
+    ----------
+    dt_max : float or None
+        Upper bound on trial duration in ps.
+    h_next : float
+        Proposed next trial duration in ps.
+    k : int
+        Error-order exponent derived from the embedded tableau.
+    err_prev : float
+        Previous normalized error used in PI feedback.
+    no_growth : bool
+        Whether a rejected trial inhibits the next growth factor.
+    accepted, rejected : int
+        Counts of completed and rejected trials.
+    dt_min, dt_max_used, dt_last : float
+        Smallest, largest and most recent accepted durations in ps.
+    """
 
     def __init__(self, solver):
+        """Initialize feedback and counters from a solver's tableau.
+
+        Parameters
+        ----------
+        solver : AbstractSolver
+            Adaptive solver with configured ``dt`` and optional ``dt_max``
+            in ps and a registered embedded Runge-Kutta tableau.
+        """
         from polarism.solver.tableaus import TABLEAUS
 
         self.dt_max = solver.config.solver.dt_max
@@ -25,17 +51,35 @@ class StepController:
 
     @property
     def statistics(self):
-        """Return host-side counters and accepted trial sizes."""
+        """Expose accepted and rejected counts and accepted time intervals.
+
+        Returns
+        -------
+        dict[str, int or float]
+            Counts and minimum, maximum and latest accepted ``dt`` in ps.
+        """
         return dict(accepted=self.accepted, rejected=self.rejected,
                     dt_min=self.dt_min, dt_max=self.dt_max_used, dt_last=self.dt_last)
 
     def state_dict(self):
-        """Return the data needed to continue the exact trial sequence."""
+        """Serialize feedback and counters for an exact adaptive restart.
+
+        Returns
+        -------
+        dict[str, int or float]
+            Proposed step in ps, previous normalized error and statistics.
+        """
         return dict(h_next=self.h_next, err_prev=self.err_prev,
                     **self.statistics)
 
     def load_state_dict(self, values):
-        """Restore the trial sequence and statistics."""
+        """Restore proposed step, feedback error and trial counters.
+
+        Parameters
+        ----------
+        values : dict[str, int or float]
+            Mapping produced by ``state_dict``; time entries are in ps.
+        """
         self.h_next = float(values["h_next"])
         self.err_prev = float(values["err_prev"])
         self.no_growth = False
@@ -46,7 +90,32 @@ class StepController:
         self.dt_last = float(values["dt_last"])
 
     def trial(self, solver, model, state, target):
-        """Run one trial, update feedback and return whether it was accepted."""
+        """Try one adaptive interval and update the PI step-size feedback.
+
+        The trial is clamped to the target time. Accepted trials update
+        statistics and the next proposal; rejected trials inhibit growth.
+
+        Parameters
+        ----------
+        solver : AbstractSolver
+            Solver whose ``step`` returns an embedded error report.
+        model : Model
+            GPE model and reservoir passed to the solver.
+        state : SimulationState
+            Mutable state whose ``t`` is measured in ps.
+        target : float
+            End time of the nominal interval in ps.
+
+        Returns
+        -------
+        bool
+            Whether the trial was accepted.
+
+        Raises
+        ------
+        RuntimeError
+            If the remaining interval is below floating-point time resolution.
+        """
         proposal = self.h_next
         clamped = proposal >= target - state.t
         h = target - state.t if clamped else proposal

@@ -22,7 +22,15 @@ if TYPE_CHECKING:
 
 @register_solver("split-step-fft")
 class SplitStepFFTSolver(AbstractSolver):
-    """Solve the model with split-step FFT."""
+    """Integrate periodic fields with second-order spectral Strang splitting.
+
+    FFT kinetic half steps surround an exact local gain and phase step;
+    reservoir half steps use midpoint sampling. Space is spectrally resolved
+    on periodic 1D or 2D grids for scalar or spinor fields. Built-in and
+    quantitative plugin reservoirs are supported. Each step advances
+    ``state.field``, ``state.t``, ``state.step`` and the reservoir; Wigner
+    noise is inserted before the final kinetic half step.
+    """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),
         grid_types=frozenset({"periodic"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -37,7 +45,17 @@ class SplitStepFFTSolver(AbstractSolver):
     _kinetic_propagator_half: Union[np.ndarray, cp.ndarray]
 
     def __init__(self, config: Config, grid: SimulationGrid, model):
-        """Set up the split step fft solver."""
+        """Precompute the half-step spectral propagator in model precision.
+
+        Parameters
+        ----------
+        config : Config
+            Solver settings including configured duration in ps.
+        grid : SimulationGrid
+            Periodic 1D or 2D FFT grid with wavevectors in 1/um.
+        model : Model
+            Dispersion, components and batched physics parameters.
+        """
         super().__init__(config, grid, model)
         self._time_dependent_potential = model.time_dependent_potential
         self._fft = self.xp.fft.fft if grid.ndim == 1 else self.xp.fft.fft2
@@ -95,7 +113,27 @@ class SplitStepFFTSolver(AbstractSolver):
         reservoir.set_state(tuple(value + dt * slope for value, slope in zip(state, second)))
 
     def step(self, model, state, dt):
-        """Advance the solver by one time step."""
+        """Apply reservoir, kinetic and local Strang substeps in order.
+
+        The local amplitude uses gain ``(R*nR - gamma_C)/2 + Im(V)/hbar``;
+        the phase rotates with negative sign under positive energy. The
+        configured dt is used, with second-order time and spectral space
+        accuracy on periodic grids.
+
+        Parameters
+        ----------
+        model : Model
+            Pump, reservoir, potential, dispersion and boundary action.
+        state : SimulationState
+            Mutable field ``(batch, component, *space)`` and time in ps.
+        dt : float
+            Requested interval in ps; configured dt is used by this solver.
+
+        Returns
+        -------
+        StepReport
+            Accepted report after field, reservoir, time and tick advance.
+        """
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir

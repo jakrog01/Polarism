@@ -53,9 +53,34 @@ extern "C" __global__ void pump_combine_members(
 
 
 class CudaPumpCombiner:
-    """Keep stacked envelopes, coefficient storage, and reusable output arrays."""
+    """Combine separable pump envelopes and time coefficients on CUDA.
+
+    Attributes
+    ----------
+    xp : module
+        CuPy backend supplying raw kernels and device arrays.
+    dtype : dtype
+        Real float32 or float64 pump arithmetic.
+    n : int
+        Number of output entries, including batch axes when present.
+    env, coeffs : cupy.ndarray
+        Cached spatial envelopes and sampled time coefficients.
+    out : tuple of cupy.ndarray
+        Reusable pump output arrays, each with ``n`` entries.
+    """
 
     def __init__(self, xp, dtype, n):
+        """Compile the pump-combination kernel and retain output geometry.
+
+        Parameters
+        ----------
+        xp : module
+            CuPy array backend.
+        dtype : dtype
+            ``xp.float32`` or ``xp.float64`` pump dtype.
+        n : int
+            Flattened output size across batch and spatial axes.
+        """
         self.xp = xp
         self.dtype = dtype
         self.n = n
@@ -67,6 +92,26 @@ class CudaPumpCombiner:
         self._kernel.compile()
 
     def prepare(self, terms, outputs, samples, shape=None):
+        """Cache envelopes and allocate coefficient and output buffers.
+
+        Parameters
+        ----------
+        terms : sequence of tuple
+            ``(envelope, coefficient(t))`` pairs; envelope values use pump
+            rate units and coefficient functions accept time in ps.
+        outputs : int
+            Number of reusable output arrays.
+        samples : int
+            Number of time samples held in the coefficient buffer.
+        shape : tuple[int, ...] or None
+            Optional canonical ``(batch, component, ny, nx)`` output shape;
+            selects shared or batched envelopes.
+
+        Raises
+        ------
+        ValueError
+            If a batched envelope has neither shared 2D nor full output size.
+        """
         envelopes = tuple(term[0] for term in terms)
         batched = shape is not None and len(shape) == 4
         member_coefficients = batched and any(np.ndim(term[1](0.0)) != 0 for term in terms)
@@ -124,6 +169,22 @@ class CudaPumpCombiner:
             self._batched = batched
 
     def coefficients(self, terms, times, stream):
+        """Sample temporal pump coefficients and upload them on a CUDA stream.
+
+        Parameters
+        ----------
+        terms : sequence of tuple
+            Envelope and coefficient-function pairs used by ``prepare``.
+        times : sequence of float
+            Sampling times in ps.
+        stream : cupy.cuda.Stream
+            Stream receiving the asynchronous coefficient upload.
+
+        Returns
+        -------
+        numpy.ndarray
+            Flattened host coefficients in the selected real dtype.
+        """
         dtype = np.float32 if self.dtype == self.xp.float32 else np.float64
         if self._member_coefficients:
             host = np.asarray([
@@ -139,6 +200,20 @@ class CudaPumpCombiner:
         return host
 
     def combine(self, sample, output):
+        """Sum spatial envelopes weighted by one sampled coefficient set.
+
+        Parameters
+        ----------
+        sample : int
+            Index into coefficient samples uploaded by ``coefficients``.
+        output : int
+            Index of the reusable output buffer.
+
+        Returns
+        -------
+        cupy.ndarray
+            Flattened pump values of length ``n`` in the terms' units.
+        """
         count = len(self._envelopes)
         launch = ((self.n + 255) // 256,)
         block = (256,)
@@ -161,6 +236,14 @@ class CudaPumpCombiner:
 
     @property
     def signature(self):
+        """Expose buffer identities and layout for CUDA graph invalidation.
+
+        Returns
+        -------
+        tuple
+            Envelope count and identities, batching flags, and device
+            addresses of input, coefficient and output buffers.
+        """
         return (len(self._envelopes), tuple(id(e) for e in self._envelopes),
                 self._batched, self._member_coefficients,
                 int(self.env.data.ptr), int(self.coeffs.data.ptr),

@@ -61,6 +61,14 @@ def make_initial_psi(
     Returns
     -------
     psi : array, shape ``shape``, dtype cdtype
+        Initial complex field with RMS amplitude ``eps`` except in ``none``
+        and the legacy uniform mode; field units follow ``eps``.
+
+    Raises
+    ------
+    ValueError
+        If the mode is unknown, the filtered mode has no cutoff, or the
+        cutoff leaves too few Fourier modes for a nonzero field.
     """
     if cdtype is None:
         cdtype = xp.complex128

@@ -6,9 +6,32 @@ from polarism.initial_condition.initial_condition_registry import available_init
 
 
 def create_initial_condition(grid, cfg: InitialConditionParameters, xp, cdtype):
-    """Return the deterministic start field, or ``None`` for the ``zero`` condition.
+    """Build the selected deterministic starting field.
 
-    Returning ``None`` lets the caller keep the noise-only field untouched.
+    Returning None for "zero" preserves the caller's noise-only field.
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Spatial mesh of shape (nx,) or (ny, nx).
+    cfg : InitialConditionParameters
+        Registered type and its field parameters.
+    xp : module
+        NumPy or CuPy destination backend.
+    cdtype : dtype
+        Complex output dtype.
+
+    Returns
+    -------
+    ndarray or None
+        Complex field of grid.shape or (2, *grid.shape), in
+        sqrt(1/um^2), or None for "zero".
+
+    Raises
+    ------
+    ValueError
+        If a factory returns a shape incompatible with the grid;
+        registry and factory validation errors propagate.
     """
     factory = available_initial_conditions.lookup(cfg.type)
     if cfg.type == "zero":

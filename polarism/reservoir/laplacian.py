@@ -7,9 +7,30 @@ from typing import Any
 def real_laplacian(field: Any, xp: Any, dx: float, dy: float | None, grid_type: str) -> Any:
     """Return the finite-difference Laplacian of a real reservoir field.
 
-    Periodic grids wrap at the boundary.  Closed-interval grids use the same
-    mirrored Neumann boundary convention as the finite-difference psi solvers.
-    """
+    Periodic grids wrap; closed-interval grids mirror edge neighbors for a Neumann boundary.
+
+    Parameters
+    ----------
+    field : Any
+        Real reservoir field with trailing grid axes.
+    xp : Any
+        NumPy or CuPy array module.
+    dx : float
+        X grid spacing in um.
+    dy : float | None
+        Y grid spacing in um, or None for 1D.
+    grid_type : str
+        Boundary convention, periodic or closed-interval.
+
+    Returns
+    -------
+    array_like
+        Finite-difference Laplacian shaped like field, in density/um^2.
+
+    Raises
+    ------
+    ValueError
+        If grid_type is unsupported."""
     inv_dx2 = 1.0 / (dx * dx)
     if dy is None:
         if grid_type == "periodic":

@@ -15,7 +15,18 @@ if TYPE_CHECKING:
 
 
 class AbsorptionStrategy(ABC):
-    """Define the interface for boundary absorption."""
+    """Define the contract for spatial boundary attenuation.
+
+    Concrete strategies provide either a complex potential before a solver
+    step or an amplitude mask afterward. Periodic grids wrap across edges;
+    closed-interval grids use mirrored Neumann edge values for spatial
+    finite differences.
+
+    Attributes
+    ----------
+    after_step_is_noop : bool
+        Whether the strategy leaves the field unchanged after each step.
+    """
     after_step_is_noop: bool = False
 
     @abstractmethod
@@ -25,24 +36,69 @@ class AbsorptionStrategy(ABC):
 
     @abstractmethod
     def get_potential_distribution(self) -> Union[np.ndarray, cp.ndarray]:
-        """Return potential distribution."""
+        """Return potential distribution.
+
+        Uses the configured model and grid state.
+
+        Returns
+        -------
+        array_like or float
+            Complex CAP potential in meV or scalar zero."""
         pass
 
     def set_time_step(self, dt: float) -> None:
-        """Receive the solver time step before the first ``apply_absorption`` call."""
+        """Receive the solver time step before the first ``apply_absorption`` call.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        dt : float
+            Solver step duration in ps."""
 
     @abstractmethod
     def apply_absorption(
         self, psi: Union[np.ndarray, cp.ndarray]
     ) -> Union[np.ndarray, cp.ndarray]:
-        """Apply absorption."""
+        """Apply absorption.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        psi : numpy.ndarray or cupy.ndarray
+            Complex field shaped (batch, component, nx) or (batch, component, ny, nx).
+
+        Returns
+        -------
+        array_like
+            Field shaped like psi after optional attenuation."""
         return psi
 
 
 def create_absorption_profile(
     shape: tuple[int, ...], cfg_absorption: BoundaryConditionParameters
 ) -> Union[np.ndarray, cp.ndarray]:
-    """Create absorption profile."""
+    """Create absorption profile.
+
+    Uses the configured model and grid state.
+
+    Parameters
+    ----------
+    shape : tuple[int, ...]
+        Spatial shape (nx,) or (ny, nx).
+    cfg_absorption : BoundaryConditionParameters
+        Absorption profile type sin2 or parabolic and fractional edge width.
+
+    Returns
+    -------
+    numpy.ndarray or cupy.ndarray
+        Dimensionless symmetric edge ramp of shape shape.
+
+    Raises
+    ------
+    ValueError
+        If a positive-width profile has unsupported type."""
     xp = compute_engine.xp
     nx = shape[-1]
     if len(shape) == 1:

@@ -13,12 +13,45 @@ from polarism.results.storage.storage_registry import register_storage
 
 @register_storage("npy")
 class NPYStorage(BaseStorage):
-    """Store result batches in NumPy files."""
+    """Store result batches in NumPy files.
+
+    Attributes
+    ----------
+    output_dir : pathlib.Path
+        Result directory.
+    batch_number : int
+        Next numbered NPZ batch.
+    compress : bool
+        Whether batches use compressed NPZ encoding.
+    metadata : dict
+        Dataset dimensions, units, configuration, and member information.
+    """
     output_dir: Path
     batch_number: int
 
     def __init__(self, output_dir: Path, batch_size: int, config, x, y, context: StorageContext):
-        """Set up NumPy batch storage."""
+        """Set up NumPy batch storage.
+
+        Parameters
+        ----------
+        output_dir : pathlib.Path
+            Directory receiving result files.
+        batch_size : int
+            Maximum number of saved time samples buffered before a write.
+        config : Config or None
+            Simulation configuration, or None when using backend defaults.
+        x : array_like or None
+            One-dimensional x grid coordinates in µm, or None.
+        y : array_like or None
+            One-dimensional y grid coordinates in µm for 2D grids, or None.
+    context : StorageContext
+        Member indices and seeds, plus resume state and restored time in ps.
+
+    Raises
+    ------
+    ValueError
+        Raised when resumed output declares a format version other than 3.
+        """
         super().__init__(output_dir, batch_size)
         self.ndim = config.grid.ndim if config is not None else (2 if y is not None else 1)
         self.components = 2 if config is not None and config.physics.spin == "spinor" else 1
@@ -61,7 +94,8 @@ class NPYStorage(BaseStorage):
             self.metadata["datasets"]["grid/y"] = {"units": "µm", "dims": ["y"]}
 
     def dump_batch(self) -> None:
-        """Write the current batch to NumPy files."""
+        """Write the current batch to NumPy files.
+        """
         if not self.time_buffer:
             return
 
@@ -96,7 +130,16 @@ class NPYStorage(BaseStorage):
         self._clear_buffers()
 
     def write_static(self, name: str, field: np.ndarray) -> None:
-        """Store a field once as a NumPy file."""
+        """Store a field once as a NumPy file.
+
+        Parameters
+        ----------
+    name : str
+        Saved result-node name.
+    field : numpy.ndarray
+        Spatial values with shape ``(ny, nx)`` or ``(nx,)``, optionally
+        prefixed by member or component axes; units follow the result node.
+        """
         path = self.output_dir / f"static_{name}.npy"
         if not self._resume or not path.exists():
             np.save(path, field)
@@ -106,7 +149,8 @@ class NPYStorage(BaseStorage):
         self.metadata["datasets"][f"static/{name}"] = metadata
 
     def finalize(self) -> None:
-        """Flush remaining data and close NumPy storage."""
+        """Flush remaining data and close NumPy storage.
+        """
         if self.batch_count > 0:
             self.dump_batch()
         path = self.output_dir / "metadata.json"
@@ -121,11 +165,25 @@ class NPYStorage(BaseStorage):
         path.write_text(json.dumps(self.metadata, sort_keys=True))
 
     def set_stop_times(self, stop_times) -> None:
-        """Store stop times in the NumPy metadata."""
+        """Store stop times in the NumPy metadata.
+
+        Parameters
+        ----------
+        stop_times : array_like
+            Per-member final simulation times in ps.
+        """
         self.metadata["stop_time"] = np.asarray(stop_times, dtype=float).tolist()
 
     def write_accumulated(self, results, metadata) -> None:
-        """Write final arrays and their metadata."""
+        """Write final arrays and their metadata.
+
+        Parameters
+        ----------
+        results : mapping[str, AccumulatedResult]
+            Final observable records containing values, dimensions, units, and labels.
+        metadata : mapping[str, dict]
+            Sampling and normalization metadata keyed by observable name.
+        """
         self.metadata["accumulated"] = {}
         for name, result in results.items():
             np.save(self.output_dir / f"accumulated_{name}.npy", result.value)

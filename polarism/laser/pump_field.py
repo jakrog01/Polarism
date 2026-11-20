@@ -14,7 +14,21 @@ def _scalar_settings(laser):
 
 
 def evaluate_pump(pump, t):
-    """Evaluate a vector coefficient with its member axis when present."""
+    """Evaluate a vector coefficient with its member axis when present.
+
+    Uses the configured model and grid state.
+
+    Parameters
+    ----------
+    pump : object
+        Pump field or callable, as required by the caller.
+    t : object
+        Evaluation time in ps.
+
+    Returns
+    -------
+    array_like
+        Total pump field with spatial axes and optional member axis."""
     terms = pump.separable_terms() if hasattr(pump, "separable_terms") else None
     if terms is None and hasattr(pump, "separable_term"):
         term = pump.separable_term()
@@ -35,9 +49,31 @@ def evaluate_pump(pump, t):
 
 
 class PumpField:
-    """Evaluate laser fields while exposing a single cached spatial envelope."""
+    """Sum configured laser fields on a common grid.
+
+    Attributes
+    ----------
+    lasers : sequence[AbstractLaser]
+        Lasers contributing to the pump.
+    grid : SimulationGrid
+        Grid on which each laser is evaluated.
+    precision : str
+        Floating precision used for an empty pump.
+    """
 
     def __init__(self, lasers, grid, precision: str):
+        """Describe the   init   operation.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        lasers : object
+            Laser sequence, one per coefficient column.
+        grid : object
+            Simulation grid with spatial axes (nx,) or (ny, nx), coordinates in um.
+        precision : str
+            Floating precision, single or double."""
         self.lasers = lasers
         self.grid = grid
         self.precision = precision
@@ -69,7 +105,14 @@ class PumpField:
         return total
 
     def separable_term(self):
-        """Return (envelope, coefficient function) for one standard laser."""
+        """Return (envelope, coefficient function) for one standard laser.
+
+        Uses the configured model and grid state.
+
+        Returns
+        -------
+        tuple or None
+            Spatial envelope and coefficient callable, or None."""
         if len(self.lasers) != 1:
             return None
         laser = self.lasers[0]
@@ -79,7 +122,14 @@ class PumpField:
         return None
 
     def separable_terms(self):
-        """Return every standard laser's (envelope, coefficient), or None if any differs."""
+        """Return every standard laser's (envelope, coefficient), or None if any differs.
+
+        Uses the configured model and grid state.
+
+        Returns
+        -------
+        list[tuple] or None
+            Envelope/coefficient pairs, or None if unsupported."""
         terms = []
         for laser in self.lasers:
             if (type(laser).get_power is not AbstractLaser.get_power
@@ -90,12 +140,36 @@ class PumpField:
 
 
 class BatchedPumpField:
-    """Combine matching laser slots across members into batched pump terms.
+    """Combine matching laser slots across batch members.
 
-    A plugin overriding ``get_power`` uses a slower per-member call fallback.
+    A laser overriding get_power uses per-member evaluation.
+
+    Attributes
+    ----------
+    member_lasers : sequence[sequence[AbstractLaser]]
+        Laser lists ordered by batch member.
+    lasers : sequence[AbstractLaser]
+        First member's laser list.
+    grid : SimulationGrid
+        Shared spatial grid.
+    last_components : list
+        Most recent slot contributions when capture_components is enabled.
+    capture_components : bool
+        Whether to retain per-slot contributions.
     """
 
     def __init__(self, member_lasers, grid, precision):
+        """Cache compatible laser slots across batch members.
+
+        Parameters
+        ----------
+        member_lasers : sequence[sequence[AbstractLaser]]
+            One laser sequence per member; matching slots permit separable terms.
+        grid : SimulationGrid
+            Grid with spatial shape (nx,) or (ny, nx), coordinates in um.
+        precision : str
+            Floating precision, single or double.
+        """
         self.member_lasers = member_lasers
         self.lasers = member_lasers[0]
         self.grid = grid
@@ -129,7 +203,14 @@ class BatchedPumpField:
         return terms
 
     def separable_terms(self):
-        """Return stacked envelopes and scalar or member-vector coefficients."""
+        """Expose cached spatial envelopes and time coefficients.
+
+        Returns
+        -------
+        list[tuple] or None
+            One (envelope, coefficient callable) pair per laser slot, or
+            None when member lasers cannot share separable evaluation.
+        """
         return self._terms
 
     def __call__(self, t):

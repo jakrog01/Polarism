@@ -15,7 +15,21 @@ if TYPE_CHECKING:
 def create_potential(
     potential_config: PotentialParameters, grid: SimulationGrid
 ) -> Union[np.ndarray, cp.ndarray]:
-    """Create potential."""
+    """Create potential.
+
+    Uses the configured model and grid state.
+
+    Parameters
+    ----------
+    potential_config : PotentialParameters
+        Potential kind, well positions and widths in um, amplitudes in meV.
+    grid : SimulationGrid
+        Simulation grid with spatial axes (nx,) or (ny, nx), coordinates in um.
+
+    Returns
+    -------
+    array_like
+        Potential field in meV, shape grid.shape."""
     from polarism.compute_engine import compute_engine
     Y = compute_engine.xp.zeros_like(grid.X) if grid.ndim == 1 else grid.Y
     factory = available_potentials.lookup(potential_config.potential_type)

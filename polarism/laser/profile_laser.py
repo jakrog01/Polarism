@@ -25,9 +25,45 @@ def _coordinate_grid(X, Y):
 
 @register_laser("profile")
 class ProfileLaser(AbstractLaser):
-    """Evaluate ``P0 * profile(r) * envelope(t - delay)``."""
+    """Combine a registered spatial profile with a temporal envelope.
+
+    The field is P0*profile(r)*envelope(t-delay) after delay. This class
+    accepts only power_definition=peak_amplitude.
+
+    Attributes
+    ----------
+    grid : SimulationGrid
+        Grid on which the spatial profile is sampled.
+    profile : object
+        Configured spatial profile definition.
+    envelope : callable
+        Configured temporal envelope evaluated in ps.
+    time_independent : bool
+        Whether the chosen envelope is time independent.
+    """
 
     def __init__(self, laser_config, X, Y, precision="double", grid=None):
+        """Describe the   init   operation.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        laser_config : object
+            Laser profile, amplitude, width, delay in ps, and power_definition.
+        X : object
+            X coordinates in um, shape (nx,) or (ny, nx).
+        Y : object
+            Y coordinates in um; shape matches X, with zeros allowed in 1D.
+        precision : object
+            Floating precision, single or double.
+        grid : object
+            Simulation grid with spatial axes (nx,) or (ny, nx), coordinates in um.
+
+        Raises
+        ------
+        ValueError
+            If power_definition is not peak_amplitude or profile is missing."""
         super().__init__(laser_config, X, Y, precision)
         if self.power_definition != "peak_amplitude":
             raise ValueError("laser_type='profile' requires power_definition='peak_amplitude'")

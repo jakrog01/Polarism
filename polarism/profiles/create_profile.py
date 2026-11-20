@@ -10,7 +10,22 @@ from polarism.profiles.profile_registry import available_profiles
 
 
 def validate_profile_spec(spec: dict, ndim: int) -> None:
-    """Check common keys and delegate built-in parameter validation."""
+    """Validate a registered spatial profile specification.
+
+    Parameters
+    ----------
+    spec : dict
+        Mapping with string type; optional finite amplitude (dimensionless)
+        and x0/y0 shifts in um; remaining keys depend on the factory.
+    ndim : int
+        Spatial dimension, 1 or 2.
+
+    Raises
+    ------
+    ValueError
+        If the type, keys, values, or dimension are invalid; registered
+        factory validation errors propagate.
+    """
     if not isinstance(spec, dict) or not isinstance(spec.get("type"), str):
         raise ValueError("profile.type is required and must be a string")
     factory = available_profiles.lookup(spec["type"])
@@ -29,7 +44,26 @@ def validate_profile_spec(spec: dict, ndim: int) -> None:
 
 
 def create_profile(spec: dict, grid):
-    """Return a real array of ``grid.shape`` on the active backend."""
+    """Evaluate and scale a validated spatial multiplier.
+
+    Parameters
+    ----------
+    spec : dict
+        Registered profile spec, with optional dimensionless amplitude.
+    grid : SimulationGrid
+        Mesh of shape (nx,) or (ny, nx), coordinates in um.
+
+    Returns
+    -------
+    ndarray
+        Finite real dimensionless array of grid.shape on the active backend.
+
+    Raises
+    ------
+    ValueError
+        If validation fails or a factory returns a wrong shape, complex
+        values, or nonfinite values.
+    """
     validate_profile_spec(spec, grid.ndim)
     xp = compute_engine.xp
     params = {**spec, "x0": spec.get("x0", 0.0), "y0": spec.get("y0", 0.0)}

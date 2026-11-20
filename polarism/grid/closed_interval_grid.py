@@ -15,7 +15,24 @@ if TYPE_CHECKING:
 
 @register_grid("closed-interval")
 class ClosedIntervalGrid:
-    """Store a closed-interval one- or two-dimensional simulation grid."""
+    """Store coordinates including both endpoints of a closed interval.
+
+    Spatial finite differences mirror edge neighbors for zero-normal-
+    gradient Neumann boundaries.
+
+    Attributes
+    ----------
+    shape : tuple[int, ...]
+        Spatial shape (nx,) or (ny, nx).
+    X, Y : numpy.ndarray or cupy.ndarray
+        Coordinates in um; Y exists in 2D.
+    dx, dy : float
+        Grid spacings in um; dy exists in 2D.
+    kx, ky, KX, KY : numpy.ndarray or cupy.ndarray
+        Fourier frequency coordinates in 1/um; y arrays exist in 2D.
+    k_squared : numpy.ndarray or cupy.ndarray
+        Squared frequency magnitude in 1/um^2.
+    """
     boundary = "closed-interval"
     nx: int
     ny: int
@@ -33,7 +50,19 @@ class ClosedIntervalGrid:
     k_squared: Union["np.ndarray", "cp.ndarray"]
 
     def __init__(self, cfg: GridParameters):
-        """Set up the closed interval simulation grid 2 d."""
+        """Set up the closed interval simulation grid 2 d.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        cfg : GridParameters
+            Configuration values for this grid or potential.
+
+        Raises
+        ------
+        ValueError
+            If nx < 2 or ny < 2 in 2D."""
         if cfg.nx < 2 or (cfg.ndim == 2 and cfg.ny < 2):
             raise ValueError(
                 "ClosedIntervalGrid requires nx >= 2" if cfg.ndim == 1

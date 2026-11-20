@@ -18,7 +18,23 @@ def potential_double_well_supergaussian(
     Y: "np.ndarray | cp.ndarray",
     cfg: PotentialParameters,
 ) -> "np.ndarray | cp.ndarray":
-    """Return the double-well super-Gaussian potential."""
+    """Return the double-well super-Gaussian potential.
+
+    Uses the configured model and grid state.
+
+    Parameters
+    ----------
+    X : "np.ndarray | cp.ndarray"
+        X coordinates in um, shape (nx,) or (ny, nx).
+    Y : "np.ndarray | cp.ndarray"
+        Y coordinates in um; shape matches X, with zeros allowed in 1D.
+    cfg : PotentialParameters
+        Configuration values for this grid or potential.
+
+    Returns
+    -------
+    array_like
+        Two-well potential in meV, shape X.shape."""
     xp = compute_engine.xp
 
     def well(x0: float, y0: float, V0: float, w: float, order: float):

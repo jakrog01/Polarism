@@ -20,6 +20,22 @@ if TYPE_CHECKING:
 
 @register_solver("rk4-fdm-fused")
 class RK4FDMFusedSolver(AbstractSolver):
+    """Integrate scalar field and reservoir with buffered coupled RK4.
+
+    The scheme is fourth order in time with a second-order centered spatial
+    Laplacian. It supports 1D and 2D periodic or closed-interval grids and
+    single, double, quadratic-double and quantitative plugin reservoirs.
+    Each step advances field, time, tick and reservoir state together.
+
+    Attributes
+    ----------
+    dx, dy : float or None
+        Grid spacing in um; ``dy`` is absent in 1D.
+    nx, ny : int or None
+        Spatial cell counts; ``ny`` is absent in 1D.
+    grid_type : str
+        ``'periodic'`` or ``'closed-interval'`` boundary convention.
+    """
     capabilities = SolverCapabilities(
         components=frozenset({1}), ndim=frozenset({1, 2}),
         grid_types=frozenset({"periodic", "closed-interval"}), reservoirs=frozenset({"single", "double", "quadratic-double"}),
@@ -33,7 +49,17 @@ class RK4FDMFusedSolver(AbstractSolver):
 
     """Solve the model with fused finite-difference RK4."""
     def __init__(self, config: Config, grid: SimulationGrid, model):
-        """Set up the fused RK4 solver."""
+        """Cache grid geometry, batched physics and reusable RK4 work arrays.
+
+        Parameters
+        ----------
+        config : Config
+            Scalar physics and solver time step in ps.
+        grid : SimulationGrid
+            1D or 2D grid with spacing in um.
+        model : Model
+            GPE model and batched physics parameters.
+        """
         super().__init__(config, grid, model)
         self.dx = grid.dx
         self.dy = grid.dy if grid.ndim == 2 else None
@@ -225,11 +251,25 @@ class RK4FDMFusedSolver(AbstractSolver):
         )
 
     def step(self, model, state, dt):
-        """Advance the solver by one time step.
+        """Advance field and reservoir through four coupled, buffered stages.
 
-        Note: ``state.field`` is rebound to an internal buffer that is overwritten
-        on the next call. Consumers that need to persist ``psi`` across steps
-        must copy it.
+        The scheme is fourth order in time and second order in space. The
+        completed ``state.field`` aliases a work buffer overwritten next step;
+        callers retaining it must copy. The configured interval is used.
+
+        Parameters
+        ----------
+        model : Model
+            Potential, pump, reservoir and boundary action.
+        state : SimulationState
+            Mutable field ``(batch, 1, *space)``, time in ps and step counter.
+        dt : float
+            Requested interval in ps; this implementation uses configured dt.
+
+        Returns
+        -------
+        StepReport
+            Accepted report after field, reservoir, time and tick advance.
         """
         potential = model.potential
         pump = model.pump

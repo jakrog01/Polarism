@@ -27,7 +27,22 @@ def _radius_squared(grid, params):
 
 @register_profile("uniform")
 def uniform(grid, params, xp):
-    """Return a constant field on 1D or 2D grids."""
+    """Fill a spatial mesh with a unit multiplier.
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Mesh with shape (nx,) or (ny, nx).
+    params : dict
+        Profile options; no values are used.
+    xp : module
+        NumPy or CuPy backend.
+
+    Returns
+    -------
+    ndarray
+        Dimensionless ones of grid.shape.
+    """
     return xp.ones(grid.shape)
 
 
@@ -37,7 +52,24 @@ def _validate_gaussian(spec, ndim):
 
 @register_profile("gaussian", params=("sigma",))
 def gaussian(grid, params, xp):
-    """Return exp(-r²/(2 sigma²))."""
+    """Evaluate a centered Gaussian spatial multiplier.
+
+    The profile is exp(-r^2/(2*sigma^2)).
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Mesh coordinates in um, shape (nx,) or (ny, nx).
+    params : dict
+        Center x0/y0 and positive sigma in um.
+    xp : module
+        NumPy or CuPy backend.
+
+    Returns
+    -------
+    ndarray
+        Dimensionless Gaussian of grid.shape.
+    """
     return xp.exp(-0.5 * _radius_squared(grid, params) / params["sigma"] ** 2)
 
 
@@ -51,7 +83,25 @@ def _validate_supergaussian(spec, ndim):
 
 @register_profile("supergaussian", params=("sigma", "order"))
 def supergaussian(grid, params, xp):
-    """Return exp(-0.5 (r²/sigma²)^order)."""
+    """Evaluate a centered super-Gaussian spatial multiplier.
+
+    The profile is exp(-0.5*(r^2/sigma^2)^order).
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Mesh coordinates in um, shape (nx,) or (ny, nx).
+    params : dict
+        Center x0/y0 and positive sigma in um, plus positive
+        dimensionless order.
+    xp : module
+        NumPy or CuPy backend.
+
+    Returns
+    -------
+    ndarray
+        Dimensionless profile of grid.shape.
+    """
     return xp.exp(-0.5 * (_radius_squared(grid, params) / params["sigma"] ** 2) ** params["order"])
 
 
@@ -65,7 +115,24 @@ def _validate_ring(spec, ndim):
 
 @register_profile("ring", params=("radius", "width"))
 def ring(grid, params, xp):
-    """Return a Gaussian radial cross-section centred at radius."""
+    """Evaluate a Gaussian annulus around the configured center.
+
+    The radial factor is exp(-0.5*((r-radius)/width)^2).
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Two-dimensional mesh coordinates in um, shape (ny, nx).
+    params : dict
+        Center x0/y0, positive radius, and positive width, all in um.
+    xp : module
+        NumPy or CuPy backend.
+
+    Returns
+    -------
+    ndarray
+        Dimensionless annulus of shape (ny, nx).
+    """
     radius = xp.sqrt(_radius_squared(grid, params))
     return xp.exp(-0.5 * ((radius - params["radius"]) / params["width"]) ** 2)
 
@@ -127,7 +194,32 @@ def _coordinate_indices(coordinate, lower, upper, length, xp):
 
 @register_profile("file", params=("path", "dataset", "extent"))
 def file_profile(grid, params, xp):
-    """Interpolate a real file array at grid coordinates, with zero outside its extent."""
+    """Sample a file-backed real profile with linear interpolation.
+
+    Samples outside the source extent become zero. Array axes are x in 1D
+    and (y, x) in 2D.
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Target mesh coordinates in um, shape (nx,) or (ny, nx).
+    params : dict
+        path to .npy, .h5, .hdf5, or .png; dataset for HDF5; optional
+        extent bounds in um and center shifts x0/y0 in um.
+    xp : module
+        NumPy or CuPy destination backend.
+
+    Returns
+    -------
+    ndarray
+        Real dimensionless profile of grid.shape.
+
+    Raises
+    ------
+    ValueError
+        If source rank or axis sizes do not match the mesh; source-value
+        validation errors from the loader propagate.
+    """
     source = _load_file(params)
     if source.ndim != grid.ndim or any(size < 2 for size in source.shape):
         raise ValueError("profile file dimensionality must match the grid and each axis needs two samples")
@@ -224,7 +316,28 @@ def _lattice_sites(grid, params):
 
 @register_profile("lattice", params=("lattice", "constant", "well", "width", "order", "disorder", "seed", "defects", "rotation"))
 def lattice(grid, params, xp):
-    """Sum unit-depth Gaussian or super-Gaussian wells on a 2D lattice."""
+    """Sum wells on a square, triangular, honeycomb, kagome, or Lieb lattice.
+
+    Well depths are one plus optional seeded Gaussian disorder. Listed
+    defect sites are omitted.
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Two-dimensional mesh of shape (ny, nx), coordinates in um.
+    params : dict
+        lattice geometry; constant spacing and width in um; well type
+        "gaussian" or "supergaussian"; optional dimensionless order and
+        disorder, integer seed, defect indices, rotation in degrees, and
+        origin x0/y0 in um.
+    xp : module
+        NumPy or CuPy backend.
+
+    Returns
+    -------
+    ndarray
+        Dimensionless summed wells of shape (ny, nx).
+    """
     result = xp.zeros(grid.shape, dtype=xp.float64)
     rng = np.random.default_rng(params.get("seed", 0))
     width = params["width"]

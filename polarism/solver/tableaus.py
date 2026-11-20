@@ -14,6 +14,23 @@ from fractions import Fraction as Q
 
 @dataclass(frozen=True)
 class Tableau:
+    """Store exact coefficients of an explicit Runge-Kutta scheme.
+
+    Attributes
+    ----------
+    name : str
+        Registered tableau name.
+    order : int
+        Formal order of the principal solution.
+    embedded_order : int or None
+        Formal order of the error companion, when present.
+    A : tuple of tuple of Fraction
+        Stage mixing coefficients indexed by output and input stage.
+    b, c : tuple of Fraction
+        Principal weights and dimensionless stage times.
+    b_hat, b_hat3, e5, e3 : tuple of Fraction or None
+        Optional embedded weights or error-estimator coefficients.
+    """
     name: str
     order: int
     embedded_order: int | None
@@ -27,6 +44,13 @@ class Tableau:
 
     @property
     def stages(self) -> int:
+        """Count principal-weight entries, one per Runge-Kutta stage.
+
+        Returns
+        -------
+        int
+            Number of stages in the tableau.
+        """
         return len(self.b)
 
 

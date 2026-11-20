@@ -16,7 +16,19 @@ class SolverCompatibilityError(RuntimeError):
 
 
 def solver_capabilities(name):
-    """Return declared capabilities or a conservative plugin default."""
+    """Resolve a solver's declared grid, reservoir and physics support.
+
+    Parameters
+    ----------
+    name : str
+        Registered solver method key.
+
+    Returns
+    -------
+    SolverCapabilities
+        Declared capabilities, or conservative defaults for an undeclared
+        plugin with a user warning.
+    """
     component = available_solvers.lookup(name)
     if getattr(component, "capabilities", DEFAULT_CAPABILITIES) is DEFAULT_CAPABILITIES:
         warnings.warn(
@@ -28,7 +40,21 @@ def solver_capabilities(name):
 
 
 def check_solver_compatibility(cfg) -> None:
-    """Check whether the solver matches the config."""
+    """Validate configured dimensions, physics and reservoir against a solver.
+
+    Emits warnings for unsupported kinetic relaxation, potential accuracy,
+    sequential reservoir coupling and mismatched CUDA selection.
+
+    Parameters
+    ----------
+    cfg : SimulationConfig
+        Grid, solver, reservoir, physics, drive, noise and backend settings.
+
+    Raises
+    ------
+    SolverCompatibilityError
+        If a configured feature is outside the solver's declared support.
+    """
     solver = cfg.solver.method
     caps = solver_capabilities(solver)
     grid_type = getattr(cfg.grid, "grid_type", "periodic")

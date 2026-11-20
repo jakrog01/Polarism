@@ -9,7 +9,27 @@ def _module(value):
 
 
 def g1(n_k, *, ndim=None):
-    """Return the normalized, centered first-order spatial correlation."""
+    """Estimate spatial first-order coherence from momentum density.
+
+    The inverse Fourier transform of n(k) gives G1(Δr). Dividing by G1(0)
+    gives g1(Δr), which is zero when G1(0) is negligible. Zero separation
+    lies at the center of the returned spatial axes.
+
+    Parameters
+    ----------
+    n_k : numpy.ndarray or cupy.ndarray
+        FFT-shifted momentum density n(k), in µm**ndim. One or two spatial
+        frequency axes are last; leading axes index samples or components.
+    ndim : int or None
+        Number of trailing spatial axes, 1 or 2. None uses the smaller of
+        the array rank and 2.
+
+    Returns
+    -------
+    numpy.ndarray or cupy.ndarray
+        Centered complex coherence with the same shape as ``n_k``;
+        dimensionless, with unit value at zero lag when G1(0) is nonzero.
+    """
     xp = _module(n_k)
     n_k = xp.asarray(n_k)
     spatial_axes = tuple(range(-(ndim or min(n_k.ndim, 2)), 0))
@@ -22,7 +42,26 @@ def g1(n_k, *, ndim=None):
 
 
 def g2(mean, squared_mean):
-    """Return the second-order correlation, zero at negligible density."""
+    """Normalize the second density moment to obtain local coherence.
+
+    The estimator is g2(0) = <n²> / <n>², where the inputs are accumulated
+    density moments. Values with negligible mean density are set to zero.
+
+    Parameters
+    ----------
+    mean : numpy.ndarray or cupy.ndarray
+        Mean local density <n>, in µm**(-ndim), with spatial axes and
+        optional leading batch or component axes.
+    squared_mean : numpy.ndarray or cupy.ndarray
+        Mean squared local density <n²>, in µm**(-2*ndim), with shape
+        broadcastable against ``mean``.
+
+    Returns
+    -------
+    numpy.ndarray or cupy.ndarray
+        Real dimensionless array with the broadcast shape of the moments;
+        zero where ``mean <= 1e-30``.
+    """
     xp = _module(mean)
     mean = xp.asarray(mean)
     squared_mean = xp.asarray(squared_mean)

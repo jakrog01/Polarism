@@ -29,7 +29,24 @@ def _mapping_with_type(mapping, value, name):
 
 
 def override_kind(path):
-    """Return whether a known config path can vary within a batch."""
+    """Return whether a known config path can vary within a batch.
+
+    Parameters
+    ----------
+    path : str
+        Dotted configuration path, such as ``physics.g_C`` in meV·µm² or
+        ``lasers[1].delay`` in ps.
+
+    Returns
+    -------
+    str
+        'batch' for per-member variation or 'group' for a separate simulation group.
+
+    Raises
+    ------
+    ValueError
+        Raised for an unknown or incomplete override path.
+    """
     match = _LASER_ENTRY.fullmatch(path)
     if match:
         section, field = "lasers", match.group(2)
@@ -67,7 +84,28 @@ def override_kind(path):
 
 
 def apply_overrides(cfg, overrides, *, allow_groups=False):
-    """Copy a config and apply dotted paths, preserving the input config."""
+    """Copy a config and apply dotted paths, preserving the input config.
+
+    Parameters
+    ----------
+    cfg : Config
+        Simulation configuration; physical values use the units declared by its parameter dataclasses.
+    overrides : mapping[str, object]
+        Dotted configuration paths and replacement values in each field’s native units.
+    allow_groups : bool
+        Permit overrides that change grid or solver grouping; default False.
+
+    Returns
+    -------
+    Config
+        Validated deep copy with the requested replacements.
+
+    Raises
+    ------
+    ValueError
+        Raised for a forbidden group override, absent section or key,
+        incompatible laser mode, or out-of-range laser index.
+    """
     result = deepcopy(cfg)
     for path, value in overrides.items():
         kind = override_kind(path)
