@@ -214,8 +214,27 @@ class BatchedPumpField:
         return self._terms
 
     def __call__(self, t):
-        """Evaluate all members, including non-separable plugin lasers."""
+        """Evaluate the pump of every member, including non-separable plugin lasers.
+
+        Parameters
+        ----------
+        t : float
+            Time in ps.
+
+        Returns
+        -------
+        array_like
+            Pump of shape ``(member, 1, *space)`` in the units of the laser
+            power. When no member has a laser the result is an all-zero array
+            of the real dtype selected by ``precision``.
+        """
         if self._terms is not None:
+            if not self._terms:
+                self.last_components = []
+                return self.xp.zeros(
+                    (len(self.member_lasers), 1, *self.grid.X.shape),
+                    dtype=real_dtype(self.xp, self.precision),
+                )
             total = 0
             components = [] if self.capture_components else None
             for envelope, coefficient in self._terms:
