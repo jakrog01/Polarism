@@ -82,6 +82,16 @@ class AbsorptionMaskStrategy(AbsorptionStrategy):
             Complex CAP potential in meV or scalar zero."""
         return 0.0
 
+    def density_loss_rate(self):
+        """Return the mask density attenuation rate.
+
+        Returns
+        -------
+        numpy.ndarray or cupy.ndarray
+            Spatial density loss rate in 1/ps with shape ``grid.shape``.
+        """
+        return self.strength * self.absorption_profile
+
     def apply_absorption(self, psi):
         """Apply absorption.
 

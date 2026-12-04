@@ -20,11 +20,15 @@ arguments, but the factory passes those three objects.
 | `set_time_step(dt)` | `BoundaryCondition`, after construction | Store `dt` if per-step damping needs it | Optional override |
 | `get_potential_distribution()` | Controller setup, once | Scalar or `grid.shape` potential term | Abstract |
 | `apply_absorption(psi)` | Solver after a step | Updated real-space field with trailing `grid.shape` | Abstract |
+| `density_loss_rate()` | Controller noise setup, once | Array of shape `grid.shape` in ps⁻¹, or `None` | Optional override |
 | `after_step_is_noop` | CUDA chunk eligibility | True only if `apply_absorption` leaves `psi` unchanged | Optional class attribute |
 
 `create_absorption_profile(grid.shape, boundary_config)` builds a configured
 edge profile. It measures distance from both x walls in 1D and from all x and
 y walls in 2D. A strategy can use that helper or construct another profile.
+Built-in CAP and mask strategies return `strength * profile` from
+`density_loss_rate()`. The default returns `None`; override it when a plugin
+absorber has a known density loss rate and needs matched Wigner vacuum noise.
 
 ## Step-by-step
 

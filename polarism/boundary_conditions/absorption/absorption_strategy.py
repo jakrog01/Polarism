@@ -56,6 +56,17 @@ class AbsorptionStrategy(ABC):
         dt : float
             Solver step duration in ps."""
 
+    def density_loss_rate(self) -> Union[np.ndarray, cp.ndarray, None]:
+        """Return the spatial density attenuation rate when available.
+
+        Returns
+        -------
+        numpy.ndarray or cupy.ndarray or None
+            Density loss rate in 1/ps with shape ``grid.shape``, or None
+            when the strategy does not expose a matching noise rate.
+        """
+        return None
+
     @abstractmethod
     def apply_absorption(
         self, psi: Union[np.ndarray, cp.ndarray]

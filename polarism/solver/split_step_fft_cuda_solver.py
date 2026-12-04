@@ -302,7 +302,8 @@ def kernel_source(precision: str, model: str, batched: bool = False,
 
 def spinor_local_source(precision: str, model: str, graph: bool = False,
                         noise: bool = False, terms=(), varying_potential=False,
-                        drive=False, complex_potential=True) -> str:
+                        drive=False, complex_potential=True,
+                        absorption: bool = False) -> str:
     """Render paired local Strang dynamics and optional physics features.
 
     Parameters
@@ -323,6 +324,8 @@ def spinor_local_source(precision: str, model: str, graph: bool = False,
         Whether to include coherent drive in the rotating frame.
     complex_potential : bool
         Whether the potential has an imaginary gain/loss part.
+    absorption : bool
+        Include a spatial absorber density loss rate in 1/ps.
 
     Returns
     -------
@@ -340,15 +343,16 @@ def spinor_local_source(precision: str, model: str, graph: bool = False,
     step = "noise_step_base[0] + noise_step_offset" if graph else "noise_step"
     noise_args = (f", const unsigned long long* noise_seeds, const {real}* noise_gamma, "
                   f"const {real}* noise_scattering, const {real}* noise_strength, "
-                  f"{step_args}, {real} noise_scale") if noise else ""
+                  f"{step_args}, {real} noise_scale"
+                  + (f", const {real}* noise_absorption_rate" if absorption else "")) if noise else ""
     noise_body = (f"""
         wigner_add(&re[c], &im[c], noise_seeds[member], (unsigned int)cell, (unsigned int)c,
             {step}, noise_strength[member], noise_gamma[member],
-            noise_scattering[member], active[c], noise_scale);
+            noise_scattering[member], active[c], noise_scale{', noise_absorption_rate[cell]' if absorption else ''});
 """) if noise else ""
     if noise:
         from polarism.noise.philox import device_source
-        prefix += device_source(precision).replace(
+        prefix += device_source(precision, absorption).replace(
             "unsigned int cell,", "unsigned int cell, unsigned int component,").replace(
             "unsigned int d = 1U;", "unsigned int d = 1U + component;")
     body = r'''
@@ -953,7 +957,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
                                        self._model_features.terms,
                                        self._model_features.time_dependent_potential,
                                        self._model_features.drive is not None,
-                                       self._complex_potential)
+                                       self._complex_potential,
+                                       self._noise is not None and self._noise.absorption_rate is not None)
         source = kernel_source(self._precision, model, self._batched, self._physics_fields)
         if graph:
             source = source.replace("real scale1, real scale2, real vi_scale,",
@@ -977,19 +982,23 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         real = "float" if self._precision == "single" else "double"
         step = ("const unsigned long long* noise_step_base, unsigned int noise_step_offset"
                 if graph else "unsigned long long noise_step")
+        absorption = self._noise.absorption_rate is not None
         declarations = (f"const unsigned long long* noise_seeds, const {real}* noise_gamma, "
                         f"const {real}* noise_scattering, const {real}* noise_strength, "
-                        f"{step}, {real} noise_scale")
+                        f"{step}, {real} noise_scale"
+                        + (f", const {real}* noise_absorption_rate" if absorption else ""))
         start = source.index('extern "C" __global__ void local_step(')
         end = source.index(") {", start)
         source = source[:end] + ",\n    " + declarations + source[end:]
-        source = source[:start] + device_source(self._precision) + source[start:]
+        source = source[:start] + device_source(self._precision, absorption) + source[start:]
         step_value = "noise_step_base[0] + noise_step_offset" if graph else "noise_step"
         injection = ("    {\n"
                      "        int noise_member = j / spatial_n;\n"
                      "        wigner_add(&re, &im, noise_seeds[noise_member], (unsigned int)(j % spatial_n),\n"
                      f"            {step_value}, noise_strength[noise_member], noise_gamma[noise_member],\n"
-                     "            noise_scattering[noise_member], a, noise_scale);\n"
+                     "            noise_scattering[noise_member], a, noise_scale"
+                     + (", noise_absorption_rate[j % spatial_n]" if absorption else "")
+                     + ");\n"
                      "    }\n")
         anchor = "    out_psi[2*j] = re;"
         return source.replace(anchor, injection + anchor)
@@ -1001,7 +1010,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         return (noise._device_seeds, noise._device_gamma, noise._device_scattering,
                 noise._device_strength,
                 *((self._noise_step_base, np.uint32(step)) if graph else (np.uint64(step),)),
-                self._scalar(noise.dt / (4.0 * noise.volume)))
+                self._scalar(noise.dt / (4.0 * noise.volume)),
+                *((noise._device_absorption_rate,) if noise.absorption_rate is not None else ()))
 
     def _kernel(self, model):
         key = (model, self._batched, self._complex_potential)

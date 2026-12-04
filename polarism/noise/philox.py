@@ -156,13 +156,15 @@ extern "C" __global__ void add_wigner_{suffix}(
 """
 
 
-def cuda_source(precision: str):
+def cuda_source(precision: str, absorption: bool = False):
     """Substitute precision-specific arithmetic into the Philox CUDA kernel.
 
     Parameters
     ----------
     precision : str
         ``'single'`` for float32 or ``'double'`` for float64.
+    absorption : bool
+        Include a spatial absorber density loss rate in 1/ps.
 
     Returns
     -------
@@ -190,7 +192,16 @@ def cuda_source(precision: str):
                     "sincos_fn": "sincos" + math_suffix}
     for name, value in replacements.items():
         source = source.replace("{" + name + "}", value)
-    return source.replace("{{", "{").replace("}}", "}")
+    source = source.replace("{{", "{").replace("}}", "}")
+    if absorption:
+        source = source.replace(
+            f"{real} dt_over_4v) {{",
+            f"{real} dt_over_4v, const {real}* absorption_rate) {{",
+        ).replace(
+            "gamma[member] + scattering[member] * active[j]",
+            "gamma[member] + absorption_rate[j % spatial_n] + scattering[member] * active[j]",
+        )
+    return source
 
 
 WIGNER_DEVICE = r"""
@@ -215,7 +226,7 @@ __device__ __forceinline__ void wigner_add(
 """
 
 
-def device_source(precision: str):
+def device_source(precision: str, absorption: bool = False):
     """Render Philox and Wigner device functions for a fused CUDA kernel.
 
     Parameters
@@ -223,6 +234,8 @@ def device_source(precision: str):
     precision : str
         ``'single'`` for float32 or ``'double'`` for float64; forwarded to
         ``cuda_source``, which raises ``ValueError`` for other values.
+    absorption : bool
+        Include a spatial absorber density loss rate in 1/ps.
 
     Returns
     -------
@@ -243,7 +256,16 @@ def device_source(precision: str):
                     "sincos_fn": "sincos" + math_suffix}
     for name, value in replacements.items():
         source = source.replace("{" + name + "}", value)
-    return philox + source.replace("{{", "{").replace("}}", "}")
+    source = source.replace("{{", "{").replace("}}", "}")
+    if absorption:
+        source = source.replace(
+            f"{real} dt_over_4v) {{",
+            f"{real} dt_over_4v, {real} absorption_rate) {{",
+        ).replace(
+            "gamma + scattering * active",
+            "gamma + absorption_rate + scattering * active",
+        )
+    return philox + source
 
 
 def gpu_philox4x32(counters, key: int):

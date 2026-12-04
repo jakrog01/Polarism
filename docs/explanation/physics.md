@@ -55,10 +55,10 @@ The built-in `parabolic` dispersion is `E(k)=ħ²|k|²/(2m_eff)` in meV, with k 
 With `noise.stochastic: wigner`, each cell and component receives a complex Gaussian increment per step:
 
 $$
-\Delta\psi=\sqrt{\frac{s(\gamma_C+Rn_A)\,dt}{4\Delta V}}(z_{\mathrm{re}}+iz_{\mathrm{im}}),\qquad z_{\mathrm{re}},z_{\mathrm{im}}\sim\mathcal N(0,1).
+\Delta\psi=\sqrt{\frac{s(\gamma_C+\Gamma(x)+Rn_A)\,dt}{4\Delta V}}(z_{\mathrm{re}}+iz_{\mathrm{im}}),\qquad z_{\mathrm{re}},z_{\mathrm{im}}\sim\mathcal N(0,1).
 $$
 
-Here `s` is `noise.stochastic_strength`, `dt` is in ps, and cell volume `ΔV` is `dx` in 1D or `dx dy` in 2D. The active density is sampled at the solver's injection point. The noise uses counter-based Philox draws. This implementation omits the `−g_C/ΔV` interaction energy drift and the `R n_A/(2ΔV)` reservoir correction of the full truncated-Wigner equations. [Observables and spectra](../user-guide/observables-and-spectra.md) explains the separate vacuum corrections applied to accumulated moments.
+Here `s` is `noise.stochastic_strength`, `dt` is in ps, and cell volume `ΔV` is `dx` in 1D or `dx dy` in 2D. The active density is sampled at the solver's injection point. `Γ(x)` is the density loss rate in ps⁻¹ of a built-in CAP or mask absorber, equal to its configured strength times its spatial profile; it is zero without absorption. Absorber loss needs this matched vacuum noise so the absorbing region does not drain the Wigner vacuum and propagate a deficit inward. The noise uses counter-based Philox draws. This implementation omits the `−g_C/ΔV` interaction energy drift and the `R n_A/(2ΔV)` reservoir correction of the full truncated-Wigner equations. [Observables and spectra](../user-guide/observables-and-spectra.md) explains the separate vacuum corrections applied to accumulated moments.
 
 Initial noise seeds symmetry breaking but does not represent a measured density. The default initial seed is zero-mean complex Gaussian noise when `noise.enabled` is true. The optional filtered seed imposes an explicit momentum cutoff. For physical claims, test seed variation, spatial and temporal convergence, and solver agreement; high-k population near Nyquist can signal under-resolution or missing physical relaxation.
 

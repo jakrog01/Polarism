@@ -22,7 +22,7 @@ class NoiseApplier:
     """Apply counter-based truncated-Wigner increments after accepted steps.
 
     Real and imaginary noise each have variance
-    ``strength * (gamma_C + R*n_active) * dt / (4*dV)``. The complex
+    ``strength * (gamma_C + Gamma + R*n_active) * dt / (4*dV)``. The complex
     variance is twice this value. Philox counters depend on cell, step and
     component, so draws do not depend on execution order.
 
@@ -43,11 +43,13 @@ class NoiseApplier:
     seeds, gamma, scattering, strength : numpy.ndarray
         Per-member seeds, loss rates in 1/ps, scattering rates in compatible
         density units, and dimensionless noise multipliers.
+    absorption_rate : numpy.ndarray or cupy.ndarray or None
+        Shared spatial density loss rate in 1/ps, or None when absent.
     active : bool
         Whether Wigner increments are enabled with positive strength.
     """
 
-    def __init__(self, config, grid, members=None):
+    def __init__(self, config, grid, members=None, absorption_rate=None):
         """Cache noise parameters and optionally compile a CUDA increment kernel.
 
         Parameters
@@ -58,6 +60,13 @@ class NoiseApplier:
             Spatial grid providing cell shape and spacing in um.
         members : sequence of SimulationConfig or None
             Per-batch configurations; defaults to ``[config]``.
+        absorption_rate : array_like or None
+            Shared spatial density loss rate in 1/ps with shape ``grid.shape``.
+
+        Raises
+        ------
+        ValueError
+            If the absorber rate does not match ``grid.shape``.
         """
         self.xp = compute_engine.xp
         self.members = members or [config]
@@ -69,6 +78,14 @@ class NoiseApplier:
         self.gamma = np.asarray([member.physics.gamma_C for member in self.members], dtype=np.float64)
         self.scattering = np.asarray([member.physics.R for member in self.members], dtype=np.float64)
         self.strength = np.asarray([member.noise.stochastic_strength for member in self.members], dtype=np.float64)
+        dtype = self.xp.float32 if self.precision == "single" else self.xp.float64
+        self.absorption_rate = None
+        if absorption_rate is not None:
+            rate = self.xp.asarray(absorption_rate, dtype=dtype)
+            if rate.shape != grid.shape:
+                raise ValueError("absorption_rate must have shape grid.shape")
+            if bool(self.xp.any(rate != 0)):
+                self.absorption_rate = self.xp.ascontiguousarray(rate)
         self.active = bool(config.noise.enabled and config.noise.stochastic == "wigner"
                            and np.any(self.strength > 0.0))
         if self.active and compute_engine.use_gpu:
@@ -78,12 +95,15 @@ class NoiseApplier:
             self._device_scattering = self.xp.asarray(self.scattering, dtype=dtype)
             self._device_strength = self.xp.asarray(self.strength, dtype=dtype)
             suffix = self.precision
-            self._kernel = self.xp.RawKernel(cuda_source(suffix), f"add_wigner_{suffix}")
+            self._kernel = self.xp.RawKernel(
+                cuda_source(suffix, self.absorption_rate is not None), f"add_wigner_{suffix}")
+            if self.absorption_rate is not None:
+                self._device_absorption_rate = self.absorption_rate
 
     def apply_arrays(self, field, active_density, step: int):
         """Add one in-place complex Gaussian increment to a real-space field.
 
-        The gain/loss coefficient uses ``gamma_C + R*n_active`` with a
+        The gain/loss coefficient uses ``gamma_C + Gamma + R*n_active`` with a
         positive variance; spinor components use separate Philox streams.
 
         Parameters
@@ -106,7 +126,7 @@ class NoiseApplier:
             kernel = self._kernel
             if field.shape[1] == 2:
                 if not hasattr(self, "_spinor_kernel"):
-                    source = cuda_source(self.precision).replace(
+                    source = cuda_source(self.precision, self.absorption_rate is not None).replace(
                         "int member = j / spatial_n;",
                         "int member = j / (2*spatial_n); int component = (j / spatial_n) % 2;")
                     source = source.replace("unsigned int d = 1U;",
@@ -118,17 +138,25 @@ class NoiseApplier:
                 kernel = self._spinor_kernel
                 active_density = self.xp.ascontiguousarray(
                     self.xp.broadcast_to(active_density, field.shape))
-            kernel(((total_n + 255) // 256,), (256,), (
+            args = (
                 field.view(dtype).ravel(), active_density.ravel(),
                 self._device_seeds, self._device_gamma, self._device_scattering,
                 self._device_strength, np.uint64(step), self.spatial_n, total_n,
                 dtype(self.dt / (4.0 * self.volume)),
-            ))
+            )
+            if self.absorption_rate is not None:
+                args += (self._device_absorption_rate,)
+            kernel(((total_n + 255) // 256,), (256,), args)
             return
         real_dtype = np.float32 if self.precision == "single" else np.float64
+        absorption = (self.absorption_rate.reshape(-1)
+                      if self.absorption_rate is not None else None)
         for member in range(field.shape[0]):
             if self.strength[member] == 0.0:
                 continue
+            loss = real_dtype(self.gamma[member])
+            if absorption is not None:
+                loss = loss + absorption
             if field.shape[1] == 2:
                 for component in range(2):
                     words = philox4x32(counter_words(np.arange(self.spatial_n), step, 1 + component),
@@ -137,8 +165,7 @@ class NoiseApplier:
                     density = (0 if np.ndim(active_density) == 0 else
                                np.asarray(active_density[member, component if active_density.shape[1] == 2 else 0]).reshape(-1))
                     sigma = np.sqrt(real_dtype(self.strength[member]) *
-                                    (real_dtype(self.gamma[member])
-                                     + real_dtype(self.scattering[member]) * density)
+                                    (loss + real_dtype(self.scattering[member]) * density)
                                     * real_dtype(self.dt / (4.0 * self.volume)))
                     field[member, component] += (sigma * (re + 1j * im)).reshape(field.shape[2:])
                 continue
@@ -148,8 +175,7 @@ class NoiseApplier:
             density = (0 if np.ndim(active_density) == 0 else
                        np.asarray(active_density[member, 0]).reshape(-1))
             sigma = np.sqrt(real_dtype(self.strength[member]) *
-                            (real_dtype(self.gamma[member])
-                             + real_dtype(self.scattering[member]) * density)
+                            (loss + real_dtype(self.scattering[member]) * density)
                             * real_dtype(self.dt / (4.0 * self.volume)))
             field[member, 0] += (sigma * (re + 1j * im)).reshape(field.shape[2:])
 

@@ -458,7 +458,7 @@ def _core_cuda_snippets(reservoir_type: str, real_type: str):
     return " + ".join(energy), rate, relax
 
 
-def _wigner_arguments(real_type: str, graph: bool) -> str:
+def _wigner_arguments(real_type: str, graph: bool, absorption: bool = False) -> str:
     """Return the inputs shared by flat and tiled Wigner kernels."""
     step_decl = ("const unsigned long long* __restrict__ noise_step_base, "
                  "const unsigned int noise_step_offset" if graph else
@@ -469,11 +469,13 @@ def _wigner_arguments(real_type: str, graph: bool) -> str:
         f"const {real_type}* __restrict__ noise_scattering, "
         f"const {real_type}* __restrict__ noise_strength, "
         f"const {real_type} noise_dt_over_4v, {step_decl}"
+        + (f", const {real_type}* __restrict__ noise_absorption_rate" if absorption else "")
     )
 
 
 def _wigner_increment(real_type: str, active: str, member: str, cell: str,
-                      output_index: str, graph: bool, tiled: bool = False) -> str:
+                      output_index: str, graph: bool, tiled: bool = False,
+                      absorption: bool = False) -> str:
     """Generate the same Philox and Box-Muller increment for either RK4 path."""
     precision = "single" if real_type == "float" else "double"
     step = ("noise_step_base[0] + noise_step_offset" if graph else "noise_step")
@@ -493,6 +495,7 @@ def _wigner_increment(real_type: str, active: str, member: str, cell: str,
                  if tiled else f"psi_out[2*{output_index}] +=")
     output_im = (f"psi_out[2*{output_index}+1] = psi_final_im +"
                  if tiled else f"psi_out[2*{output_index}+1] +=")
+    rate = (f" + noise_absorption_rate[{cell}]" if absorption else "")
     return f"""
     const int noise_member = {member};
     const unsigned long long seed = noise_seeds[noise_member];
@@ -508,7 +511,7 @@ def _wigner_increment(real_type: str, active: str, member: str, cell: str,
     {real_type} sn, cs;
     {sincos_fn}(angle, &sn, &cs);
     {real_type} sigma = {sqrt_fn}(noise_strength[noise_member] *
-        (noise_gamma[noise_member] + noise_scattering[noise_member] * {active})
+        (noise_gamma[noise_member]{rate} + noise_scattering[noise_member] * {active})
         * noise_dt_over_4v);
     {output_re} sigma * radius * cs;
     {output_im} sigma * radius * sn;
@@ -516,24 +519,25 @@ def _wigner_increment(real_type: str, active: str, member: str, cell: str,
 
 
 def _fused_noise_source(source: str, real_type: str, reservoir_type: str,
-                        batched: bool, graph: bool) -> str:
+                        batched: bool, graph: bool, absorption: bool = False) -> str:
     """Append the Philox Wigner increment to a final-stage flat kernel."""
     from polarism.noise.philox import cuda_source
 
     precision = "single" if real_type == "float" else "double"
     philox = cuda_source(precision).split('extern "C" __global__ void philox_words', 1)[0]
     header, body = source.split(") {", 1)
-    header += ", " + _wigner_arguments(real_type, graph)
+    header += ", " + _wigner_arguments(real_type, graph, absorption)
     active = {"single": "nR_out[tid]", "double": "nA_out[tid]",
               "quadratic-double": "nR_out[tid]", "none": f"({real_type})0"}[reservoir_type]
     member = "member" if batched else "0"
     cell = "spatial" if batched else "tid"
-    increment = _wigner_increment(real_type, active, member, cell, "tid", graph)
+    increment = _wigner_increment(real_type, active, member, cell, "tid", graph,
+                                  absorption=absorption)
     return philox + header + ") {" + body.rsplit("\n}", 1)[0] + increment + "}\n"
 
 
 def _tiled_wigner_source(source: str, real_type: str, reservoir_type: str,
-                         batched: bool, graph: bool) -> str:
+                         batched: bool, graph: bool, absorption: bool = False) -> str:
     """Fuse a Wigner increment into each final tiled cell write."""
     import re
 
@@ -543,7 +547,7 @@ def _tiled_wigner_source(source: str, real_type: str, reservoir_type: str,
     philox = cuda_source(precision).split('extern "C" __global__ void philox_words', 1)[0]
     start = source.index('extern "C" __global__ void tiled_step')
     header, body = source[start:].split(") {", 1)
-    header += ", " + _wigner_arguments(real_type, graph)
+    header += ", " + _wigner_arguments(real_type, graph, absorption)
     for suffix, variable in (("", "re"), ("+1", "im")):
         pattern = rf"(?m)^(\s*)psi_out\[2\*gid{re.escape(suffix)}\] = (.*);$"
         replacement = rf"\1{real_type} psi_final_{variable} = \2;"
@@ -558,7 +562,7 @@ def _tiled_wigner_source(source: str, real_type: str, reservoir_type: str,
         raise ValueError("tiled reservoir final write not found")
     increment = _wigner_increment(real_type, active,
                                   "member" if batched else "0", "gid", "gid",
-                                  graph, tiled=True)
+                                  graph, tiled=True, absorption=absorption)
     body = body[:anchor.end()] + increment + body[anchor.end():]
     return philox + source[:start] + header + ") {" + body
 
@@ -2861,7 +2865,8 @@ class RK4CudaSolver(AbstractSolver):
         if model.noise is not None and model.noise.active:
             from polarism.noise.philox import cuda_source
 
-            noise_source = cuda_source(config.solver.precision)
+            noise_source = cuda_source(config.solver.precision,
+                                       model.noise.absorption_rate is not None)
             noise_source = noise_source.replace(
                 "int member = j / spatial_n;",
                 "int member = j / (2*spatial_n); int component = (j / spatial_n) % 2;")
@@ -3070,13 +3075,15 @@ class RK4CudaSolver(AbstractSolver):
         field_n = field.size
         if graph_scales is not None and model.noise is not None and model.noise.active:
             noise = model.noise
-            self._spinor_noise_graph_kernel(((field_n + 255) // 256,), (256,),
-                (out.view(field.real.dtype).ravel(),
+            noise_args = (out.view(field.real.dtype).ravel(),
                  out_res[0].ravel() if initial else zero_res.ravel(),
                  noise._device_seeds, noise._device_gamma, noise._device_scattering,
                  noise._device_strength, self._spinor_noise_base,
                  np.uint32(graph_offset), np.int32(spatial_n), np.int32(field_n),
-                 real(noise.dt / (4.0 * noise.volume))))
+                 real(noise.dt / (4.0 * noise.volume)))
+            if noise.absorption_rate is not None:
+                noise_args += (noise._device_absorption_rate,)
+            self._spinor_noise_graph_kernel(((field_n + 255) // 256,), (256,), noise_args)
         state.field = model.boundary.after_step_action(out)
         for name, value in zip(reservoir.state_names, out_res):
             setattr(reservoir, name, value)
@@ -3347,7 +3354,8 @@ class RK4CudaSolver(AbstractSolver):
             suffix = {"single": "", "double": "_double",
                       "quadratic-double": "_qdouble", "none": "_none"}[self._reservoir_type]
             source = _fused_noise_source(final_src, self._real_type,
-                                         self._reservoir_type, self._batched, False)
+                                         self._reservoir_type, self._batched, False,
+                                         self._noise.absorption_rate is not None)
             self._kern_final_noise = cp.RawKernel(source, "fused_final_stage" + suffix)
 
         block = self._select_block_size()
@@ -3388,7 +3396,7 @@ class RK4CudaSolver(AbstractSolver):
             if noise:
                 source = _tiled_wigner_source(source, self._real_type,
                                               self._reservoir_type, self._batched,
-                                              graph)
+                                              graph, self._noise.absorption_rate is not None)
             suffix = {"single": "", "double": "_double",
                       "quadratic-double": "_qdouble"}[self._reservoir_type]
             name = "tiled_step_1d" if self.ndim == 1 else "tiled_step"
@@ -3554,7 +3562,9 @@ class RK4CudaSolver(AbstractSolver):
                        self._noise._device_scattering, self._noise._device_strength,
                        self._np_real(self._noise.dt / (4.0 * self._noise.volume)),
                        *((self._noise_step_base, self._k_int(noise_graph_offset))
-                         if scale_buffer is not None else (self.xp.uint64(noise_step),)))
+                         if scale_buffer is not None else (self.xp.uint64(noise_step),)),
+                       *((self._noise._device_absorption_rate,)
+                         if self._noise.absorption_rate is not None else ()))
                       if apply_noise else ())
         if self._use_tiled and self._tile_shape is not None:
             kernel, shared_bytes = self._tiled_kernel(bool(v_im_scale),
@@ -3653,7 +3663,8 @@ class RK4CudaSolver(AbstractSolver):
             source = re.sub(r"\bpump_scale\b", "pump_scales[pump_index]", source)
             if name == "fused_final_stage" and self._fused_noise:
                 source = _fused_noise_source(source, self._real_type,
-                                             self._reservoir_type, self._batched, True)
+                                             self._reservoir_type, self._batched, True,
+                                             self._noise.absorption_rate is not None)
             kernel = self.xp.RawKernel(source, name + suffix)
             kernel.compile()
             kernels.append(kernel)

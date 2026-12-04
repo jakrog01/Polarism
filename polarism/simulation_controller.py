@@ -1080,7 +1080,10 @@ class SimulationController:
             member.noise.stochastic_strength > 0
             for member in (self._member_configs or [cfg])
         ):
-            noise = NoiseApplier(cfg, self.grid, self._member_configs)
+            noise = NoiseApplier(
+                cfg, self.grid, self._member_configs,
+                absorption_rate=self.boundary_condition.absorption.density_loss_rate(),
+            )
         terms = tuple(available_terms.lookup(name)(params, self.grid, physics)
                       for name, params in cfg.terms.items())
         dispersion = available_dispersions.lookup(cfg.physics.dispersion)()

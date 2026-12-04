@@ -62,6 +62,16 @@ class SoftEdgeAbsorption(AbsorptionStrategy):
         """
         return 0.0
 
+    def density_loss_rate(self):
+        """Report the density loss rate that needs matched vacuum noise.
+
+        Returns
+        -------
+        ndarray
+            Density loss rate strength*profile in 1/ps, shape grid.shape.
+        """
+        return self.strength * self.profile
+
     def apply_absorption(self, psi):
         """Damp a field by exp(-strength*dt*profile/2).
 

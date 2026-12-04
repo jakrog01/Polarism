@@ -833,7 +833,8 @@ class FusedIFRK:
             key = "_spinor_noise_graph" if graph else "_spinor_noise_regular"
             if not hasattr(self, key):
                 from polarism.noise.philox import cuda_source
-                source = cuda_source(self.solver._precision)
+                source = cuda_source(self.solver._precision,
+                                     self._noise.absorption_rate is not None)
                 source = source.replace("int member = j / spatial_n;",
                     "int member = j / (2*spatial_n); int component = (j / spatial_n) % 2;")
                 source = source.replace("unsigned int d = 1U;",
@@ -856,7 +857,8 @@ class FusedIFRK:
             return self._noise._kernel
         if not hasattr(self, "_noise_graph"):
             from polarism.noise.philox import cuda_source
-            source = cuda_source(self.solver._precision).replace(
+            source = cuda_source(self.solver._precision,
+                                 self._noise.absorption_rate is not None).replace(
                 "unsigned long long step, int spatial_n, int total_n,",
                 "const unsigned long long* step_base, unsigned int step_offset, int spatial_n, int total_n,")
             source = source.replace("    unsigned int b = (unsigned int)step;",
@@ -1040,6 +1042,8 @@ class FusedIFRK:
             noise_args += (np.int32(self.spatial_n),
                            np.int32(2*self.n if self.spinor else self.n),
                            self.scalar(self._noise.dt / (4.0 * self._noise.volume)))
+            if self._noise.absorption_rate is not None:
+                noise_args += (self._noise._device_absorption_rate,)
             noise_launch = (((2*self.n+255)//256,) if self.spinor else launch)
             self._noise_kernel(graph_noise)(noise_launch, block, noise_args)
             self._plan.fft(stage_psi, spectrum_out, cufft.CUFFT_FORWARD)

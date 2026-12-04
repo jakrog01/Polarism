@@ -33,6 +33,8 @@ On a 2D grid, this starts a vortex with core width 2 µm and field amplitude 0.1
 
 ## Add stochastic Wigner increments
 
-Set `noise.stochastic: wigner` to add a complex random increment after each solver step. For each real and imaginary part its scale is `sqrt[s (γ_C + R n_active) dt / (4 ΔV)]`, where `s` is `noise.stochastic_strength`, `dt` is in ps, and `ΔV` is a cell length in µm for 1D or area in µm² for 2D. `n_active` is the active reservoir density in µm⁻¹ or µm⁻². The result has field-amplitude units.
+Set `noise.stochastic: wigner` to add a complex random increment after each solver step. For each real and imaginary part its scale is `sqrt[s (γ_C + Γ(x) + R n_active) dt / (4 ΔV)]`, where `s` is `noise.stochastic_strength`, `dt` is in ps, and `ΔV` is a cell length in µm for 1D or area in µm² for 2D. `n_active` is the active reservoir density in µm⁻¹ or µm⁻². `Γ(x)` is the density loss rate in ps⁻¹ of a built-in CAP or mask absorber, equal to its strength times its spatial profile; it is zero without absorption. The result has field-amplitude units.
+
+An absorber removes density from the Wigner field, including its vacuum fluctuations. The matching spatial noise replenishes those fluctuations so the absorber does not create a vacuum deficit that travels into the domain. The same `s` multiplies this term for every ensemble member and spinor component.
 
 Wigner increments use Philox counters keyed by seed, cell and step. The [physics page](../explanation/physics.md) explains the approximation and omitted corrections. Adaptive stepping requires stochastic noise off; see [Solvers and time stepping](solvers-and-time-stepping.md). The full set of noise defaults and limits is in [Configuration reference](../reference/configuration.md).

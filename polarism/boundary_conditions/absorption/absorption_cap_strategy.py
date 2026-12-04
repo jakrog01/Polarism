@@ -56,6 +56,7 @@ class AbsorptionCapStrategy(AbsorptionStrategy):
         physics_constants : PhysicsConstants
             Physical constants including hbar in meV ps."""
         self.absorption_profile = create_absorption_profile(grid.shape, absorption_cfg)
+        self.strength = absorption_cfg.strength
         self.potential_dist = (
             -0.5j
             * physics_constants.hbar
@@ -73,6 +74,16 @@ class AbsorptionCapStrategy(AbsorptionStrategy):
         array_like or float
             Complex CAP potential in meV or scalar zero."""
         return self.potential_dist
+
+    def density_loss_rate(self):
+        """Return the CAP density attenuation rate.
+
+        Returns
+        -------
+        numpy.ndarray or cupy.ndarray
+            Spatial density loss rate in 1/ps with shape ``grid.shape``.
+        """
+        return self.strength * self.absorption_profile
 
     def apply_absorption(self, psi):
         """Apply absorption.
