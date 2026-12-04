@@ -23,6 +23,8 @@ class BatchPhysics:
         Named finite host arrays, each of shape (batch,).
     size : int or None
         Batch length, or None if no coefficient varies.
+    members : int
+        Number of batch members, also when no coefficient varies.
     physics : PhysicsConstants
         Scalar fallback coefficients.
     xp : module
@@ -33,7 +35,7 @@ class BatchPhysics:
         Backend arrays of shape (batch, 1, 1[, 1]) for broadcasting.
     """
 
-    def __init__(self, physics, values, xp, precision="double", ndim=2):
+    def __init__(self, physics, values, xp, precision="double", ndim=2, members=None):
         """Validate and broadcast per-member coefficients.
 
         Parameters
@@ -49,6 +51,9 @@ class BatchPhysics:
             "single" selects float32; other values select float64.
         ndim : int, default 2
             Spatial dimension used for broadcast singleton axes.
+        members : int or None, default None
+            Number of batch members. Defaults to the coefficient batch length
+            or 1 if no coefficient varies.
 
         Raises
         ------
@@ -60,6 +65,7 @@ class BatchPhysics:
             self.host = values.host
             self.size = values.size
             ndim = values.ndim
+            members = members or values.members
         else:
             self.host = {}
             self.size = None
@@ -76,6 +82,7 @@ class BatchPhysics:
                     raise ValueError(f"batch_physics.{name} must contain finite values")
                 self.size = array.size
                 self.host[name] = array
+        self.members = members or self.size or 1
         self.physics = physics
         self.xp = xp
         self.ndim = ndim

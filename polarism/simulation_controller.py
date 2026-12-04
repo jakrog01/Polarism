@@ -1073,8 +1073,10 @@ class SimulationController:
     def _make_model(self) -> Model:
         """Collect solver inputs and optional stochastic noise."""
         cfg = self.cfg
-        physics = BatchPhysics(cfg.physics, self._batch_physics, self.xp,
-                               cfg.solver.precision, ndim=self.grid.ndim)
+        physics = BatchPhysics(
+            cfg.physics, self._batch_physics, self.xp, cfg.solver.precision,
+            ndim=self.grid.ndim,
+            members=len(self._member_configs) if self._member_configs else None)
         noise = None
         if cfg.noise.enabled and cfg.noise.stochastic == "wigner" and any(
             member.noise.stochastic_strength > 0

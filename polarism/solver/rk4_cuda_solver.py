@@ -2735,7 +2735,7 @@ class RK4CudaSolver(AbstractSolver):
         self._spinor_graphs_failed = False
         if not hasattr(self.xp, "cuda"):
             return
-        members = self.batch_physics.size or 1
+        members = self.batch_physics.members
         names = ("hbar", "m_eff", "g_C", "alpha_2", "zeeman", "te_tm",
                  "g_R", "g_I", "R", "gamma_C", "kinetic_relaxation_eta")
         columns = [np.asarray(self.batch_physics.host.get(
@@ -2983,7 +2983,7 @@ class RK4CudaSolver(AbstractSolver):
     def _spinor_feature_samples(self, model, times):
         import numpy as np
 
-        members = self.batch_physics.size or 1
+        members = self.batch_physics.members
         result = np.empty((len(times), members, 3), dtype=self._spinor_real)
         def sample(value):
             host = np.asarray(value.get() if hasattr(value, "get") else value)

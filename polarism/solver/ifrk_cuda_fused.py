@@ -663,7 +663,7 @@ class FusedIFRK:
             self.res_components = self.model.reservoir_components
             self._spinor_matrix = self.xp.ascontiguousarray(
                 solver._spinor_matrix, dtype=self.complex)
-            members = solver.batch_physics.size or 1
+            members = solver.batch_physics.members
             physics_names = ("hbar", "g_C", "alpha_2", "g_R", "g_I", "R",
                              "gamma_C", "gamma_R", "gamma_I", "gamma_A",
                              "R_IA", "R_AI", "kappa", "kinetic_relaxation_eta", "m_eff")

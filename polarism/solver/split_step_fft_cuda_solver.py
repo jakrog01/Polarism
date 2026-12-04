@@ -670,7 +670,7 @@ class SplitStepFFTCudaSolver(AbstractSolver):
             self._spinor_delegate._kinetic_half_step_fft = self._spinor_half_step_fft
             self._init_spinor_spectral(model, grid, config)
             self._spinor_res_components = model.reservoir_components
-            members = self.batch_physics.size or 1
+            members = self.batch_physics.members
             constants = ("hbar", "g_C", "alpha_2", "g_R", "g_I", "R", "gamma_C",
                          "gamma_R", "gamma_I", "gamma_A", "R_IA", "R_AI", "kappa")
             columns = [np.asarray(self.batch_physics.host.get(
