@@ -503,10 +503,21 @@ extern "C" __global__ void local_step(
                       "        real psi_re=pre, psi_im=pim;\n"
                       "        real x=x_coords[cell], y=y_coords[cell];\n")
             middle += "\n".join(loads) + ("\n" if loads else "")
-            middle += ("        real extra_energy=" +
-                       ("+".join(energy_terms) or "(real)0") + ";\n"
-                       "        real extra_rate=" +
-                       ("+".join(rate_terms) or "(real)0") + ";\n"
+            energy_expr = "+".join(energy_terms) or "(real)0"
+            rate_expr = "+".join(rate_terms) or "(real)0"
+            middle += ("        real extra_energy=" + energy_expr + ";\n"
+                       "        real extra_rate=" + rate_expr + ";\n"
+                       "        real half_sn, half_cs;\n"
+                       "        sincos(extra_energy*inv_hbar*dt*(real)0.5,&half_sn,&half_cs);\n"
+                       "        real half_amp=exp(extra_rate*dt*(real)0.5);\n"
+                       "        real half_re=half_amp*(pre*half_cs+pim*half_sn);\n"
+                       "        real half_im=half_amp*(pim*half_cs-pre*half_sn);\n"
+                       "        {\n"
+                       "            real pre=half_re, pim=half_im, rho=pre*pre+pim*pim;\n"
+                       "            real psi_re=pre, psi_im=pim;\n"
+                       "            extra_energy=" + energy_expr + ";\n"
+                       "            extra_rate=" + rate_expr + ";\n"
+                       "        }\n"
                        "        real sn, cs;\n"
                        "        sincos(extra_energy*inv_hbar*dt,&sn,&cs);\n"
                        "        real amp=exp(extra_rate*dt);\n"
@@ -576,7 +587,9 @@ def _feature_source(source, real, batched, terms, varying_potential, drive):
               "vi_scale, dt,\n        inv_hbar, gC, gR, gI, R, gammaC);") + source[end:]
     insert = ""
     if terms:
-        insert += "    real pre = re, pim = im, rho = pre*pre+pim*pim;\n"
+        insert += ("    real pre = re, pim = im, rho = pre*pre+pim*pim;\n"
+                   "    real psi_re = pre, psi_im = pim;\n")
+        expressions_by_category = {}
         for category in ("energy", "rate"):
             expressions = []
             for number, term in enumerate(terms):
@@ -588,10 +601,23 @@ def _feature_source(source, real, batched, terms, varying_potential, drive):
                                         f"term_{number}_{argument[1]}", expression)
                 expressions.append(f"({expression})")
             if expressions:
-                insert += f"    real extra_{category} = " + " + ".join(expressions) + ";\n"
+                expressions_by_category[category] = " + ".join(expressions)
+                insert += f"    real extra_{category} = " + expressions_by_category[category] + ";\n"
         energy = "extra_energy" if any(term.category == "energy" for term in terms) else "(real)0"
         rate = "extra_rate" if any(term.category == "rate" for term in terms) else "(real)0"
-        insert += (f"    real extra_amp = exp({rate}*dt);\n"
+        insert += (f"    real half_amp = exp({rate}*dt*(real)0.5);\n"
+                   f"    real half_phase = {energy}*inv_hbar*dt*(real)0.5;\n"
+                   "    real half_s, half_c;\n"
+                   "    sincos(half_phase, &half_s, &half_c);\n"
+                   "    real half_re = half_amp*(pre*half_c+pim*half_s);\n"
+                   "    real half_im = half_amp*(pim*half_c-pre*half_s);\n"
+                   "    {\n"
+                   "        real pre = half_re, pim = half_im, rho = pre*pre+pim*pim;\n"
+                   "        real psi_re = pre, psi_im = pim;\n")
+        for category, expression in expressions_by_category.items():
+            insert += f"        extra_{category} = {expression};\n"
+        insert += ("    }\n"
+                   f"    real extra_amp = exp({rate}*dt);\n"
                    f"    real extra_phase = {energy}*inv_hbar*dt;\n"
                    "    real extra_s, extra_c;\n"
                    "    sincos(extra_phase, &extra_s, &extra_c);\n"
@@ -619,8 +645,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
     quantitative plugin reservoirs are supported. Each step advances field,
     reservoir state, time and tick.
 
-    With extra plugin terms, density-dependent contributions make the method
-    first order in time step ``dt`` rather than second order.
+    Extra plugin terms use a local exponential midpoint predictor, retaining
+    second-order time accuracy for density-dependent coefficients.
     """
     injects_noise = True
     capabilities = SolverCapabilities(
@@ -845,6 +871,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         field = field * xp.exp(gain * dt - 1j * phase)
         if model.terms:
             energy, rate = model.extra_coefficients(field, res_state, midpoint)
+            half_field = field * xp.exp((rate - 1j * energy / hbar) * (dt / 2))
+            energy, rate = model.extra_coefficients(half_field, res_state, midpoint)
             field = field * xp.exp((rate - 1j * energy / hbar) * dt)
         field = (field + source_half).astype(delegate._kinetic_propagator_half.dtype,
                                             copy=False)

@@ -31,8 +31,8 @@ class SplitStepFFTSolver(AbstractSolver):
     ``state.field``, ``state.t``, ``state.step`` and the reservoir; Wigner
     noise is inserted before the final kinetic half step.
 
-    With extra plugin terms, density-dependent contributions make the method
-    first order in time step ``dt`` rather than second order.
+    Extra plugin terms use a local exponential midpoint predictor, retaining
+    second-order time accuracy for density-dependent coefficients.
     """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),
@@ -182,6 +182,12 @@ class SplitStepFFTSolver(AbstractSolver):
         if model.terms:
             extra_energy, extra_rate = model.extra_coefficients(
                 state.field, res_state, state.t + dt / 2
+            )
+            half_field = state.field * self.xp.exp(
+                (extra_rate - 1j * extra_energy / hbar) * (dt / 2)
+            )
+            extra_energy, extra_rate = model.extra_coefficients(
+                half_field, res_state, state.t + dt / 2
             )
             state.field = state.field * self.xp.exp((extra_rate - 1j * extra_energy / hbar) * dt)
 

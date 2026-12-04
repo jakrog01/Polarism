@@ -42,8 +42,8 @@ def solver_capabilities(name):
 def check_solver_compatibility(cfg) -> None:
     """Validate configured dimensions, physics and reservoir against a solver.
 
-    Emits warnings for split-step extra terms, potential accuracy, sequential
-    reservoir coupling and mismatched CUDA selection.
+    Emits warnings for potential accuracy, sequential reservoir coupling and
+    mismatched CUDA selection.
 
     Parameters
     ----------
@@ -121,12 +121,6 @@ def check_solver_compatibility(cfg) -> None:
         raise SolverCompatibilityError(
             f"Solver '{solver}' does not evaluate kinetic_relaxation_eta "
             f"(eta={eta}); set kinetic_relaxation_eta=0 or switch solver."
-        )
-    if solver in {"split-step-fft", "split-step-fft-cuda"} and cfg.terms:
-        warnings.warn(
-            f"Solver '{solver}' with extra plugin terms: density-dependent extra "
-            "terms reduce the split-step method to first order in dt.",
-            UserWarning, stacklevel=2,
         )
     if cfg.potential.potential_type != "zero" and not caps.potential:
         warnings.warn(
