@@ -31,6 +31,7 @@ from polarism.model import CoherentDrive, Model
 from polarism.model_terms import available_terms
 from polarism.config.batch_physics import BatchPhysics
 from polarism.noise import NoiseApplier
+from polarism.noise.extra import ExtraVacuumNoise
 from polarism.noise.stochastic import draw_seed
 from polarism.plugins import load_plugins
 from polarism.potential.create_potential import create_potential
@@ -1088,8 +1089,12 @@ class SimulationController:
             )
         terms = tuple(available_terms.lookup(name)(params, self.grid, physics)
                       for name, params in cfg.terms.items())
-        dispersion = available_dispersions.lookup(cfg.physics.dispersion)()
         members = self._member_configs or [cfg]
+        extra_noise = None
+        if noise is not None and (any(term.category == "rate" for term in terms)
+                                  or any(member.physics.kinetic_relaxation_eta != 0 for member in members)):
+            extra_noise = ExtraVacuumNoise(cfg, self.grid, members, terms)
+        dispersion = available_dispersions.lookup(cfg.physics.dispersion)()
         drive = None
         if cfg.drive.enabled:
             spatial = []
@@ -1124,7 +1129,7 @@ class SimulationController:
                      self._potential_static if self._potential_dynamic else None,
                      self._potential_cap if self._potential_dynamic else None,
                      potential_envelope, pump_weights,
-                     getattr(self.reservoir, "components", 1))
+                     getattr(self.reservoir, "components", 1), extra_noise)
 
     def _member_envelope(self, specs):
         """Build one scalar envelope or a member-broadcast coefficient."""

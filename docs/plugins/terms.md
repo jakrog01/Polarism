@@ -15,6 +15,16 @@ coefficient enters `d psi / dt`:
 | `"energy"` | `(-i / hbar) * E * psi` | `E` in meV |
 | `"rate"` | `G * psi` | `G` in ps⁻¹ |
 
+| Class attribute | Default | Meaning |
+| --- | --- | --- |
+| `category` | required | Selects energy or rate contribution. |
+| `cuda` | `None` | Optional `CudaSnippet` for CUDA solvers. |
+
+With Wigner noise, each `rate` term automatically adds a matched local noise
+channel with population rate `|2G|`. The coefficient is evaluated after each
+step; this is a local approximation for field-dependent rates. Channels add
+without cancellation. `energy` terms add no noise.
+
 ```python
 from polarism.model_terms import CudaSnippet, Term, register_term
 
@@ -102,9 +112,9 @@ solver's own accuracy.
 | `rk4-fdm` | yes | added to `model.rhs` at every RK4 stage |
 | `ip-rk4` | yes | added to the nonlinear right-hand side at every stage |
 | `etd-rk2` | yes | added to the nonlinear right-hand side of predictor and corrector |
-| `split-step-fft` | yes | local factor `exp((G - iE/hbar) dt)` at `t + dt/2`, first order in `dt` for field-dependent terms |
+| `split-step-fft` | yes | local factor `exp((G - iE/hbar) dt)` with a midpoint-evaluated coefficient; density-dependent extra terms keep second order in `dt` |
 | `rk4-cuda` | with a `cuda` snippet | coefficient expression fused into each CUDA RK stage |
-| `split-step-fft-cuda` | with a CUDA snippet | local factor after the core step |
+| `split-step-fft-cuda` | with a CUDA snippet | local factor with a midpoint-evaluated coefficient; density-dependent extra terms keep second order in `dt` |
 | `ifrk-fft-cuda`, `ifrk4-fft-cuda` | with a CUDA snippet | evaluated at each RK stage |
 | `rk4-fdm-fused` | no | rejected at validation |
 

@@ -37,4 +37,6 @@ Set `noise.stochastic: wigner` to add a complex random increment after each solv
 
 An absorber removes density from the Wigner field, including its vacuum fluctuations. The matching spatial noise replenishes those fluctuations so the absorber does not create a vacuum deficit that travels into the domain. The same `s` multiplies this term for every ensemble member and spinor component.
 
+Plugin `rate` terms automatically add matched noise with local population rate `|2G|` for each term; separate gain and loss channels add. For a field-dependent rate this uses the field after the step. Kinetic relaxation adds coloured noise whose covariance follows the solver's discrete Laplacian. This requires a periodic grid when Wigner noise and nonzero `physics.kinetic_relaxation_eta` are combined. Energy terms add no noise.
+
 Wigner increments use Philox counters keyed by seed, cell and step. The [physics page](../explanation/physics.md) explains the approximation and omitted corrections. Adaptive stepping requires stochastic noise off; see [Solvers and time stepping](solvers-and-time-stepping.md). The full set of noise defaults and limits is in [Configuration reference](../reference/configuration.md).

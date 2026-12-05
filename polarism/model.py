@@ -64,6 +64,8 @@ class Model:
         Coherent source and rotating-frame energy.
     noise : object or None
         Stochastic field update implementation.
+    extra_noise : object or None
+        Matched rate and kinetic relaxation noise update.
     terms : tuple[Term, ...]
         Extra real energy or rate coefficients.
     dispersion : object
@@ -77,7 +79,7 @@ class Model:
     def __init__(self, grid, physics, precision, potential, pump, reservoir,
                  boundary, noise=None, terms=(), dispersion=None, drive=None,
                  potential_static=None, cap=None, potential_envelope=None,
-                 pump_weights=None, reservoir_components=1):
+                 pump_weights=None, reservoir_components=1, extra_noise=None):
         """Bind the arrays and strategies used by the reference equations.
 
         Parameters
@@ -99,6 +101,8 @@ class Model:
             Boundary action used after solver steps.
         noise : object, optional
             Stochastic field update, or ``None``.
+        extra_noise : object, optional
+            Matched rate and kinetic relaxation noise update, or ``None``.
         terms : iterable, optional
             Extra energy or rate terms contributing to the field equation.
         dispersion : object, optional
@@ -131,6 +135,7 @@ class Model:
         self.reservoir = reservoir
         self.boundary = boundary
         self.noise = noise
+        self.extra_noise = extra_noise
         self.terms = tuple(terms)
         self.dispersion = ParabolicDispersion() if dispersion is None else dispersion
         self._laplacian_buf = None
@@ -218,6 +223,30 @@ class Model:
             else:
                 rate = rate + value
         return energy, rate
+
+    def extra_population_noise_rate(self, field, reservoir_fields, t):
+        """Sum absolute population rates of configured local rate channels.
+
+        Parameters
+        ----------
+        field : array_like
+            Current field, shape ``(batch, component, *space)``.
+        reservoir_fields : tuple of array_like
+            Current reservoir densities in inverse spatial volume.
+        t : float
+            Current simulation time in ps.
+
+        Returns
+        -------
+        array_like
+            Nonnegative population rate in ps⁻¹, broadcast to the field shape.
+        """
+        rate = 0
+        for term in self.terms:
+            if term.category == "rate":
+                rate = rate + 2 * self.xp.abs(
+                    term.coefficient(field, self.reservoir, reservoir_fields, t))
+        return self.xp.broadcast_to(rate, field.shape)
 
     def extra_rhs(self, field, reservoir_fields, t):
         """Evaluate ``(-i energy/ħ + rate) * field`` for extra terms.

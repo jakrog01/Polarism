@@ -204,6 +204,50 @@ def cuda_source(precision: str, absorption: bool = False):
     return source
 
 
+def unit_complex_cuda_source(precision: str):
+    """Render a CUDA kernel for stream-selected unit complex Philox draws.
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` or ``'double'`` output precision.
+
+    Returns
+    -------
+    str
+        CUDA source for ``unit_complex_noise``; each real part has unit
+        variance and counters use a spatial cell, step, and stream.
+    """
+    source = cuda_source(precision)
+    prefix = source.split('extern "C" __global__ void philox_words', 1)[0]
+    real = "float" if precision == "single" else "double"
+    if precision == "single":
+        uniforms = "float u1 = (float)((a >> 8) + 1U) * 5.9604644775390625e-8f; float u2 = (float)((b >> 8) + 1U) * 5.9604644775390625e-8f;"
+        maths = "sqrtf(-2.0f * logf(u1))"
+        trig = "sincosf"
+    else:
+        uniforms = ("double u1 = ((double)(a >> 5) * 67108864.0 + (double)(b >> 6) + 1.0) * 1.1102230246251565e-16; "
+                    "double u2 = ((double)(c >> 5) * 67108864.0 + (double)(d >> 6) + 1.0) * 1.1102230246251565e-16;")
+        maths = "sqrt(-2.0 * log(u1))"
+        trig = "sincos"
+    return prefix + f'''extern "C" __global__ void unit_complex_noise(
+    {real}* output, unsigned long long seed, unsigned long long step,
+    unsigned int stream, int n) {{
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    unsigned int a = (unsigned int)j, b = (unsigned int)step;
+    unsigned int c = (unsigned int)(step >> 32), d = stream;
+    philox4x32(&a, &b, &c, &d, (unsigned int)seed, (unsigned int)(seed >> 32));
+    {uniforms}
+    {real} radius = {maths};
+    {real} angle = ({real})6.283185307179586476925286766559 * u2;
+    {real} sn, cs;
+    {trig}(angle, &sn, &cs);
+    output[2*j] = radius * cs;
+    output[2*j+1] = radius * sn;
+}}'''
+
+
 WIGNER_DEVICE = r"""
 __device__ __forceinline__ void wigner_add(
     {real}* re, {real}* im, unsigned long long seed, unsigned int cell,

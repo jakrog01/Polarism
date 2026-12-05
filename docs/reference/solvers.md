@@ -34,6 +34,8 @@ All listed reservoir combinations are declared quantitative. `rk4-fdm-fused` exc
 
 All methods also accept `noise.stochastic: none`. A nonzero `kinetic_relaxation_eta` with a solver that does not implement it is rejected by the compatibility check. On CUDA methods, a configured extra term needs a `CudaSnippet`, even when the capability table says terms are supported. Solvers using `{"*"}` for dispersion read any registered model; others accept only `parabolic`. Solver compatibility checks reject unsupported grid, component, reservoir, dispersion, term, coherent drive, potential envelope and noise combinations.
 
+Wigner noise automatically includes separate matched contributions from plugin `rate` terms and kinetic relaxation. With nonzero eta, it requires a periodic grid. The eta noise follows each solver's Laplacian: five-point differences for `rk4-fdm`, `rk4-fdm-fused`, and `rk4-cuda` by default; isotropic nine-point differences for `rk4-cuda` when selected; spectral `k²` for `ip-rk4`, `ifrk-fft-cuda`, and `ifrk4-fft-cuda`. Closed-interval eta remains available when stochastic noise is off.
+
 ## Accuracy and cost
 
 | Method | Time method and spatial operator | Cost and use |
@@ -44,11 +46,12 @@ All methods also accept `noise.stochastic: none`. A nonzero `kinetic_relaxation_
 | `split-step-fft` | Second-order Strang splitting, FFT kinetic step | Periodic grid only; large steps can be efficient, but check splitting error. |
 | `split-step-fft-cuda` | Second-order Strang splitting, cuFFT | Fast GPU path on periodic grids; scalar path keeps ψ in Fourier space between steps. |
 
-When extra plugin terms are enabled with `split-step-fft` or `split-step-fft-cuda`, the compatibility check emits a `UserWarning`. Density-dependent extra terms reduce the split-step method to first order in `dt`; check step-size convergence for those runs.
 | `etd-rk2` | Second-order exponential time differencing, FFT | Periodic grid; predictor-corrector reservoir coupling. |
 | `ip-rk4` | Interaction-picture RK4, FFT | Periodic grid, broad physics support. |
 | `ifrk-fft-cuda` | Lawson interaction-picture RK, FFT | Periodic grid; selectable order and adaptive substeps; more FFTs at higher stage counts. |
 | `ifrk4-fft-cuda` | Fixed Lawson RK4 alias | Equivalent to `ifrk-fft-cuda` with `tableau: rk4`. |
+
+Split-step uses a midpoint-evaluated coefficient so density-dependent extra terms keep second order in `dt`.
 
 Spatial discretization and time integration contribute separate errors. Check convergence in `grid.nx`, `grid.ny` and `solver.dt` in ps on representative physics. White-noise initial fields contain high wave numbers and can reduce the observed order of spectral Lawson methods. The explicit FDM methods warn when `dt` may exceed kinetic, diffusion or relaxation stability estimates. For a closed-interval grid, choose an FDM method; spectral methods require periodic boundaries. A periodic grid with a complex absorbing potential can model an open region.
 

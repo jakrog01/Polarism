@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from functools import wraps
 from typing import ClassVar
 
 from polarism.compute_engine import compute_engine
@@ -128,6 +129,49 @@ class AbstractSolver(ABC):
     capabilities: ClassVar[SolverCapabilities] = DEFAULT_CAPABILITIES
     injects_noise: ClassVar[bool] = False
 
+    def __init_subclass__(cls, **kwargs):
+        """Wrap subclass advances with optional one-step matched noise.
+
+        Parameters
+        ----------
+        **kwargs : object
+            Class creation arguments forwarded to ``ABC``.
+        """
+        super().__init_subclass__(**kwargs)
+        original = cls.__dict__.get("advance")
+        if original is not None:
+            @wraps(original)
+            def wrapped(self, model, state, n_steps):
+                return self._advance_with_extra(original, model, state, n_steps)
+            cls.advance = wrapped
+
+    def _advance_with_extra(self, original, model, state, n_steps):
+        """Apply extra noise once per completed tick of an advance.
+
+        Parameters
+        ----------
+        original : callable
+            Unwrapped advance implementation.
+        model : Model
+            Model carrying optional matched vacuum noise.
+        state : SimulationState
+            Mutable field and step counter.
+        n_steps : int
+            Number of nominal time steps.
+        """
+        extra = getattr(model, "extra_noise", None)
+        if extra is None or getattr(self, "_extra_advance_depth", 0):
+            return original(self, model, state, n_steps)
+        self._extra_advance_depth = 1
+        try:
+            for _ in range(n_steps):
+                completed = state.step
+                original(self, model, state, 1)
+                if state.step > completed:
+                    extra.apply(model, state, completed)
+        finally:
+            self._extra_advance_depth = 0
+
     def __init__(self, config, grid, model):
         """Bind configuration and array backend shared by concrete solvers.
 
@@ -190,6 +234,20 @@ class AbstractSolver(ABC):
             Mutable field, reservoir context, time in ps and step counter.
         n_steps : int
             Number of configured time intervals to traverse.
+        """
+        return self._advance_with_extra(AbstractSolver._advance_unwrapped, model, state, n_steps)
+
+    def _advance_unwrapped(self, model, state, n_steps: int) -> None:
+        """Run the base stepping loop without extra matched noise.
+
+        Parameters
+        ----------
+        model : Model
+            Model supplying the right-hand side and standard noise.
+        state : SimulationState
+            Mutable field and clock.
+        n_steps : int
+            Number of nominal time steps.
         """
         self.batch_physics.check(state.field_k if state._field is None else state.field, getattr(state, "components", 1))
         if self.config.solver.adaptive:

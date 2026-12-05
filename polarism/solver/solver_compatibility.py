@@ -117,6 +117,12 @@ def check_solver_compatibility(cfg) -> None:
             f"Solver '{solver}' does not support noise.stochastic='{cfg.noise.stochastic}'"
         )
     eta = cfg.physics.kinetic_relaxation_eta
+    if (cfg.noise.enabled and cfg.noise.stochastic == "wigner"
+            and boundary == "closed-interval" and eta != 0.0):
+        raise SolverCompatibilityError(
+            "Wigner noise with kinetic_relaxation_eta requires a periodic grid; "
+            "closed-interval Laplacian boundary rows have no matched noise operator."
+        )
     if eta != 0.0 and not caps.kinetic_relaxation:
         raise SolverCompatibilityError(
             f"Solver '{solver}' does not evaluate kinetic_relaxation_eta "
