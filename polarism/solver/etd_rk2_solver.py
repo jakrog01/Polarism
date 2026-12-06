@@ -182,7 +182,7 @@ class ETDRK2Solver(AbstractSolver):
 
         return (-1j / hbar) * eff_energy * psi + gain_loss * psi
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
         """Apply a second-order exponential predictor-corrector step.
 
         The spectral linear term uses exponential and phi-function weights;
@@ -195,20 +195,20 @@ class ETDRK2Solver(AbstractSolver):
             Dispersion, nonlinear terms, pump and reservoir.
         state : SimulationState
             Mutable field ``(batch, component, *space)`` and time in ps.
-        dt : float
-            Requested duration in ps; configured dt is used.
+        dt : float, optional
+            Must be None or the configured interval in ps.
 
         Returns
         -------
         StepReport
             Accepted report after field, reservoir, time and tick advance.
         """
+        dt = self.fixed_step_dt(dt)
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir
         boundary_condition = model.boundary
         self.batch_physics.check(state.field, getattr(state, "components", 1))
-        dt = self.config.solver.dt
 
         res_state = reservoir.get_state()
         nR = reservoir.get_active_density(res_state)

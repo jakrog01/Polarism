@@ -55,7 +55,7 @@ In `multiple` laser mode, the factory calls the same laser constructor once per 
    `make_result_nodes()` contributes optional nodes.
 4. During a run, the controller calls `solver.advance(model, state, n_steps)`
    for chunks between output samples. The inherited `advance()` calls
-   `step(model, state, dt)` repeatedly; each accepted fixed step updates `state.step`
+   `step(model, state)` repeatedly (adaptive trials pass `dt`); each accepted fixed step updates `state.step`
    and `state.t`. Adaptive trials update time within each schedule tick.
 5. A solver samples the callable pump at its stage times, advances the
    condensate and reservoir, and applies the boundary after-step action when

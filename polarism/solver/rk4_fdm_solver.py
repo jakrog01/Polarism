@@ -50,13 +50,12 @@ class RK4FDMSolver(AbstractSolver):
         """Add two state tuples with a scale factor."""
         return tuple(a + scalar * b for a, b in zip(t1, t2))
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
         """Advance field and reservoir through four coupled RK4 stages.
 
         The scheme is fourth order in time and uses the model's second-order
-        spatial finite differences. The configured ``dt`` is used; the
-        argument is accepted for the common solver interface. Boundary
-        action is applied to the completed field.
+        spatial finite differences. Boundary action is applied to the
+        completed field.
 
         Parameters
         ----------
@@ -64,8 +63,8 @@ class RK4FDMSolver(AbstractSolver):
             GPE right-hand side, reservoir and boundary condition.
         state : SimulationState
             Mutable field ``(batch, component, *space)`` and time in ps.
-        dt : float
-            Requested interval in ps; this implementation uses configured dt.
+        dt : float, optional
+            Must be None or the configured interval in ps.
 
         Returns
         -------
@@ -73,10 +72,10 @@ class RK4FDMSolver(AbstractSolver):
             Accepted fixed-step report after field, reservoir, time and tick
             have advanced.
         """
+        dt = self.fixed_step_dt(dt)
         reservoir = model.reservoir
         boundary_condition = model.boundary
         self.batch_physics.check(state.field, getattr(state, "components", 1))
-        dt = self.config.solver.dt
         t = state.t
 
         psi0 = state.field

@@ -136,7 +136,7 @@ class IPRK4Solver(AbstractSolver):
 
         return rhs
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
         """Advance the interaction-picture field and reservoir through RK4.
 
         The configured interval is used. Spectral kinetic evolution is exact
@@ -149,20 +149,20 @@ class IPRK4Solver(AbstractSolver):
             Dispersion, pump, potential, reservoir and nonlinear terms.
         state : SimulationState
             Mutable field ``(batch, component, *space)`` and time in ps.
-        dt : float
-            Requested duration in ps; configured dt is used.
+        dt : float, optional
+            Must be None or the configured interval in ps.
 
         Returns
         -------
         StepReport
             Accepted fixed-step report.
         """
+        dt = self.fixed_step_dt(dt)
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir
         boundary_condition = model.boundary
         self.batch_physics.check(state.field, getattr(state, "components", 1))
-        dt = self.config.solver.dt
         t = state.t
         p0 = evaluate_pump(pump, t)
         p_half = evaluate_pump(pump, t + 0.5 * dt)

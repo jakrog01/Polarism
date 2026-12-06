@@ -4080,7 +4080,7 @@ class RK4CudaSolver(AbstractSolver):
             for r0, r1, r2, r3, r4 in zip(res0, k1r, k2r, k3r, k4r)
         ))
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
         """Advance the coupled state by one RK4 step on the current CUDA stream.
 
         Producers, RK4 kernels, and consumers share the caller's current
@@ -4092,14 +4092,15 @@ class RK4CudaSolver(AbstractSolver):
             Field and reservoir equations and pump source.
         state : SimulationState
             Mutable field and reservoir state with batch and spatial axes.
-        dt : float
-            Step duration in ps.
+        dt : float, optional
+            Must be None or the configured interval in ps.
 
         Returns
         -------
         StepReport
             ``ACCEPTED`` after the state and time are advanced.
         """
+        dt = self.fixed_step_dt(dt)
         if self._spinor:
             return self._step_spinor(model, state, dt)
         potential = model.potential
@@ -4135,7 +4136,6 @@ class RK4CudaSolver(AbstractSolver):
                                  if self._extended and model.time_dependent_potential
                                  else self._prepare_potential_buffers(potential))
         t = state.t
-        dt = self._dt
         stage_times = (t, t + 0.5 * dt, t + dt)
         if self._extended:
             self._feature_host = self._feature_values(stage_times,

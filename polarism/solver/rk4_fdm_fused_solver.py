@@ -250,7 +250,7 @@ class RK4FDMFusedSolver(AbstractSolver):
             out=self._psi_next,
         )
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
         """Advance field and reservoir through four coupled, buffered stages.
 
         The scheme is fourth order in time and second order in space. The
@@ -263,20 +263,20 @@ class RK4FDMFusedSolver(AbstractSolver):
             Potential, pump, reservoir and boundary action.
         state : SimulationState
             Mutable field ``(batch, 1, *space)``, time in ps and step counter.
-        dt : float
-            Requested interval in ps; this implementation uses configured dt.
+        dt : float, optional
+            Must be None or the configured interval in ps.
 
         Returns
         -------
         StepReport
             Accepted report after field, reservoir, time and tick advance.
         """
+        dt = self.fixed_step_dt(dt)
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir
         boundary_condition = model.boundary
         self.batch_physics.check(state.field)
-        dt = self._dt
         t = state.t
         p0 = evaluate_pump(pump, t)
         p_half = evaluate_pump(pump, t + 0.5 * dt)

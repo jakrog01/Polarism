@@ -189,8 +189,15 @@ class AbstractSolver(ABC):
         self.batch_physics = model.physics
         self.xp = compute_engine.xp
 
+    def fixed_step_dt(self, dt=None) -> float:
+        """Return the configured interval, rejecting a different requested interval."""
+        configured = self.config.solver.dt
+        if dt is not None and dt != configured:
+            raise ValueError(f"{type(self).__name__}: configured dt={configured}, requested dt={dt}")
+        return configured
+
     @abstractmethod
-    def step(self, model, state, dt) -> StepReport:
+    def step(self, model, state, dt=None) -> StepReport:
         """Advance one trial using the concrete solver's numerical scheme.
 
         Subclasses must update the field and coupled reservoir according to
@@ -204,8 +211,9 @@ class AbstractSolver(ABC):
             GPE model and reservoir supplying the right-hand side.
         state : SimulationState
             Mutable field with axes ``(batch, component, *space)`` and time in ps.
-        dt : float
-            Trial interval in ps.
+        dt : float, optional
+            Fixed steps accept None or the configured interval. Adaptive
+            trials require an explicit interval in ps.
 
         Returns
         -------
@@ -263,6 +271,6 @@ class AbstractSolver(ABC):
             return
         for _ in range(n_steps):
             completed = state.step
-            report = self.step(model, state, self.config.solver.dt)
+            report = self.step(model, state)
             if report.accepted and model.noise is not None and not self.injects_noise:
                 model.noise.apply_to_state(state, model.reservoir, completed)

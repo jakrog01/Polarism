@@ -17,7 +17,8 @@ class MySolver(AbstractSolver):
     capabilities = SolverCapabilities(ndim={1, 2}, kinetic_relaxation=True,
                                       description="Example solver")
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
+        dt = self.fixed_step_dt(dt)
         rate, reservoir_rates = model.rhs(
             state.field, model.reservoir.get_state(), state.t
         )
@@ -36,7 +37,10 @@ class MySolver(AbstractSolver):
 `SolverClass(config, grid, model)`. `model.physics` is `BatchPhysics`, whose
 `get(name)` returns a scalar or an array broadcast across batch members.
 
-`step(model, state, dt)` returns a frozen `StepReport`. Fixed-step solvers return
+`step(model, state, dt=None)` returns a frozen `StepReport`. Fixed-step solvers
+must call `self.fixed_step_dt(dt)` before touching the state or reservoir. It
+returns `config.solver.dt` for `None` or an equal value, and raises `ValueError`
+for any other value. Fixed-step solvers return
 the shared `ACCEPTED` object. An accepted step updates `state.step` and sets
 `state.t = state.t0 + state.step * dt`; this keeps stage times stable through
 chunked runs and checkpoint resume. `state.field` and reservoir fields use

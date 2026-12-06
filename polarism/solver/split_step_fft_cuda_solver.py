@@ -1505,7 +1505,7 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         state.step = start_step + n_steps
         state.t = state.t0 + state.step * self.config.solver.dt
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
         """Advance ``K(dt/2) [R(dt/2) N(dt) R(dt/2)] K(dt/2)``.
 
         ``K`` is the spectral kinetic step, ``R`` a reservoir half-step,
@@ -1522,14 +1522,15 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         state : SimulationState
             Mutable field and reservoir state, with batch, component, and
             spatial axes.
-        dt : float
-            Step duration in ps.
+        dt : float, optional
+            Must be None or the configured interval in ps.
 
         Returns
         -------
         StepReport
             ``ACCEPTED`` after the state and time are advanced.
         """
+        dt = self.fixed_step_dt(dt)
         if self._spinor:
             if self._spinor_fast_supported(model):
                 self.advance(model, state, 1)
@@ -1568,7 +1569,6 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         else:
 
 
-            dt = self.config.solver.dt
             p1, p2 = (evaluate_pump(pump, state.t + dt / 4),
                       evaluate_pump(pump, state.t + 3 * dt / 4))
             reservoir.step(dt / 2, psi, p1)

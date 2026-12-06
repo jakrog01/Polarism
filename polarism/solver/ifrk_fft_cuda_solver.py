@@ -315,7 +315,7 @@ class IFRKFFTCudaSolver(AbstractSolver):
             member_errors = xp.sqrt(error5 / count)
         return float(xp.max(member_errors))
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
         """Advance coupled field and reservoir through one Lawson RK step.
 
         Adaptive trials use the generic embedded tableau; fixed trials may
@@ -328,8 +328,9 @@ class IFRKFFTCudaSolver(AbstractSolver):
             Potential, pump, reservoir and optional terms.
         state : SimulationState
             Mutable real or Fourier field and time in ps.
-        dt : float
-            Trial duration in ps; adaptive mode uses it directly.
+        dt : float, optional
+            Fixed steps accept None or the configured interval; adaptive trials
+            require an explicit interval in ps.
 
         Returns
         -------
@@ -337,6 +338,10 @@ class IFRKFFTCudaSolver(AbstractSolver):
             Acceptance and embedded error for adaptive trials, or accepted
             fixed-step report.
         """
+        if self.config.solver.adaptive and dt is None:
+            raise ValueError(f"{type(self).__name__}: adaptive step requires dt")
+        if not self.config.solver.adaptive:
+            dt = self.fixed_step_dt(dt)
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir

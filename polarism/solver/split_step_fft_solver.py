@@ -115,7 +115,7 @@ class SplitStepFFTSolver(AbstractSolver):
         second = reservoir.get_derivatives(field[:, :1], pump, middle, rho=density)
         reservoir.set_state(tuple(value + dt * slope for value, slope in zip(state, second)))
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
         """Apply reservoir, kinetic and local Strang substeps in order.
 
         The local amplitude uses gain ``(R*nR - gamma_C)/2 + Im(V)/hbar``;
@@ -129,20 +129,20 @@ class SplitStepFFTSolver(AbstractSolver):
             Pump, reservoir, potential, dispersion and boundary action.
         state : SimulationState
             Mutable field ``(batch, component, *space)`` and time in ps.
-        dt : float
-            Requested interval in ps; configured dt is used by this solver.
+        dt : float, optional
+            Must be None or the configured interval in ps.
 
         Returns
         -------
         StepReport
             Accepted report after field, reservoir, time and tick advance.
         """
+        dt = self.fixed_step_dt(dt)
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir
         boundary_condition = model.boundary
         self.batch_physics.check(state.field, getattr(state, "components", 1))
-        dt = self.config.solver.dt
         if self._time_dependent_potential:
             potential = model.potential_at(state.t + dt / 2)
         hbar = self.batch_physics.get("hbar")
