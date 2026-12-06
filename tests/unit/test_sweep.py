@@ -294,3 +294,58 @@ def test_gpu_pulse_member_coefficients_with_graphs(method):
         for whole, single in zip(batch.reservoir.get_state(), separate.reservoir.get_state()):
             np.testing.assert_allclose(cp.asnumpy(whole[index:index + 1]), cp.asnumpy(single),
                                        rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("method", ["rk4-cuda"])
+@pytest.mark.parametrize("feature", ["drive", "term", "potential"])
+@pytest.mark.parametrize("graphs", [False, True])
+def test_gpu_member_physics_with_features_matches_separate(method, feature, graphs):
+    from polarism.compute_engine import has_cuda_device
+    from polarism.model_terms import CudaSnippet, Term, available_terms, register_term
+
+    if not has_cuda_device():
+        pytest.skip("CUDA device unavailable")
+    import cupy as cp
+
+    class DensityShift(Term):
+        category = "energy"
+        cuda = CudaSnippet("alpha * (pre*pre + pim*pim)", (("double", "alpha"),))
+
+        def coefficient(self, field, reservoir, reservoir_fields, t):
+            return self.params["alpha"] * abs(field) ** 2
+
+    saved = dict(available_terms)
+    try:
+        register_term("member-density-shift")(DensityShift)
+        cfg = small_config(method)
+        cfg.compute_engine.use_gpu = True
+        cfg.solver.precision = "double"
+        cfg.solver.cuda_graphs = graphs
+        cfg.solver.total_time = 0.006
+        if feature == "drive":
+            cfg.drive.enabled = True
+            cfg.drive.amplitude = 0.5
+            cfg.drive.energy = 0.4
+        elif feature == "term":
+            cfg.terms = {"member-density-shift": {"alpha": 0.3}}
+        else:
+            cfg.potential.potential_type = "profile"
+            cfg.potential.profile = {"type": "uniform", "amplitude": 0.4}
+            cfg.potential.envelope = {"type": "step", "t0": 0.002}
+        members = [{"physics.hbar": 0.6, "physics.g_C": 0.002, "physics.gamma_C": 0.2},
+                   {"physics.hbar": 0.9, "physics.g_C": 0.004, "physics.gamma_C": 0.4}]
+        batch = SimulationController(cfg, members=members)
+        batch.run()
+        for index, overrides in enumerate(members):
+            separate = SimulationController(cfg, members=[overrides])
+            separate.run()
+            np.testing.assert_allclose(cp.asnumpy(batch.state.psi[index]),
+                                       cp.asnumpy(separate.state.psi), rtol=1e-10, atol=1e-12)
+            for whole, single in zip(batch.reservoir.get_state(),
+                                     separate.reservoir.get_state()):
+                np.testing.assert_allclose(cp.asnumpy(whole[index:index + 1]),
+                                           cp.asnumpy(single), rtol=1e-10, atol=1e-12)
+    finally:
+        available_terms.clear()
+        available_terms.update(saved)

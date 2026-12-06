@@ -95,6 +95,19 @@ def test_spinor_tiled_term_codegen():
     assert "real extra_rate = (-term_0_alpha * rho);" in source
 
 
+def test_spinor_term_sources_define_documented_field_names():
+    term = type("EnergyTerm", (), {
+        "category": "energy",
+        "cuda": CudaSnippet("alpha * (pre*pre + pim*pim)", (("double", "alpha"),)),
+    })()
+    sources = (build_spinor_tiled_rhs_source("double", "periodic", 8, 8, (term,)),
+               build_spinor_tiled_stage_source("double", "periodic", 8, 8, (term,)),
+               build_spinor_step_source("double", 16, 8, True, 0, 2, terms=(term,)))
+    for source in sources:
+        assert "pre = re, pim = im" in source
+        assert "term_0_alpha * (pre*pre + pim*pim)" in source
+
+
 @pytest.mark.parametrize("precision", ("single", "double"))
 def test_spinor_spectral_source_multiplies_two_spectra(precision):
     source = spinor_matrix_kernel_source(precision)
@@ -307,7 +320,7 @@ def test_spinor_tiled_term_matches_fdm(use_gpu):
 
     class CubicLoss(Term):
         category = "rate"
-        cuda = CudaSnippet("-alpha * rho", (("double", "alpha"),))
+        cuda = CudaSnippet("-alpha * (pre*pre + pim*pim)", (("double", "alpha"),))
 
         def coefficient(self, field, reservoir, reservoir_fields, t):
             return -self.params["alpha"] * abs(field) ** 2

@@ -641,6 +641,7 @@ def _extend_cuda_source(source: str, real_type: str, reservoir_type: str,
                                    f"{declaration_name}[{position}];\n")
     header, body = source.split(") {", 1)
     header += ", " + ", ".join(declarations)
+    inv_hbar = "inv_hbar_member" if re.search(r"\binv_hbar_member\b", body) else "inv_hbar"
     values_index = "(feature_index*feature_members+member)*3"
     locals_ = (
         f"    const int cell = {cell};\n"
@@ -667,8 +668,11 @@ def _extend_cuda_source(source: str, real_type: str, reservoir_type: str,
             value = value.replace(f"V_re[{index}]",
                                   f"(V_re[{index}] * potential_scale + V_cap_re[{index}])")
         if category == "rate" and varying_potential:
-            value = value.replace(f"v_im_scale * V_im[{index}] * inv_hbar",
-                                  f"(V_im[{index}] * potential_scale + V_cap_im[{index}]) * inv_hbar")
+            static_rate = f"v_im_scale * V_im[{index}] * {inv_hbar}"
+            if static_rate not in value:
+                raise ValueError("CUDA potential rate expression not found")
+            value = value.replace(static_rate,
+                                  f"(V_im[{index}] * potential_scale + V_cap_im[{index}]) * {inv_hbar}")
         if category == "energy" and drive:
             value += " - drive_energy[tid]"
         chosen = energy_terms if category == "energy" else rate_terms
@@ -686,10 +690,12 @@ def _extend_cuda_source(source: str, real_type: str, reservoir_type: str,
         if count != 1:
             raise ValueError(f"CUDA {name} expression not found")
     if drive:
-        body = body.replace("relax * lap_re;",
-                            "relax * lap_re + inv_hbar * drive_scale * drive_im[tid];")
-        body = body.replace("relax * lap_im;",
-                            "relax * lap_im - inv_hbar * drive_scale * drive_re[tid];")
+        for part, sign, source_part in (("re", "+", "im"), ("im", "-", "re")):
+            marker = f"relax * lap_{part};"
+            if body.count(marker) != 1:
+                raise ValueError("CUDA drive insertion point not found")
+            body = body.replace(marker, f"relax * lap_{part} {sign} {inv_hbar} * drive_scale"
+                                        f" * drive_{source_part}[tid];")
     return header + ") {" + body
 
 
@@ -1148,10 +1154,13 @@ def build_tiled_1d_kernel_source(bc_type: str, real_type: str,
     Raises
     ------
     ValueError
-        If expected flat RHS preamble or neighbor expressions are absent.
+        If the reservoir type has no tiled kernel, or expected flat RHS
+        preamble or neighbor expressions are absent.
     """
     import re
 
+    if reservoir_type not in ("single", "double", "quadratic-double"):
+        raise ValueError(f"Tiled rk4-cuda kernels do not support reservoir_type={reservoir_type!r}")
     rhs_source = build_flat_1d_sources(bc_type, real_type, reservoir_type)[0]
     fields = ("nR",) if reservoir_type == "single" else (
         ("nA", "nI") if reservoir_type == "double" else ("nR", "nI")
@@ -1376,9 +1385,16 @@ def build_tiled_kernel_source(bc_type: str, real_type: str, reservoir_type: str,
     -------
     str
         Whole-step CUDA source with shared-memory tile and halo.
+
+    Raises
+    ------
+    ValueError
+        If the reservoir type has no tiled kernel.
     """
     import re
 
+    if reservoir_type not in ("single", "double", "quadratic-double"):
+        raise ValueError(f"Tiled rk4-cuda kernels do not support reservoir_type={reservoir_type!r}")
     rhs_source = build_kernel_source_1d(
         bc_type, real_type, reservoir_type, laplacian_type
     )[0]
@@ -1615,7 +1631,28 @@ def _batch_tiled_source(source, real_type, physics_fields, parameter_names):
     return device + 'extern "C" __global__ void tiled_step' + header + marker + body
 
 
-def _auto_tune_block_size(kern_rhs, _N: int) -> int:
+def _require_int32_indexing(shape) -> None:
+    """Reject fields whose interleaved real index exceeds a signed 32-bit int.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        Complex field shape ``(batch, component, *space)``.
+
+    Raises
+    ------
+    ValueError
+        If ``2 * prod(shape)`` does not fit in a signed 32-bit index.
+    """
+    size = 1
+    for length in shape:
+        size *= int(length)
+    if 2 * size >= 2 ** 31:
+        raise ValueError(f"rk4-cuda kernels use 32-bit indices; field shape "
+                         f"{tuple(shape)} has too many cells")
+
+
+def _auto_tune_block_size(kern_rhs) -> int:
     """Pick a CUDA block size for the kernel."""
     candidates = [128, 256, 512]
     best_block = 256
@@ -1775,7 +1812,7 @@ extern "C" __global__ void spinor_tiled_rhs(
                             "real inv_dx2, real inv_dy2, real inv_4dxdy, "
                             + ", ".join(declarations) + ") {")
     local = ("        real rho = densities[c], n_active = nr, n_inactive = ni;\n"
-             "        real psi_re = re, psi_im = im;\n"
+             "        real pre = re, pim = im, psi_re = re, psi_im = im;\n"
              "        real x = x_coords[cell], y = y_coords[cell];\n")
     if loads:
         local += "\n".join(loads) + "\n"
@@ -2057,12 +2094,13 @@ def build_spinor_step_source(real_type, tile_x, tile_y, two_d, reservoir_model,
     Raises
     ------
     ValueError
-        If the type or phase is invalid, or a CUDA term has an invalid
+        If the type, reservoir model or phase is invalid, or a CUDA term has an invalid
         array argument layout.
     """
     import re
 
-    if real_type not in ("float", "double") or phase not in _SPINOR_STEP_STAGES:
+    if (real_type not in ("float", "double") or phase not in _SPINOR_STEP_STAGES
+            or reservoir_model not in _SPINOR_STEP_RESERVOIR_PLANES):
         raise ValueError("Invalid spinor CUDA step variant")
     begin, end = _SPINOR_STEP_STAGES[phase]
     halo = end - begin
@@ -2186,7 +2224,7 @@ def build_spinor_step_source(real_type, tile_x, tile_y, two_d, reservoir_model,
     extra_energy = extra_rate = ""
     if terms:
         extra = ("                const real rho = densities[c], n_active = nr, n_inactive = ni;\n"
-                 "                const real psi_re = re, psi_im = im;\n"
+                 "                const real pre = re, pim = im, psi_re = re, psi_im = im;\n"
                  "                const real x = x_coords[cell], y = y_coords[cell];\n")
         if loads:
             extra += "\n".join(loads) + "\n"
@@ -2620,6 +2658,7 @@ class RK4CudaSolver(AbstractSolver):
             return
         import numpy as np
 
+        _require_int32_indexing(shape)
         self._batch_ready = False
         self._graph_cache.clear()
         self._graph_signature = None
@@ -3260,7 +3299,7 @@ class RK4CudaSolver(AbstractSolver):
 
     def _select_block_size(self) -> int:
         """Pick the CUDA block size."""
-        return _auto_tune_block_size(self._kern_rhs, self.N * self._members)
+        return _auto_tune_block_size(self._kern_rhs)
 
     def _make_launch_dims(self, block_size: int) -> None:
         """Set the CUDA launch dimensions."""

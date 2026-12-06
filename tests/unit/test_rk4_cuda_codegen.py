@@ -15,6 +15,8 @@ from polarism.solver.rk4_cuda_solver import (
     _fused_noise_source,
     _extend_cuda_source,
     _without_reservoir,
+    _require_int32_indexing,
+    build_spinor_step_source,
 )
 from polarism.model_terms import CudaSnippet
 
@@ -143,3 +145,33 @@ def test_none_sources_have_no_reservoir_state_or_equations():
             assert "nR_out[" not in rendered
             assert "lap_nR" not in rendered
             assert f"const {real} ({real})0" not in rendered
+
+
+def test_batched_hbar_drive_uses_member_constant():
+    term = type("LocalTerm", (), {"category": "rate",
+                                  "cuda": CudaSnippet("-(real)0.1 * n_active")})()
+    for ndim, real in product((1, 2), ("float", "double")):
+        flat = (build_flat_1d_sources("periodic", real, "single", True, ("hbar",))
+                if ndim == 1 else build_kernel_source_1d(
+                    "periodic", real, "single", batched=True, physics_fields=("hbar",)))
+        for source in flat:
+            extended = _extend_cuda_source(source, real, "single", True, (term,), True, True)
+            body = extended.split(") {", 1)[1]
+            assert not re.search(r"\binv_hbar\b", body)
+            assert "inv_hbar_member * drive_scale * drive_im[tid]" in body
+            assert "V_cap_im[potential_offset + spatial]) * inv_hbar_member" in body
+
+
+def test_invalid_variants_raise_value_error():
+    with pytest.raises(ValueError, match="reservoir_type"):
+        build_tiled_kernel_source("periodic", "double", "none", "five-point", 16, 8, False)
+    with pytest.raises(ValueError, match="reservoir_type"):
+        build_tiled_1d_kernel_source("periodic", "double", "none", 32, False)
+    with pytest.raises(ValueError, match="Invalid spinor"):
+        build_spinor_step_source("double", 16, 8, True, 7, 2)
+
+
+def test_int32_index_guard():
+    _require_int32_indexing((1, 2, 2 ** 14, 2 ** 14))
+    with pytest.raises(ValueError, match="32-bit"):
+        _require_int32_indexing((4, 2, 2 ** 14, 2 ** 14))
