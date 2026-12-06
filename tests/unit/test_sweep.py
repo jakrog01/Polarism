@@ -297,7 +297,7 @@ def test_gpu_pulse_member_coefficients_with_graphs(method):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("method", ["rk4-cuda"])
+@pytest.mark.parametrize("method", ["rk4-cuda", "split-step-fft-cuda"])
 @pytest.mark.parametrize("feature", ["drive", "term", "potential"])
 @pytest.mark.parametrize("graphs", [False, True])
 def test_gpu_member_physics_with_features_matches_separate(method, feature, graphs):

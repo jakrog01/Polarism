@@ -273,6 +273,16 @@ def kernel_source(precision: str, model: str, batched: bool = False,
         p1_index="j % p1_n" if batched else "j",
         p2_index="j % p2_n" if batched else "j",
     )
+    if batched and not physics_fields:
+        marker = "real gammaR, real gammaI, real gammaA, real ria, real rai, real kappa) {\n    int j"
+        if source.count(marker) != 1:
+            raise ValueError("Expected one scalar kernel signature")
+        source = source.replace(marker, "real gammaR, real gammaI, real gammaA, real ria, real rai, real kappa,\n"
+                                "    int potential_n) {\n    int j")
+        for marker in ("vr[j % spatial_n]", "vi[j % spatial_n]"):
+            if source.count(marker) != 1:
+                raise ValueError(f"Expected one potential read: {marker}")
+            source = source.replace(marker, marker.replace("spatial_n", "potential_n"))
     if model == "none":
         source = source.replace("    real a = a0[j], b = MODEL == 0 ? (real)0 : b0[j];",
                                 "    real a = (real)0, b = (real)0;")
@@ -282,13 +292,18 @@ def kernel_source(precision: str, model: str, batched: bool = False,
              "R": "R", "gamma_C": "gammaC", "gamma_R": "gammaR",
              "gamma_I": "gammaI", "gamma_A": "gammaA", "R_IA": "ria",
              "R_AI": "rai", "kappa": "kappa"}
+    marker = "real gammaR, real gammaI, real gammaA, real ria, real rai, real kappa) {\n    int j"
+    if source.count(marker) != 1:
+        raise ValueError("Expected one scalar kernel signature")
     source = source.replace(
-        "real gammaR, real gammaI, real gammaA, real ria, real rai, real kappa) {\n    int j",
+        marker,
         "real gammaR, real gammaI, real gammaA, real ria, real rai, real kappa,\n"
         "    int potential_n, const real* batch_constants) {\n    int j",
     )
-    source = source.replace("vr[j % spatial_n]", "vr[j % potential_n]")
-    source = source.replace("vi[j % spatial_n]", "vi[j % potential_n]")
+    for marker in ("vr[j % spatial_n]", "vi[j % spatial_n]"):
+        if source.count(marker) != 1:
+            raise ValueError(f"Expected one potential read: {marker}")
+        source = source.replace(marker, marker.replace("spatial_n", "potential_n"))
     head, body = source.split("    if (j >= n) return;", 1)
     for field in physics_fields:
         name = names[field]
@@ -534,6 +549,7 @@ extern "C" __global__ void local_step(
 
 
 def _feature_source(source, real, batched, terms, varying_potential, drive):
+    inv_hbar = "inv_hbar_member" if "real inv_hbar_member =" in source else "inv_hbar"
     declarations = []
     if varying_potential:
         declarations.extend(("const real* cap_re", "const real* cap_im"))
@@ -557,7 +573,10 @@ def _feature_source(source, real, batched, terms, varying_potential, drive):
                 loads.append(f"    {value_type} {name_in_kernel} = {name_in_kernel}_arg[{index}];\n")
     declarations.extend(("const real* feature_values", "int feature_index",
                          "int feature_members", "int feature_vr_n"))
-    start = source.index('extern "C" __global__ void local_step(')
+    signature = 'extern "C" __global__ void local_step('
+    if source.count(signature) != 1:
+        raise ValueError("Expected one scalar local kernel signature")
+    start = source.index(signature)
     end = source.index(") {", start)
     source = source[:end] + ",\n    " + ", ".join(declarations) + source[end:]
     local = ("    int cell = j % spatial_n;\n"
@@ -578,13 +597,18 @@ def _feature_source(source, real, batched, terms, varying_potential, drive):
                   "    local_vi = local_vi*potential_scale + cap_im[j];\n")
     if drive:
         local += "    local_vr -= drive_energy[j];\n"
-        local += ("    re += (real)0.5*dt*inv_hbar*drive_scale*drive_im[j];\n"
-                  "    im -= (real)0.5*dt*inv_hbar*drive_scale*drive_re[j];\n")
+        local += (f"    re += (real)0.5*dt*{inv_hbar}*drive_scale*drive_im[j];\n"
+                  f"    im -= (real)0.5*dt*{inv_hbar}*drive_scale*drive_re[j];\n")
     anchor = "    nonlinear(&re, &im, a, b, "
+    if source.count(anchor) != 1:
+        raise ValueError("Expected one nonlinear call")
     start = source.index(anchor)
     end = source.index(";", start) + 1
-    source = source[:start] + local + ("    nonlinear(&re, &im, a, b, local_vr, local_vi, "
-              "vi_scale, dt,\n        inv_hbar, gC, gR, gI, R, gammaC);") + source[end:]
+    call, count = re.subn(r"vr\[[^]]+\], vi\[[^]]+\]", "local_vr, local_vi",
+                          source[start:end])
+    if count != 1:
+        raise ValueError("Expected one nonlinear potential pair")
+    source = source[:start] + local + call + source[end:]
     insert = ""
     if terms:
         insert += ("    real pre = re, pim = im, rho = pre*pre+pim*pim;\n"
@@ -606,7 +630,7 @@ def _feature_source(source, real, batched, terms, varying_potential, drive):
         energy = "extra_energy" if any(term.category == "energy" for term in terms) else "(real)0"
         rate = "extra_rate" if any(term.category == "rate" for term in terms) else "(real)0"
         insert += (f"    real half_amp = exp({rate}*dt*(real)0.5);\n"
-                   f"    real half_phase = {energy}*inv_hbar*dt*(real)0.5;\n"
+                   f"    real half_phase = {energy}*{inv_hbar}*dt*(real)0.5;\n"
                    "    real half_s, half_c;\n"
                    "    sincos(half_phase, &half_s, &half_c);\n"
                    "    real half_re = half_amp*(pre*half_c+pim*half_s);\n"
@@ -618,21 +642,25 @@ def _feature_source(source, real, batched, terms, varying_potential, drive):
             insert += f"        extra_{category} = {expression};\n"
         insert += ("    }\n"
                    f"    real extra_amp = exp({rate}*dt);\n"
-                   f"    real extra_phase = {energy}*inv_hbar*dt;\n"
+                   f"    real extra_phase = {energy}*{inv_hbar}*dt;\n"
                    "    real extra_s, extra_c;\n"
                    "    sincos(extra_phase, &extra_s, &extra_c);\n"
                    "    re = extra_amp*(pre*extra_c+pim*extra_s);\n"
                    "    im = extra_amp*(pim*extra_c-pre*extra_s);\n")
     if drive:
-        insert += ("    re += (real)0.5*dt*inv_hbar*drive_scale*drive_im[j];\n"
-                   "    im -= (real)0.5*dt*inv_hbar*drive_scale*drive_re[j];\n")
-    location = source.index("\n#if MODEL != 3\n    half_step", source.index("    nonlinear(&re"))
+        insert += (f"    re += (real)0.5*dt*{inv_hbar}*drive_scale*drive_im[j];\n"
+                   f"    im -= (real)0.5*dt*{inv_hbar}*drive_scale*drive_re[j];\n")
+    tail = source[source.index("    nonlinear(&re"):]
+    marker = "\n#if MODEL != 3\n    half_step"
+    if tail.count(marker) != 1:
+        raise ValueError("Expected one second reservoir half-step")
+    location = len(source) - len(tail) + tail.index(marker)
     return source[:location] + "\n" + insert.rstrip() + source[location:]
 
 
 @register_solver("split-step-fft-cuda")
 class SplitStepFFTCudaSolver(AbstractSolver):
-    """K-outer Strang split with two planned cuFFT transforms per step.
+    """K/2, R/2, N, R/2, K/2 split with planned cuFFT transforms.
 
     The Wigner increment is added inside the local kernel, after the second
     reservoir half-step and before the second kinetic half-step.
@@ -732,7 +760,6 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         self._feature_buffer = None
         self._noise = model.noise if model.noise is not None and model.noise.active else None
         self._noise_step_base = None
-        self._launch_step = 0
         kernel_fields = ("hbar", "g_C", "g_R", "g_I", "R", "gamma_C", "gamma_R",
                          "gamma_I", "gamma_A", "R_IA", "R_AI", "kappa")
         self._physics_fields = tuple(name for name in kernel_fields
@@ -838,6 +865,11 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         return delegate._ifft(evolved)
 
     def _step_spinor(self, model, state, dt):
+        checked_field = state.field_k if state._field is None else state.field
+        self.batch_physics.check(checked_field, 2)
+        if checked_field.shape[0] != self.batch_physics.members:
+            raise ValueError(f"Spinor state batch size {checked_field.shape[0]} requires "
+                             f"{self.batch_physics.members} batch physics members")
         xp = self.xp
         delegate = self._spinor_delegate
         reservoir = model.reservoir
@@ -845,16 +877,16 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         dt = self.config.solver.dt
         midpoint = t + dt / 2
         hbar = self.batch_physics.get("hbar")
-        delegate._reservoir_half_step(model, dt / 2, state.field,
-                                      evaluate_pump(model.pump, t + dt / 4))
-        res_state = reservoir.get_state()
-        active = reservoir.get_active_density(res_state)
-        inactive = reservoir.get_inactive_density(res_state)
         field = self._spinor_half_step_fft(state.field)
         source_half = (0 if model.drive is None else
                        (-0.5j * dt / hbar) * model.drive.spatial * model.drive.envelope(midpoint))
         field = (field + source_half).astype(delegate._kinetic_propagator_half.dtype,
                                             copy=False)
+        delegate._reservoir_half_step(model, dt / 2, field,
+                                      evaluate_pump(model.pump, t + dt / 4))
+        res_state = reservoir.get_state()
+        active = reservoir.get_active_density(res_state)
+        inactive = reservoir.get_inactive_density(res_state)
         potential = model.potential_at(midpoint) - (0 if model.drive is None else model.drive.energy)
         rho = xp.abs(field) ** 2
         gain = (self.batch_physics.get("R") * active - self.batch_physics.get("gamma_C")) / 2
@@ -876,11 +908,12 @@ class SplitStepFFTCudaSolver(AbstractSolver):
             field = field * xp.exp((rate - 1j * energy / hbar) * dt)
         field = (field + source_half).astype(delegate._kinetic_propagator_half.dtype,
                                             copy=False)
-        if model.noise is not None:
-            model.noise.apply_arrays(field, active, state.step)
-        field = self._spinor_half_step_fft(field)
         delegate._reservoir_half_step(model, dt / 2, field,
                                       evaluate_pump(model.pump, t + 3 * dt / 4))
+        if model.noise is not None:
+            model.noise.apply_arrays(field, reservoir.get_active_density(reservoir.get_state()),
+                                     state.step)
+        field = self._spinor_half_step_fft(field)
         state.field = model.boundary.after_step_action(field)
         state.step += 1
         state.t = state.t0 + state.step * dt
@@ -953,6 +986,13 @@ class SplitStepFFTCudaSolver(AbstractSolver):
                              xp.int32 if "int" in ctype else
                              xp.float64 if "double" in ctype else
                              xp.float32 if "float" in ctype else self._real_dtype)
+                    if self._spinor and layout and layout[0] in ("shared", "batched"):
+                        expected = (spatial if layout[0] == "shared" else
+                                    self.batch_physics.members * 2 * spatial)
+                        if xp.size(value) != expected:
+                            raise ValueError(f"Spinor CUDA term argument {name!r} with "
+                                             f"{layout[0]!r} layout requires {expected} values; "
+                                             f"got {xp.size(value)}")
                     arrays.append(xp.ascontiguousarray(value, dtype=dtype).ravel())
                 elif "int" in ctype:
                     arrays.append(np.int32(value))
@@ -1075,34 +1115,6 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         field = self._flat_gpu_input(envelope, self._real_dtype)
         return ((field, field), tuple(self._scalar(coefficient(time)) for time in times))
 
-    def _launch(self, model, psi, fields, potential, pumps, scales):
-        a = self._flat_gpu_input(fields[0], self._real_dtype) if fields else self._zero_res.ravel()
-        b = self._flat_gpu_input(fields[1], self._real_dtype) if len(fields) > 1 else a
-        vr, vi, vi_scale = self._potential(potential)
-        if self._model_features.time_dependent_potential:
-            vi_scale = self._scalar(1)
-        out = self.xp.empty_like(psi)
-        out_a = self.xp.empty_like(a) if model not in {"nonlinear", "none"} else a
-        out_b = self.xp.empty_like(b) if model not in {"single", "nonlinear", "none"} else b
-        p = self.config.physics
-        scalar = self._scalar
-        args = (psi.ravel().view(self._real_dtype), a, b, vr, vi, pumps[0], pumps[1],
-                out.ravel().view(self._real_dtype), out_a, out_b, np.int32(self._n),
-                np.int32(self._spatial_n), np.int32(pumps[0].size), np.int32(pumps[1].size),
-                scales[0], scales[1], vi_scale, scalar(self.config.solver.dt),
-                scalar(1 / p.hbar), scalar(p.g_C), scalar(p.g_R), scalar(p.g_I),
-                scalar(p.R), scalar(p.gamma_C), scalar(p.gamma_R), scalar(p.gamma_I),
-                scalar(p.gamma_A), scalar(p.R_IA), scalar(p.R_AI), scalar(p.kappa))
-        if self._physics_fields:
-            args += (np.int32(vr.size), self._physics_device)
-        if self._has_features:
-            self._feature_values((self._launch_time + self.config.solver.dt / 2,))
-            args += (*self._feature_static, self._feature_buffer, np.int32(0),
-                     np.int32(self._n // self._spatial_n), np.int32(vr.size))
-        args += self._noise_arguments(model, self._launch_step, False)
-        self._kernel(model)(((self._n + 255) // 256,), (256,), args)
-        return out, tuple(x.reshape(self._shape) for x in (out_a, out_b)[:len(fields)])
-
     def _launch_into(self, model, psi, fields, potential, pumps, scales,
                      out, out_fields, graph_scales=None, scale_index=0, noise_step=0):
         if self._spinor:
@@ -1136,6 +1148,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         )
         if self._physics_fields:
             args += (np.int32(vr.size), self._physics_device)
+        elif self._batched:
+            args += (np.int32(vr.size),)
         if self._has_features:
             args += (*self._feature_static, self._feature_buffer,
                      np.int32(scale_index // 2 if graph_scales is not None else 0),
@@ -1285,7 +1299,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
             self._batched = state.batched
             self._n = int(np.prod(shape)) // (2 if self._spinor else 1)
             self._zero_res = self.xp.zeros(shape, self._real_dtype)
-            if self._has_features and not self._spinor_reference_features:
+            self._potential_cached = None
+            if self._has_features:
                 self._prepare_features()
             self._graph_cache.clear()
             self._graph_signature = None
@@ -1294,12 +1309,15 @@ class SplitStepFFTCudaSolver(AbstractSolver):
                 del self._zero_pump
 
     def _spinor_fast_supported(self, model):
-        if self._spinor_table is None or any(term.cuda is None for term in model.terms):
+        if self._spinor_table is None:
             return False
+        from polarism.reservoir.single_reservoir import SingleReservoir
+        from polarism.reservoir.double_reservoir import DoubleReservoir
+        from polarism.reservoir.quadratic_double_reservoir import QuadraticDoubleReservoir
+        from polarism.reservoir.no_reservoir import NoReservoir
         reservoir = model.reservoir
-        if type(reservoir).__name__ not in (
-                "SingleReservoir", "DoubleReservoir", "QuadraticDoubleReservoir",
-                "NoReservoir"):
+        if type(reservoir) not in (SingleReservoir, DoubleReservoir,
+                                  QuadraticDoubleReservoir, NoReservoir):
             return False
         if (hasattr(reservoir, "batch_physics") and
                 any(reservoir.batch_physics.any_nonzero(name) for name in
@@ -1331,8 +1349,11 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         reservoir = model.reservoir
         boundary_condition = model.boundary
         start_step = state.step
-        self.batch_physics.check(state.field_k if state._field is None else state.field,
-                                 2 if self._spinor else 1)
+        checked_field = state.field_k if state._field is None else state.field
+        self.batch_physics.check(checked_field, 2 if self._spinor else 1)
+        if self._spinor and checked_field.shape[0] != self.batch_physics.members:
+            raise ValueError(f"Spinor state batch size {checked_field.shape[0]} requires "
+                             f"{self.batch_physics.members} batch physics members")
         if n_steps <= 0:
             return
         self._activate_shape(state)
@@ -1506,14 +1527,14 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         state.t = state.t0 + state.step * self.config.solver.dt
 
     def step(self, model, state, dt=None):
-        """Advance ``K(dt/2) [R(dt/2) N(dt) R(dt/2)] K(dt/2)``.
+        """Advance ``K(dt/2) R(dt/2) N(dt) R(dt/2) K(dt/2)``.
 
         ``K`` is the spectral kinetic step, ``R`` a reservoir half-step,
         and ``N`` the local condensate step. Built-in diffusion uses the
         periodic real-space Laplacian in ``reservoir.step``; plugin
         reservoirs retain their own step semantics. Reservoir state order is
-        active then inactive for either two-field built-in model. The local
-        CUDA source is also compiled by the CPU-only NVRTC smoke test.
+        active then inactive for either two-field built-in model. Wigner
+        noise follows the second reservoir half-step.
 
         Parameters
         ----------
@@ -1555,20 +1576,23 @@ class SplitStepFFTCudaSolver(AbstractSolver):
                               plan=self._plan(psi_k))
         reservoir_state = reservoir.get_state()
         cls = type(reservoir)
-        model = ({SingleReservoir: "single", DoubleReservoir: "double",
-                  QuadraticDoubleReservoir: "quadratic-double", NoReservoir: "none"}).get(cls)
+        reservoir_model = ({SingleReservoir: "single", DoubleReservoir: "double",
+                            QuadraticDoubleReservoir: "quadratic-double",
+                            NoReservoir: "none"}).get(cls)
         diffusion = any(reservoir.batch_physics.any_nonzero(name) for name in
                         ("reservoir_diffusion_R", "reservoir_diffusion_A",
-                         "reservoir_diffusion_I")) if model not in (None, "none") else False
-        self._launch_time = state.t
-        self._launch_step = state.step
-        if model is not None and not diffusion:
+                         "reservoir_diffusion_I")) if reservoir_model not in (None, "none") else False
+        if self._has_features:
+            self._feature_values((state.t + dt / 2,))
+        if reservoir_model is not None and not diffusion:
             pumps, scales = self._pump_pair(pump, state.t)
-            psi, fields = self._launch(model, psi, reservoir_state, potential, pumps, scales)
+            out = self.xp.empty_like(psi)
+            fields = tuple(self.xp.empty_like(field) for field in reservoir_state)
+            self._launch_into(reservoir_model, psi, reservoir_state, potential,
+                              pumps, scales, out, fields, noise_step=state.step)
+            psi = out
             reservoir.set_state(fields)
         else:
-
-
             p1, p2 = (evaluate_pump(pump, state.t + dt / 4),
                       evaluate_pump(pump, state.t + 3 * dt / 4))
             reservoir.step(dt / 2, psi, p1)
@@ -1576,8 +1600,11 @@ class SplitStepFFTCudaSolver(AbstractSolver):
             current = reservoir.get_state()
             densities = (reservoir.get_active_density(current),
                          reservoir.get_inactive_density(current))
-            psi, _ = self._launch("nonlinear", psi, densities, potential,
-                                  (dummy, dummy), (self._scalar(1), self._scalar(1)))
+            out = self.xp.empty_like(psi)
+            self._launch_into("nonlinear", psi, densities, potential,
+                              (dummy, dummy), (self._scalar(1), self._scalar(1)),
+                              out, densities, noise_step=state.step)
+            psi = out
             reservoir.step(dt / 2, psi, p2)
             if self._noise is not None:
                 self._noise.apply_arrays(

@@ -90,8 +90,9 @@ reservoir classes. Compare small CPU and GPU runs before production use.
 
 ## Pitfalls
 
-- A subclass of a built-in reservoir still counts as a plugin for
-  `split-step-fft-cuda`'s exact-class fast-path check.
+- A subclass or separate class with the same name as a built-in reservoir
+  uses `split-step-fft-cuda`'s generic path; the fused path requires the exact
+  built-in class.
 - Changing the tuple order without updating density accessors changes the
   condensate coupling.
 - `make_result_nodes()` is called only when result nodes are built; do not

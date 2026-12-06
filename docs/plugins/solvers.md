@@ -44,7 +44,7 @@ for any other value. Fixed-step solvers return
 the shared `ACCEPTED` object. An accepted step updates `state.step` and sets
 `state.t = state.t0 + state.step * dt`; this keeps stage times stable through
 chunked runs and checkpoint resume. `state.field` and reservoir fields use
-`(B, 1, *S)` arrays, with `S=(nx,)` or `(ny, nx)`. Assigning `state.field`
+`(B, C, *S)` arrays, with `C` equal to 1 or 2 and `S=(nx,)` or `(ny, nx)`. Assigning `state.field`
 invalidates its spectral cache.
 
 Adaptive solvers declare `capabilities.adaptive=True` and provide an embedded
@@ -58,10 +58,11 @@ driver counts schedule ticks and sets the final tick time. Adaptive solvers
 must route `advance` through that driver.
 
 The inherited `advance(model, state, n_steps)` calls `step` and applies
-`model.noise` after each accepted step. Override `advance` only when a solver
-can combine multiple steps efficiently. The override owns the same time and
-step updates, and must apply stochastic noise at the end of each completed
-step. Pump samples come from `model.pump(t)` at the method's stage times.
+`model.noise` after each accepted step unless the solver sets
+`injects_noise = True`. That flag means `step` or an overridden `advance`
+inserts noise at the solver's defined point within every completed step.
+An override owns the time and step updates. Pump samples come from
+`model.pump(t)` at the method's stage times.
 
 `model.rhs(field, reservoir_fields, t, out=None)` is the finite difference
 reference derivative. It includes the configured potential, interactions,

@@ -49,7 +49,7 @@ from the configuration), `self.grid`, and `self.physics` (`BatchPhysics`).
 Override it only to precompute arrays. `coefficient(field, reservoir,
 reservoir_fields, t)` is called at every solver stage with that stage's values:
 
-- `field` is the canonical `(B, 1, *S)` condensate array.
+- `field` is the canonical `(B, C, *S)` condensate array, with `C` equal to 1 or 2.
 - `reservoir` is the reservoir object and `reservoir_fields` the stage's
   reservoir tuple, so `reservoir.get_active_density(reservoir_fields)` gives
   the active density at that stage.
@@ -69,6 +69,9 @@ type becomes `float` or `double`. A pointer argument can also specify
 `"shared"` or `"batched"` as a third item. The generator then loads the
 cell's value and makes it available under `name` in the expression. A pair
 with a pointer type leaves the full array available for explicit indexing.
+For `split-step-fft-cuda`, a `"shared"` pointer contains one value per spatial
+cell (`S`), while a `"batched"` pointer contains `(B, C, *S)` values in
+contiguous order. Spinor terms therefore require `(B, 2, *S)` for `"batched"`.
 By default, values come from `self.params`. Override `cuda_values()` to
 provide device arrays or values computed during initialization. Pointer
 arguments receive contiguous device arrays. Scalar arguments accept floating
@@ -77,9 +80,11 @@ point or `int` values.
 The expression can use `pre`, `pim`, `rho`, `n_active`, `n_inactive`, `x`, `y`,
 `t_stage`, `member`, and `cell`. The coordinates are in µm. `cell` is the
 spatial index within a member, and `member` is its batch index. The solver
-evaluates the expression at every RK stage and adds it according to the term's
-`category`. A term without a snippet remains usable with the NumPy solvers
-but is rejected for `rk4-cuda` during validation.
+evaluates the expression at every RK stage for RK solvers. `split-step-fft-cuda`
+evaluates CUDA terms at the local step midpoint, first on the local field and
+then on its midpoint predictor. Each solver adds the result according to the
+term's `category`. A term without a snippet remains usable with the NumPy
+solvers but is rejected for `rk4-cuda` and `split-step-fft-cuda` during validation.
 
 ## Configure
 

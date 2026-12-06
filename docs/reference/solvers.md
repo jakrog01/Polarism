@@ -44,7 +44,7 @@ Wigner noise automatically includes separate matched contributions from plugin `
 | `rk4-fdm-fused` | RK4, optimized finite differences | Lower overhead for scalar fields; fewer supported features. |
 | `rk4-cuda` | RK4, finite differences in fused CUDA kernels | GPU path for periodic or closed-interval grids; explicit stability limit remains. Uses a whole-step shared-memory tile when it applies, otherwise staged kernels. |
 | `split-step-fft` | Second-order Strang splitting, FFT kinetic step | Periodic grid only; large steps can be efficient, but check splitting error. |
-| `split-step-fft-cuda` | Second-order Strang splitting, cuFFT | Fast GPU path on periodic grids; scalar path keeps ψ in Fourier space between steps. |
+| `split-step-fft-cuda` | Second-order Strang splitting, cuFFT | Fast GPU path on periodic grids; scalar and spinor paths keep ψ in Fourier space between steps. |
 | `etd-rk2` | Second-order exponential time differencing, FFT | Periodic grid; predictor-corrector reservoir coupling. |
 | `ip-rk4` | Interaction-picture RK4, FFT | Periodic grid, broad physics support. |
 | `ifrk-fft-cuda` | Lawson interaction-picture RK, FFT | Periodic grid; selectable order and adaptive substeps; more FFTs at higher stage counts. |
