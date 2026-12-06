@@ -41,7 +41,7 @@ _PERIODIC_NEIGHBORS = """
 """
 
 _KERNEL_RHS_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs(
+extern "C" __global__ void gpe_rhs(
     const {REAL}* __restrict__ psi,
     const {REAL}* __restrict__ nR,
     const {REAL}* __restrict__ V_re,
@@ -87,7 +87,7 @@ extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs(
 """
 
 _KERNEL_FUSED_STAGE_RHS_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void {KERNEL_NAME}(
+extern "C" __global__ void {KERNEL_NAME}(
     const {REAL}* __restrict__ psi0,
     const {REAL}* __restrict__ k_psi,
     const {REAL}* __restrict__ nR0,
@@ -154,7 +154,7 @@ extern "C" __global__ {LAUNCH_BOUNDS} void {KERNEL_NAME}(
 """
 
 _KERNEL_RHS_DOUBLE_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs_double(
+extern "C" __global__ void gpe_rhs_double(
     const {REAL}* __restrict__ psi,
     const {REAL}* __restrict__ nA,
     const {REAL}* __restrict__ nI,
@@ -206,7 +206,7 @@ extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs_double(
 """
 
 _KERNEL_FUSED_STAGE_RHS_DOUBLE_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void {KERNEL_NAME}(
+extern "C" __global__ void {KERNEL_NAME}(
     const {REAL}* __restrict__ psi0,
     const {REAL}* __restrict__ k_psi,
     const {REAL}* __restrict__ nA0,
@@ -286,7 +286,7 @@ extern "C" __global__ {LAUNCH_BOUNDS} void {KERNEL_NAME}(
 """
 
 _KERNEL_RHS_QDOUBLE_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs_qdouble(
+extern "C" __global__ void gpe_rhs_qdouble(
     const {REAL}* __restrict__ psi,
     const {REAL}* __restrict__ nR,
     const {REAL}* __restrict__ nI,
@@ -338,7 +338,7 @@ extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs_qdouble(
 """
 
 _KERNEL_FUSED_STAGE_RHS_QDOUBLE_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void {KERNEL_NAME}(
+extern "C" __global__ void {KERNEL_NAME}(
     const {REAL}* __restrict__ psi0,
     const {REAL}* __restrict__ k_psi,
     const {REAL}* __restrict__ nR0,
@@ -784,17 +784,13 @@ def build_kernel_source_1d(
     real_type: str = "double",
     reservoir_type: str = "single",
     laplacian_type: str = "five-point",
-    preamble: str = PREAMBLE_1D,
-    combine_preamble: str = "",
-    launch_bounds: str = "",
     batched: bool = False,
     physics_fields=(),
 ) -> tuple[str, str, str]:
     """Build the RHS, intermediate stage, and final stage CUDA sources.
 
     The third source evaluates stage four and writes the final state.
-    ``combine_preamble`` remains accepted for positional callers but is
-    unused. Pump scaling uses an explicitly rounded multiplication to match
+    Pump scaling uses an explicitly rounded multiplication to match
     the array produced by the laser without fused multiply-add contraction.
 
     Parameters
@@ -808,12 +804,6 @@ def build_kernel_source_1d(
         ``"quadratic-double"``.
     laplacian_type : str, optional
         Finite-difference stencil selection.
-    preamble : str, optional
-        CUDA declarations inserted before kernels.
-    combine_preamble : str, optional
-        Positional compatibility argument; ignored.
-    launch_bounds : str, optional
-        CUDA launch-bound declaration.
     batched : bool, optional
         Whether generated indexing includes a batch axis.
     physics_fields : iterable, optional
@@ -867,16 +857,13 @@ def build_kernel_source_1d(
         RESERVOIR_RHS=_reservoir_cuda_snippet(reservoir_type, real_type),
         REAL=real_type,
         NEIGHBOR_CODE=neighbor_code,
-        PREAMBLE=preamble,
-        LAUNCH_BOUNDS=launch_bounds,
+        PREAMBLE=PREAMBLE_1D,
         DIAG_NEIGHBORS=diag_neighbors,
         EXTRA_PSI_DIAG=extra_psi_diag,
         LAP_BLOCK_RHS=lap_block_rhs,
         LAP_BLOCK_FUSED=lap_block_fused,
     )
 
-
-    _ = combine_preamble
     output_names = {"PSI_OUTPUT": "dpsi"}
     final_output_names = {"PSI_OUTPUT": "psi_out"}
     stage_reservoir = []
@@ -1081,35 +1068,6 @@ def _batch_staged_source(source, real_type, bc_type, laplacian_type,
                     for i, name in enumerate(names))
     body = body.replace(preamble, preamble + loads, 1)
     return head + ") {" + body
-
-
-def _tile_index(index: int, size: int, bc_type: str) -> int:
-    """Map a virtual halo coordinate to a grid coordinate."""
-    if bc_type == "periodic":
-        return index % size
-    period = 2 * (size - 1)
-    folded = index % period
-    return min(folded, period - folded)
-
-
-def _tile_halo_indices(nx: int, ny: int, tile_x: int, tile_y: int,
-                       block_x: int, block_y: int, bc_type: str):
-    """Emulate the grid indices loaded by a tile and its four-cell halo."""
-    import numpy as np
-
-    x = np.array([_tile_index(block_x * tile_x + i - 4, nx, bc_type)
-                  for i in range(tile_x + 8)])
-    y = np.array([_tile_index(block_y * tile_y + i - 4, ny, bc_type)
-                  for i in range(tile_y + 8)])
-    return y[:, None] * nx + x[None, :]
-
-
-def _tile_halo_indices_1d(nx: int, tile_x: int, block_x: int, bc_type: str):
-    """Emulate the grid indices loaded by a one-dimensional tile."""
-    import numpy as np
-
-    return np.array([_tile_index(block_x * tile_x + i - 4, nx, bc_type)
-                     for i in range(tile_x + 8)])
 
 
 def _tile_shared_bytes_1d(tile_x: int, real_type: str,
@@ -2543,21 +2501,8 @@ class RK4CudaSolver(AbstractSolver):
         self._g_I = self.batch_physics.get("g_I")
         self._R = self.batch_physics.get("R")
         self._gamma_C = self.batch_physics.get("gamma_C")
-        self._gamma_R = self.batch_physics.get("gamma_R")
         self._dt = config.solver.dt
         self._kinetic_relaxation_eta = self.batch_physics.get("kinetic_relaxation_eta")
-        self._reservoir_diffusion_I = self.batch_physics.get("reservoir_diffusion_I")
-        self._reservoir_diffusion_A = self.batch_physics.get("reservoir_diffusion_A")
-        self._reservoir_diffusion_R = self.batch_physics.get("reservoir_diffusion_R")
-
-        if self._reservoir_type == "double":
-            self._gamma_I = self.batch_physics.get("gamma_I")
-            self._gamma_A = self.batch_physics.get("gamma_A")
-            self._R_IA = self.batch_physics.get("R_IA")
-            self._R_AI = self.batch_physics.get("R_AI")
-        elif self._reservoir_type == "quadratic-double":
-            self._gamma_I = self.batch_physics.get("gamma_I")
-            self._kappa = self.batch_physics.get("kappa")
 
         self._inv_dx2 = 1.0 / (grid.dx ** 2)
         self._inv_dy2 = 1.0 / (grid.dy ** 2) if grid.ndim == 2 else 0.0
@@ -2724,9 +2669,7 @@ class RK4CudaSolver(AbstractSolver):
         import numpy as np
 
         self._spinor_grid = grid
-        self._spinor_dt = config.solver.dt
         self._spinor_real = np.float32 if config.solver.precision == "single" else np.float64
-        self._spinor_complex = self.xp.complex64 if config.solver.precision == "single" else self.xp.complex128
         self._spinor_kernel = None
         self._spinor_tile_shape = None
         self._spinor_term_codegen = False

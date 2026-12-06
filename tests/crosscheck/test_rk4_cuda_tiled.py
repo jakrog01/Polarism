@@ -11,11 +11,35 @@ from polarism.config.simulation_parameters import ComputeEngineParameters
 from polarism.laser.pulse_gaussian import PulseGaussian
 from polarism.simulation_controller import SimulationController
 from polarism.solver.rk4_cuda_solver import (
-    _choose_tile_shape, _choose_tile_x, _prefer_tiled, _tile_halo_indices,
-    _tile_halo_indices_1d, _tile_index, _tile_shared_bytes,
+    _choose_tile_shape, _choose_tile_x, _prefer_tiled, _tile_shared_bytes,
     _tile_shared_bytes_1d, build_tiled_1d_kernel_source,
 )
 from tests.unit.conftest import small_config
+
+
+def _tile_index(index: int, size: int, bc_type: str) -> int:
+    """Map a virtual halo coordinate to a grid coordinate."""
+    if bc_type == "periodic":
+        return index % size
+    period = 2 * (size - 1)
+    folded = index % period
+    return min(folded, period - folded)
+
+
+def _tile_halo_indices(nx: int, ny: int, tile_x: int, tile_y: int,
+                       block_x: int, block_y: int, bc_type: str):
+    """Emulate the grid indices loaded by a tile and its four-cell halo."""
+    x = np.array([_tile_index(block_x * tile_x + i - 4, nx, bc_type)
+                  for i in range(tile_x + 8)])
+    y = np.array([_tile_index(block_y * tile_y + i - 4, ny, bc_type)
+                  for i in range(tile_y + 8)])
+    return y[:, None] * nx + x[None, :]
+
+
+def _tile_halo_indices_1d(nx: int, tile_x: int, block_x: int, bc_type: str):
+    """Emulate the grid indices loaded by a one-dimensional tile."""
+    return np.array([_tile_index(block_x * tile_x + i - 4, nx, bc_type)
+                     for i in range(tile_x + 8)])
 
 
 @pytest.mark.parametrize("shape", [(6, 9), (37, 53)])
