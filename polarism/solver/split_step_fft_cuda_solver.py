@@ -349,6 +349,10 @@ def spinor_local_source(precision: str, model: str, graph: bool = False,
     """
     real = "float" if precision == "single" else "double"
     prefix = kernel_source(precision, model).split('extern "C" __global__ void local_step(', 1)[0]
+    marker = "__device__ __forceinline__ void nonlinear("
+    if prefix.count(marker) != 1:
+        raise ValueError("Expected one unused scalar nonlinear helper")
+    prefix = prefix.split(marker, 1)[0]
     scale_args = ("const real* scales, int scale_index" if graph else
                   "real scale1, real scale2")
     scale1 = "scales[scale_index]" if graph else "scale1"
@@ -751,10 +755,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         self._model_features = model
         self._has_features = bool(model.terms or model.drive is not None or
                                   model.time_dependent_potential)
-        self._spinor_reference_features = self._spinor and any(
-            term.cuda is None for term in model.terms)
         for term in model.terms:
-            if term.cuda is None and not self._spinor:
+            if term.cuda is None:
                 raise ValueError(f"Term {type(term).__name__} has no CUDA snippet")
         self._feature_static = ()
         self._feature_buffer = None
@@ -810,7 +812,7 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         self._graph_signature = None
         self._graphs_failed = False
         self._zero_res = self.xp.zeros(self._shape, self._real_dtype)
-        if self._has_features and not self._spinor_reference_features:
+        if self._has_features:
             self._prepare_features()
         if self._noise is not None:
             self._noise_step_base = self.xp.zeros(1, dtype=self.xp.uint64)
@@ -1228,7 +1230,6 @@ class SplitStepFFTCudaSolver(AbstractSolver):
             if self._spinor:
                 self._spinor_spectral("full", spectrum[0], multiplied)
             else:
-                xp.multiply(spectrum[0], self._full_normalized, out=multiplied)
                 xp.multiply(spectrum[0], self._half, out=multiplied)
             advance_plan.fft(spectrum[0], multiplied, cufft.CUFFT_FORWARD)
             advance_plan.fft(multiplied, spectrum[0], cufft.CUFFT_INVERSE)
@@ -1343,7 +1344,6 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         """
         if self._spinor and not self._spinor_fast_supported(model):
             return super().advance(model, state, n_steps)
-        """Run supported periodic chunks with planned FFTs and optional graphs."""
         potential = model.potential_static if model.time_dependent_potential else model.potential
         pump = model.pump
         reservoir = model.reservoir
