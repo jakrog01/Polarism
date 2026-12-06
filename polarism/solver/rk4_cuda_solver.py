@@ -1,6 +1,7 @@
 """CUDA RK4 solver kernels and driver code."""
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Callable, Union
 
 from polarism.compute_engine import has_full_rate_fp64
@@ -2614,7 +2615,6 @@ class RK4CudaSolver(AbstractSolver):
                 self._k_kappa = _cast(base.kappa)
 
             self._compile_kernels()
-            self._init_gpu_buffers()
 
             common = (
                 self._k_inv_dx2, self._k_inv_dy2,
@@ -2648,6 +2648,7 @@ class RK4CudaSolver(AbstractSolver):
             ))
             self._tiled_kernels = {}
             self._tile_shape = (self._select_tile_shape() if self._use_tiled else None)
+            self._init_gpu_buffers()
             self._graph_cache = {}
             self._graph_signature = None
             self._graphs_failed = False
@@ -2717,7 +2718,7 @@ class RK4CudaSolver(AbstractSolver):
         self._spinor_graphs_failed = False
         if not hasattr(self.xp, "cuda"):
             return
-        members = self.batch_physics.members
+        members = self.batch_physics.members or 1
         names = ("hbar", "m_eff", "g_C", "alpha_2", "zeeman", "te_tm",
                  "g_R", "g_I", "R", "gamma_C", "kinetic_relaxation_eta")
         columns = [np.asarray(self.batch_physics.host.get(
@@ -2920,6 +2921,9 @@ class RK4CudaSolver(AbstractSolver):
 
     def _step_spinor(self, model, state, dt):
         self.batch_physics.check(state.field, 2)
+        if hasattr(self.xp, "cuda"):
+            self._check_spinor_members(state)
+            _require_int32_indexing(state.field.shape)
         if self._spinor_fast_supported(model, state):
             return self._spinor_fast_step(model, state, dt)
         reservoir = model.reservoir
@@ -2943,6 +2947,12 @@ class RK4CudaSolver(AbstractSolver):
         state.t = state.t0 + state.step * dt
         return ACCEPTED
 
+    def _check_spinor_members(self, state):
+        members = self.batch_physics.members or 1
+        if state.field.shape[0] != members:
+            raise ValueError(f"Spinor state has {state.field.shape[0]} members; "
+                             f"CUDA constants were allocated for {members}")
+
     def _spinor_fast_supported(self, model, state):
         import numpy as np
 
@@ -2965,7 +2975,7 @@ class RK4CudaSolver(AbstractSolver):
     def _spinor_feature_samples(self, model, times):
         import numpy as np
 
-        members = self.batch_physics.members
+        members = self.batch_physics.members or 1
         result = np.empty((len(times), members, 3), dtype=self._spinor_real)
         def sample(value):
             host = np.asarray(value.get() if hasattr(value, "get") else value)
@@ -2994,6 +3004,8 @@ class RK4CudaSolver(AbstractSolver):
             reservoir_shape = (field.shape[0], res_components, *grid.shape)
             zero_field = xp.zeros_like(field)
             zero_res = xp.zeros(reservoir_shape, dtype=self._spinor_real)
+            unused_res_output = xp.empty(1, dtype=self._spinor_real)
+            unused_res_partial = xp.empty(1, dtype=self._spinor_real)
             staged = not self._spinor_step_phases
             field_derivatives = tuple(xp.empty_like(field) for _ in range(4 if staged else 0))
             res_derivatives = tuple(tuple(xp.empty(reservoir_shape, dtype=self._spinor_real)
@@ -3005,28 +3017,37 @@ class RK4CudaSolver(AbstractSolver):
                               for _ in range(2)) if self._spinor_step_phases == ("first", "second")
                         else ())
             self._spinor_buffers = (shape_key, zero_field, zero_res,
+                                    unused_res_output, unused_res_partial,
                                     field_derivatives, res_derivatives, field_out, res_out,
                                     partials)
             self._spinor_graphs.clear()
-        _, zero_field, zero_res, k, dr, outputs, reservoir_outputs, partials = self._spinor_buffers
-        output_index = int(field.data.ptr == outputs[0].data.ptr)
-        out = outputs[output_index]
-        out_res = reservoir_outputs[output_index]
+        (_, zero_field, zero_res, unused_res_output, unused_res_partial,
+         k, dr, outputs, reservoir_outputs, partials) = self._spinor_buffers
+        if graph_scales is None:
+            out = xp.empty_like(field)
+            out_res = tuple(xp.empty_like(item) for item in initial)
+        else:
+            output_index = int(field.data.ptr == outputs[0].data.ptr)
+            out = outputs[output_index]
+            out_res = reservoir_outputs[output_index]
         potential_source = (model.potential_static if model.time_dependent_potential
                             else model.potential)
-        potential_key = (id(potential_source), field.shape)
-        if self._spinor_static_potential is None or self._spinor_static_potential[0] != potential_key:
+        if (self._spinor_static_potential is None or
+                self._spinor_static_potential[0] is not potential_source or
+                self._spinor_static_potential[1] != field.shape):
             potential = xp.broadcast_to(potential_source, field.shape)
             vr = xp.ascontiguousarray(xp.real(potential), dtype=self._spinor_real).ravel()
             vi = xp.ascontiguousarray(xp.imag(potential), dtype=self._spinor_real).ravel()
-            self._spinor_static_potential = (potential_key, vr, vi)
-        _, vr, vi = self._spinor_static_potential
+            self._spinor_static_potential = (potential_source, field.shape, vr, vi)
+            self._spinor_graphs.clear()
+        _, _, vr, vi = self._spinor_static_potential
         terms = model.pump.separable_terms()
         if terms:
             envelope, coefficient = terms[0]
             if self._spinor_pump_cache is None or self._spinor_pump_cache[0] is not envelope:
                 self._spinor_pump_cache = (
                     envelope, xp.ascontiguousarray(envelope, dtype=self._spinor_real).ravel())
+                self._spinor_graphs.clear()
             pump = self._spinor_pump_cache[1]
             scales = tuple(self._spinor_real(coefficient(t)) for t in
                            (state.t, state.t + dt / 2, state.t + dt))
@@ -3048,12 +3069,13 @@ class RK4CudaSolver(AbstractSolver):
         if self._spinor_step_phases:
             self._spinor_fused_step(model, state, dt, field, field_view, a0, b0, out,
                                     out_res, partials, vr, vi, pump, scales, graph_scales,
-                                    graph_times, graph_offset, has_features, zero_res)
+                                    graph_times, graph_offset, has_features, zero_res,
+                                    unused_res_output, unused_res_partial)
         else:
             self._spinor_staged_step(model, state, dt, field, field_view, a0, b0, k, dr,
                                      out, out_res, vr, vi, pump, scales, graph_scales,
                                      graph_times, graph_offset, spatial_n, model_id,
-                                     has_features, zero_field, zero_res)
+                                     has_features, zero_field, zero_res, unused_res_output)
         field_n = field.size
         if graph_scales is not None and model.noise is not None and model.noise.active:
             noise = model.noise
@@ -3075,7 +3097,8 @@ class RK4CudaSolver(AbstractSolver):
 
     def _spinor_fused_step(self, model, state, dt, field, field_view, a0, b0, out,
                            out_res, partials, vr, vi, pump, scales, graph_scales,
-                           graph_times, graph_offset, has_features, zero_res):
+                           graph_times, graph_offset, has_features, zero_res,
+                           unused_res_output, unused_res_partial):
         import numpy as np
 
         grid = self._spinor_grid
@@ -3083,12 +3106,14 @@ class RK4CudaSolver(AbstractSolver):
         two_d = grid.ndim == 2
         initial = model.reservoir.get_state()
         graph = graph_scales is not None
-        reservoir_arrays = lambda items: (
-            items[0].ravel() if initial else zero_res.ravel(),
-            items[1].ravel() if len(initial) > 1 else zero_res.ravel())
-        outputs = (out.view(field.real.dtype).ravel(), *reservoir_arrays(out_res))
+        reservoir_arrays = lambda items, unused: (
+            items[0].ravel() if initial else unused.ravel(),
+            items[1].ravel() if len(initial) > 1 else unused.ravel())
+        outputs = (out.view(field.real.dtype).ravel(),
+                   *reservoir_arrays(out_res, unused_res_output))
         partial_arrays = tuple(
-            (partial.view(field.real.dtype).ravel(), *reservoir_arrays(items))
+            (partial.view(field.real.dtype).ravel(),
+             *reservoir_arrays(items, unused_res_partial))
             for partial, items in partials)
         common = (field_view, a0, b0, vr, vi, self._spinor_stage_constants, pump,
                   np.int32(pump.size), self._spinor_weights)
@@ -3118,7 +3143,7 @@ class RK4CudaSolver(AbstractSolver):
     def _spinor_staged_step(self, model, state, dt, field, field_view, a0, b0, k, dr,
                             out, out_res, vr, vi, pump, scales, graph_scales,
                             graph_times, graph_offset, spatial_n, model_id, has_features,
-                            zero_field, zero_res):
+                            zero_field, zero_res, unused_res_output):
         import numpy as np
 
         real = self._spinor_real
@@ -3136,8 +3161,9 @@ class RK4CudaSolver(AbstractSolver):
             prev_active = dr[prior][0].ravel() if stage and initial else zero_res.ravel()
             prev_inactive = (dr[prior][1].ravel() if stage and len(initial) > 1
                              else zero_res.ravel())
-            active_out = dr[stage][0].ravel() if initial else zero_res.ravel()
-            inactive_out = dr[stage][1].ravel() if len(initial) > 1 else zero_res.ravel()
+            active_out = dr[stage][0].ravel() if initial else unused_res_output.ravel()
+            inactive_out = (dr[stage][1].ravel() if len(initial) > 1
+                            else unused_res_output.ravel())
             factor = real((0, dt / 2, dt / 2, dt)[stage])
             args = (field_view, prev_field, a0, b0, prev_active, prev_inactive,
                     vr, vi, self._spinor_stage_constants,
@@ -3178,8 +3204,8 @@ class RK4CudaSolver(AbstractSolver):
         self._spinor_finish_kernel(((2 * field_n + 255) // 256,), (256,),
             (field_view, *(item.view(field.real.dtype).ravel() for item in k),
              a0, *a, b0, *b, out.view(field.real.dtype).ravel(),
-             out_res[0].ravel() if initial else zero_res.ravel(),
-             out_res[1].ravel() if len(initial) > 1 else zero_res.ravel(),
+             out_res[0].ravel() if initial else unused_res_output.ravel(),
+             out_res[1].ravel() if len(initial) > 1 else unused_res_output.ravel(),
              np.int32(field_n), np.int32(reservoir_n), np.int32(model_id), real(dt / 6)))
 
     def _advance_spinor_graph(self, model, state, n_steps):
@@ -3212,9 +3238,43 @@ class RK4CudaSolver(AbstractSolver):
             while remaining:
                 length = min(64, remaining)
                 reservoir = model.reservoir
+                (_, zero_field, zero_res, unused_res_output, unused_res_partial,
+                 derivatives, res_derivatives, fields, reservoirs, partials) = self._spinor_buffers
+                xp.copyto(fields[0], state.field)
+                for target, source in zip(reservoirs[0], reservoir.get_state()):
+                    xp.copyto(target, source)
+                state.field = fields[0]
+                for name, value in zip(reservoir.state_names, reservoirs[0]):
+                    setattr(reservoir, name, value)
                 initial = reservoir.get_state()
-                key = (length, state.field.data.ptr,
-                       tuple(item.data.ptr for item in initial))
+                _, _, vr, vi = self._spinor_static_potential
+                pump = (self._spinor_pump_cache[1] if self._spinor_pump_cache is not None
+                        else self._spinor_zero_pump)
+                static_arrays = (vr, vi, pump, self._spinor_stage_constants,
+                                 self._spinor_weights, *self._spinor_feature_arrays,
+                                 *self._spinor_term_arguments, self._spinor_graph_scales,
+                                 self._spinor_graph_times)
+                if self._spinor_feature_arrays:
+                    static_arrays += (self._spinor_feature_values,)
+                if self._spinor_term_codegen:
+                    static_arrays += (self._spinor_x_coords, self._spinor_y_coords)
+                if model.noise is not None and model.noise.active:
+                    noise = model.noise
+                    static_arrays += (self._spinor_noise_base, noise._device_seeds,
+                                      noise._device_gamma, noise._device_scattering,
+                                      noise._device_strength)
+                    if noise.absorption_rate is not None:
+                        static_arrays += (noise._device_absorption_rate,)
+                key = (length, tuple(int(item.data.ptr) if hasattr(item, "data") and
+                                     hasattr(item.data, "ptr") else item
+                                     for item in static_arrays),
+                       tuple(item.data.ptr for item in fields),
+                       tuple(item.data.ptr for group in reservoirs for item in group),
+                       tuple(item.data.ptr for item in (zero_field, zero_res,
+                           unused_res_output, unused_res_partial,
+                           *derivatives, *(item for group in res_derivatives for item in group),
+                           *(item for group in partials for item in
+                             (group[0], *group[1])))))
                 if key not in self._spinor_graphs:
                     start_step, start_time = state.step, state.t
                     start_field = state.field
@@ -3265,8 +3325,9 @@ class RK4CudaSolver(AbstractSolver):
                     pending_hosts.append(step_base)
                 graph, final_field, final_reservoir = self._spinor_graphs[key]
                 graph.launch(stream=stream)
-                state.field = final_field
+                state.field = final_field.copy()
                 for name, value in zip(reservoir.state_names, final_reservoir):
+                    value = value.copy()
                     setattr(reservoir, name, value)
                 state.step += length
                 state.t = state.t0 + state.step * dt
@@ -3395,6 +3456,18 @@ class RK4CudaSolver(AbstractSolver):
             self._tiled_kernels[key] = (kernel, shared_bytes)
         return self._tiled_kernels[key]
 
+    def _ensure_stage_buffers(self) -> None:
+        """Allocate staged RK4 derivative buffers when a staged launch can run."""
+        if (self._use_tiled and self._tile_shape is not None) or self._k_psi is not None:
+            return
+        xp = self.xp
+        N = self.N * self._members
+        n_fields = 0 if self._reservoir_type == "none" else (1 if self._reservoir_type == "single" else 2)
+        k_reservoir = tuple(tuple(xp.empty(N, dtype=self._real_dtype) for _ in range(n_fields))
+                            for _ in range(3))
+        self._k_psi = tuple(xp.empty(N, dtype=self._complex_dtype) for _ in range(3))
+        self._k_reservoir = k_reservoir
+
     def _init_gpu_buffers(self) -> None:
         """Allocate three RK4 derivative stages and constant potential buffer."""
         xp = self.xp
@@ -3402,12 +3475,8 @@ class RK4CudaSolver(AbstractSolver):
 
         self._complex_dtype = xp.complex64 if self._precision == "single" else xp.complex128
         self._real_dtype = xp.float32 if self._precision == "single" else xp.float64
-        n_fields = 0 if self._reservoir_type == "none" else (1 if self._reservoir_type == "single" else 2)
-        self._k_psi = tuple(xp.empty(N, dtype=self._complex_dtype) for _ in range(3))
-        self._k_reservoir = tuple(
-            tuple(xp.empty(N, dtype=self._real_dtype) for _ in range(n_fields))
-            for _ in range(3)
-        )
+        self._k_psi = None
+        self._k_reservoir = None
 
         self._potential_cached = None
         self._V_re_flat = None
@@ -3663,11 +3732,11 @@ class RK4CudaSolver(AbstractSolver):
                     for _ in range(2))
         graph_scales = xp.empty(64 * 3, self._real_dtype)
         advance_stream = xp.cuda.Stream(non_blocking=True)
-        self._advance_buffers = (psi, res)
-        self._graph_scales = graph_scales
         if getattr(self, "_fused_noise", False):
             self._noise_step_base = xp.zeros(1, dtype=xp.uint64)
+        self._graph_scales = graph_scales
         self._advance_stream = advance_stream
+        self._advance_buffers = (psi, res)
 
     def _graph_for(self, length, potential, envelope, pump_flat, v_im_scale,
                    combiner=None):
@@ -3727,9 +3796,10 @@ class RK4CudaSolver(AbstractSolver):
     def advance(self, model, state, n_steps: int) -> None:
         """Run coupled RK4 steps using CUDA chunks or individual launches.
 
-        CUDA graph replay is used when the spinor field and boundary action
-        permit it. Each accepted interval updates field, reservoir, time and
-        tick; individual steps handle other cases.
+        Eligible scalar runs replay even CUDA graph chunks of up to 64 steps;
+        an odd remainder runs as a single step. Eligible spinor runs replay
+        graph chunks after an initial single step. Other runs use individual
+        steps. Each accepted interval updates field, reservoir, time and tick.
 
         Parameters
         ----------
@@ -3741,26 +3811,34 @@ class RK4CudaSolver(AbstractSolver):
             Number of configured time intervals to advance.
         """
         if self._spinor:
+            if hasattr(self.xp, "cuda"):
+                self._check_spinor_members(state)
             if (self.config.solver.cuda_graphs and not self._spinor_graphs_failed and
                     getattr(model.boundary.absorption, "after_step_is_noop", False) and
                     self._spinor_fast_supported(model, state)):
-                field_backup = state.field.copy()
-                reservoir_backup = tuple(value.copy() for value in model.reservoir.get_state())
+                field_backup = state.field
+                reservoir_backup = model.reservoir.get_state()
                 start_step, start_time = state.step, state.t
                 try:
                     return self._advance_spinor_graph(model, state, n_steps)
                 except Exception as exc:
-                    import sys
-
-                    self._spinor_graphs_failed = True
-                    self._spinor_graphs.clear()
-                    print(f"rk4-cuda: spinor CUDA graphs unavailable ({exc}); using regular launches.",
-                          file=sys.stderr)
                     self.xp.cuda.get_current_stream().synchronize()
+                    if hasattr(self, "_spinor_graph_stream"):
+                        self._spinor_graph_stream.synchronize()
                     state.field = field_backup
                     for name, value in zip(model.reservoir.state_names, reservoir_backup):
                         setattr(model.reservoir, name, value)
                     state.step, state.t = start_step, start_time
+                    from cupy.cuda.runtime import CUDARuntimeError
+                    from cupy.cuda.compiler import CompileException
+                    from cupy.cuda import driver
+                    if not isinstance(exc, (CUDARuntimeError, driver.CUDADriverError,
+                                            CompileException)):
+                        raise
+                    self._spinor_graphs_failed = True
+                    self._spinor_graphs.clear()
+                    warnings.warn(f"rk4-cuda: spinor CUDA graphs unavailable ({exc}); "
+                                  "using regular launches.", RuntimeWarning)
                     return super().advance(model, state, n_steps)
             return super().advance(model, state, n_steps)
         potential = model.potential
@@ -3774,6 +3852,7 @@ class RK4CudaSolver(AbstractSolver):
         if not self._use_gpu or self._reference_features:
             return super().advance(model, state, n_steps)
         self._activate_batch(state.field.shape, state.batched)
+        self._ensure_stage_buffers()
         from polarism.reservoir.single_reservoir import SingleReservoir
         from polarism.reservoir.double_reservoir import DoubleReservoir
         from polarism.reservoir.quadratic_double_reservoir import QuadraticDoubleReservoir
@@ -3879,13 +3958,18 @@ class RK4CudaSolver(AbstractSolver):
                             stream.synchronize()
                             pending_hosts.clear()
                 except Exception as exc:
-                    import sys
+                    stream.synchronize()
+                    from cupy.cuda.runtime import CUDARuntimeError
+                    from cupy.cuda.compiler import CompileException
+                    from cupy.cuda import driver
+                    if not isinstance(exc, (CUDARuntimeError, driver.CUDADriverError,
+                                            CompileException)):
+                        raise
                     self._graphs_failed = True
                     self._graph_cache.clear()
                     self._graph_signature = None
-                    print(f"rk4-cuda: CUDA graphs unavailable ({exc}); using regular launches.",
-                          file=sys.stderr)
-                    stream.synchronize()
+                    warnings.warn(f"rk4-cuda: CUDA graphs unavailable ({exc}); "
+                                  "using regular launches.", RuntimeWarning)
                     xp.copyto(work_psi[0], current_psi)
                     for target, source in zip(work_res[0], current_res):
                         xp.copyto(target, source)
@@ -4084,7 +4168,10 @@ class RK4CudaSolver(AbstractSolver):
         """Advance the coupled state by one RK4 step on the current CUDA stream.
 
         Producers, RK4 kernels, and consumers share the caller's current
-        stream. Custom reservoir models use CuPy stages.
+        stream. A reservoir whose type does not match the built-in type uses
+        the CPU-style RK4 fallback, which omits terms, drive, and time-dependent
+        potential. Configuration validation rejects custom reservoirs for this
+        solver, so that fallback is unreachable for a validated configuration.
 
         Parameters
         ----------
@@ -4129,6 +4216,7 @@ class RK4CudaSolver(AbstractSolver):
             state.t = state.t0 + state.step * dt
             return ACCEPTED
         self._activate_batch(state.field.shape, state.batched)
+        self._ensure_stage_buffers()
 
         shape = state.field.shape
         self._prepare_feature_buffers(shape)

@@ -19,6 +19,6 @@ Install `polarism[cuda12]` for CUDA 12 or `polarism[cuda13]` for CUDA 13, with a
 
 ## CUDA graphs and measurements
 
-`solver.cuda_graphs` is enabled by default. Eligible solver chunks can be captured and replayed as CUDA graphs between scheduled samples. Eligibility depends on the laser, reservoir, absorption, and solver setup; capture failure falls back to ordinary launches. Set it to `false` to compare behavior or profile individual launches. Adaptive `ifrk-fft-cuda` uses the generic CuPy path and does not use graphs.
+`solver.cuda_graphs` is enabled by default. Eligible solver chunks can be captured and replayed as CUDA graphs between scheduled samples. Eligibility depends on the laser, reservoir, absorption, and solver setup. A CUDA error during capture or replay disables graphs for the rest of the run, emits a warning, and falls back to ordinary launches. Other errors propagate. Set it to `false` to compare behavior or profile individual launches. Adaptive `ifrk-fft-cuda` uses the generic CuPy path and does not use graphs.
 
 Use `polarism-bench --help` to inspect the benchmark CLI, then benchmark a representative grid, precision, reservoir, and method on your machine. Timing depends on device memory, kernel launch cost, and output cadence. For kernel and trace profiling, see [Profiling](../development/profiling.md).
