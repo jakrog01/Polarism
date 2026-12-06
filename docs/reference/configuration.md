@@ -175,7 +175,7 @@ Type: `dict[str, Any]`. Default: `{}`. Units and allowed keys depend on register
 | `method` | `str` | `rk4-fdm` | n/a | registered solver name | Time integrator. |
 | `tableau` | `str` | `rk4` | n/a | rk4, dp5, dop853, vern7, vern9 | Runge-Kutta coefficients for ifrk-fft-cuda. |
 | `precision` | `str` | `double` | n/a | single, double | Floating point precision. |
-| `laplacian` | `str` | `five-point` | n/a | five-point, isotropic-9pt for rk4-cuda | Finite difference stencil choice. |
+| `laplacian` | `str` | `five-point` | n/a | five-point, isotropic-9pt for rk4-cuda | Finite difference stencil choice. Isotropic nine-point requires a 2D grid with `dx = dy`; spinor rk4-cuda requires `use_gpu: true`. |
 | `cuda_graphs` | `bool` | true | 1 | boolean | Use CUDA graphs where eligible. |
 | `adaptive` | `bool` | false | 1 | boolean; ifrk-fft-cuda with embedded tableau | Enable adaptive substeps. |
 | `rtol` | `float` | `1e-06` | 1 | finite > 0; ≥ 1e-5 in single precision | Adaptive relative error target. |

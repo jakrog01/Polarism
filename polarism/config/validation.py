@@ -216,6 +216,10 @@ def _validate_solver(cfg: Config) -> None:
         raise ConfigValidationError(f"solver.method={s.method!r} does not support grid.ndim={cfg.grid.ndim}")
     if cfg.grid.ndim == 1 and s.laplacian == "isotropic-9pt":
         raise ConfigValidationError("solver.laplacian='isotropic-9pt' is not supported in 1D")
+    if (cfg.physics.spin == "spinor" and s.method == "rk4-cuda"
+            and s.laplacian == "isotropic-9pt" and not cfg.compute_engine.use_gpu):
+        raise ConfigValidationError(
+            "solver.laplacian='isotropic-9pt' requires compute_engine.use_gpu=True for spinor rk4-cuda")
     if s.tableau not in {"rk4", "dp5", "dop853", "vern7", "vern9"}:
         raise ConfigValidationError(
             "solver.tableau must be one of rk4, dp5, dop853, vern7, vern9"

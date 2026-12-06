@@ -73,9 +73,9 @@ Only `ifrk-fft-cuda` declares adaptive stepping. Set `solver.adaptive = True` an
 | Value | Stencil | Requirement |
 | --- | --- | --- |
 | `five-point` | Three-point in 1D, five-point in 2D | Default. |
-| `isotropic-9pt` | Nine-point isotropic 2D Laplacian | Two dimensions and square cells, `dx = dy` in µm. |
+| `isotropic-9pt` | Nine-point isotropic 2D Laplacian | Two dimensions and square cells, `dx = dy` in µm. Spinor fields require a CUDA GPU. |
 
-The nine-point choice reduces direction-dependent spatial error. It represents the same kinetic operator. Compare grid convergence after changing the stencil. Other methods do not use this option.
+The nine-point choice reduces direction-dependent spatial error. It represents the same kinetic operator. Scalar fields support it on CPU and GPU; spinor fields support it on GPU only. Compare grid convergence after changing the stencil. Other methods do not use this option.
 
 ## Batched runs
 

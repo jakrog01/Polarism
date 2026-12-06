@@ -786,6 +786,25 @@ def _build_laplacian_code(
     )
 
 
+def _replace_once(source: str, old: str, new: str) -> str:
+    """Replace a template marker that must occur exactly once.
+
+    Raises
+    ------
+    ValueError
+        If ``old`` does not occur exactly once in ``source``.
+    """
+    if source.count(old) != 1:
+        raise ValueError(f"CUDA template marker not found exactly once: {old.strip()!r}")
+    return source.replace(old, new)
+
+
+def _spinor_nine_point_expression(centre, dn, up, rt, lt, ul, ur, dl, dr):
+    """Render the scalar nine-point operation order for a spinor tile."""
+    return (f"((real)4.0*({dn}+{up}+{rt}+{lt})"
+            f"+{ul}+{ur}+{dl}+{dr}-(real)20.0*{centre})*inv_6h2")
+
+
 def build_kernel_source_1d(
     bc_type: str,
     real_type: str = "double",
@@ -1671,7 +1690,8 @@ def _auto_tune_block_size(kern_rhs) -> int:
 
 
 def build_spinor_tiled_rhs_source(real_type: str, boundary: str,
-                                  tile_x: int, tile_y: int, terms=()) -> str:
+                                  tile_x: int, tile_y: int, terms=(),
+                                  laplacian_type="five-point") -> str:
     """Render a paired-field finite-difference RHS with corner halo cells.
 
     Parameters
@@ -1686,6 +1706,8 @@ def build_spinor_tiled_rhs_source(real_type: str, boundary: str,
         Interior tile height in y cells.
     terms : sequence of ModelTerm
         Optional local terms with CUDA argument snippets.
+    laplacian_type : str
+        Five-point or isotropic nine-point stencil.
 
     Returns
     -------
@@ -1698,7 +1720,8 @@ def build_spinor_tiled_rhs_source(real_type: str, boundary: str,
         If the type or boundary is invalid, or a term requires an array
         where a non-array CUDA argument was supplied.
     """
-    if real_type not in ("float", "double") or boundary not in ("periodic", "closed-interval"):
+    if (real_type not in ("float", "double") or boundary not in ("periodic", "closed-interval")
+            or laplacian_type not in ("five-point", "isotropic-9pt")):
         raise ValueError("Invalid spinor CUDA stencil variant")
     periodic = 1 if boundary == "periodic" else 0
     source = f'''typedef {real_type} real;
@@ -1781,6 +1804,17 @@ extern "C" __global__ void spinor_tiled_rhs(
     }}
 }}
 '''
+    if laplacian_type == "isotropic-9pt":
+        value = _spinor_nine_point_expression(
+            "centre", *(f"scratch[plane+p{offset}]" for offset in
+                        ("+pitch", "-pitch", "+1", "-1", "-pitch-1",
+                         "-pitch+1", "+pitch-1", "+pitch+1")))
+        source = _replace_once(source, "    real lap[2][2], dif[2][2], crs[2][2];",
+                                "    const real inv_6h2 = inv_dx2 / (real)6.0;\n"
+                                "    real lap[2][2], dif[2][2], crs[2][2];")
+        source = _replace_once(source, "                crs[c][part] = (scratch[plane+p+pitch+1]",
+                                f"                lap[c][part] = {value};\n"
+                                "                crs[c][part] = (scratch[plane+p+pitch+1]")
     if not terms:
         return source
     import re
@@ -1830,7 +1864,8 @@ extern "C" __global__ void spinor_tiled_rhs(
 
 def build_spinor_tiled_stage_source(real_type, boundary, tile_x, tile_y,
                                      terms=(), graph=False,
-                                     varying_potential=False, drive=False):
+                                     varying_potential=False, drive=False,
+                                     laplacian_type="five-point"):
     """Extend the paired-field RHS into one coupled RK4 derivative stage.
 
     Parameters
@@ -1851,13 +1886,16 @@ def build_spinor_tiled_stage_source(real_type, boundary, tile_x, tile_y,
         Whether to load time-dependent potential values.
     drive : bool
         Whether to add the coherent drive contribution.
+    laplacian_type : str
+        Five-point or isotropic nine-point stencil.
 
     Returns
     -------
     str
         CUDA source for one field and reservoir derivative stage.
     """
-    source = build_spinor_tiled_rhs_source(real_type, boundary, tile_x, tile_y, terms)
+    source = build_spinor_tiled_rhs_source(real_type, boundary, tile_x, tile_y, terms,
+                                           laplacian_type)
     source = source.replace("void spinor_tiled_rhs(", "void spinor_tiled_stage(")
     source = source.replace(
         "const real* field, const real* active, const real* inactive,",
@@ -2048,7 +2086,7 @@ def choose_spinor_step_tile(real_type, two_d, planes, block_limit, sm_limit, hal
 def build_spinor_step_source(real_type, tile_x, tile_y, two_d, reservoir_model,
                              res_components, terms=(), graph=False,
                              varying_potential=False, drive=False, phase="whole",
-                             relaxation=True):
+                             relaxation=True, laplacian_type="five-point"):
     """Build a periodic spinor RK4 kernel covering stages of one step.
 
     ``whole`` runs all four stages with a four-cell tile halo. ``first`` runs
@@ -2086,6 +2124,8 @@ def build_spinor_step_source(real_type, tile_x, tile_y, two_d, reservoir_model,
         ``'whole'``, ``'first'`` or ``'second'`` RK stage range.
     relaxation : bool
         Whether to include kinetic relaxation in field derivatives.
+    laplacian_type : str
+        Five-point or isotropic nine-point stencil.
 
     Returns
     -------
@@ -2101,7 +2141,9 @@ def build_spinor_step_source(real_type, tile_x, tile_y, two_d, reservoir_model,
     import re
 
     if (real_type not in ("float", "double") or phase not in _SPINOR_STEP_STAGES
-            or reservoir_model not in _SPINOR_STEP_RESERVOIR_PLANES):
+            or reservoir_model not in _SPINOR_STEP_RESERVOIR_PLANES
+            or laplacian_type not in ("five-point", "isotropic-9pt")
+            or (laplacian_type == "isotropic-9pt" and not two_d)):
         raise ValueError("Invalid spinor CUDA step variant")
     begin, end = _SPINOR_STEP_STAGES[phase]
     halo = end - begin
@@ -2138,6 +2180,17 @@ def build_spinor_step_source(real_type, tile_x, tile_y, two_d, reservoir_model,
             "+kinetic_y*sums_y[c][1]+beta_y*sums_y[other][1]" if two_d else ""))
         operator_im = ("-kinetic_x*sums_x[c][0]+beta_x*sums_x[other][0]" + (
             "-kinetic_y*sums_y[c][0]-beta_y*sums_y[other][0]" if two_d else ""))
+    if laplacian_type == "isotropic-9pt":
+        operator_definitions = (
+            "                const real lap_re = lap9[c][0], lap_im = lap9[c][1];\n"
+            "                const real diff_re = inv_dx2*sums_x[other][0]"
+            "-inv_dy2*sums_y[other][0];\n"
+            "                const real diff_im = inv_dx2*sums_x[other][1]"
+            "-inv_dy2*sums_y[other][1];\n")
+        relaxed = "+relaxed*lap_re" if relaxation else ""
+        operator_re = f"kinetic_h*lap_im{relaxed}-beta_h*diff_im"
+        operator_im = ("-kinetic_h*lap_re"
+                       + ("+relaxed*lap_im" if relaxation else "") + "+beta_h*diff_re")
     cross_definition = ("                const real cross_term = "
                         "c == 0 ? cross_coupling : -cross_coupling;\n" if two_d else "")
     cross_re = "+cross_term*crs[other][0]" if two_d else ""
@@ -2443,7 +2496,21 @@ extern "C" __global__ void __launch_bounds__(256, 2) spinor_tiled_step(
         if stripped.startswith("for (int ") and "#pragma" not in unrolled[-1]:
             unrolled.append(line[:len(line) - len(stripped)] + "#pragma unroll")
         unrolled.append(line)
-    return "\n".join(unrolled)
+    rendered = "\n".join(unrolled)
+    if laplacian_type == "isotropic-9pt":
+        value = _spinor_nine_point_expression(
+            "centre", *(cell("plane", offset) for offset in
+                        ("+pitch", "-pitch", "+1", "-1", "-pitch-1",
+                         "-pitch+1", "+pitch-1", "+pitch+1")))
+        rendered = _replace_once(rendered, "    const real kinetic_x = kinetic_h*inv_dx2,",
+                                    "    const real inv_6h2 = inv_dx2 / (real)6.0;\n"
+                                    "    const real kinetic_x = kinetic_h*inv_dx2,")
+        rendered = _replace_once(rendered, "real sums_x[2][2], sums_y[2][2], crs[2][2];",
+                                    "real sums_x[2][2], sums_y[2][2], crs[2][2], lap9[2][2];")
+        rendered = _replace_once(rendered, "                    crs[c][part] = ",
+                                    f"                    lap9[c][part] = {value};\n"
+                                    "                    crs[c][part] = ")
+    return rendered
 
 
 @register_solver("rk4-cuda")
@@ -2495,6 +2562,24 @@ class RK4CudaSolver(AbstractSolver):
             If reservoir or stencil configuration lacks a CUDA variant.
         """
         super().__init__(config, grid, model)
+        laplacian = getattr(config.solver, "laplacian", "five-point")
+        if laplacian not in ("five-point", "isotropic-9pt"):
+            raise ValueError(
+                f"solver.laplacian='{laplacian}' is not recognised. "
+                "Valid values: 'five-point', 'isotropic-9pt'."
+            )
+        if laplacian == "isotropic-9pt" and grid.ndim == 1:
+            raise ValueError("solver.laplacian='isotropic-9pt' is not supported in 1D")
+        if laplacian == "isotropic-9pt":
+            rel_diff = abs(grid.dx - grid.dy) / max(grid.dx, grid.dy)
+            if rel_diff > 1e-8:
+                raise ValueError(
+                    f"solver.laplacian='isotropic-9pt' requires dx == dy, "
+                    f"got dx={grid.dx}, dy={grid.dy} (relative difference {rel_diff:.2e})."
+                )
+            if model.components == 2 and not hasattr(self.xp, "cuda"):
+                raise ValueError("solver.laplacian='isotropic-9pt' requires CUDA for spinor fields")
+        self._laplacian_type = laplacian
         self._spinor = model.components == 2
         if self._spinor:
             self._init_spinor(config, grid, model)
@@ -2547,23 +2632,6 @@ class RK4CudaSolver(AbstractSolver):
         self._inv_dy2 = 1.0 / (grid.dy ** 2) if grid.ndim == 2 else 0.0
         self._neg_hbar2_over_2m = -(self._hbar ** 2) / (2.0 * self._m_eff)
         self._inv_hbar = 1.0 / self._hbar
-
-        laplacian = getattr(config.solver, "laplacian", "five-point")
-        if laplacian not in ("five-point", "isotropic-9pt"):
-            raise ValueError(
-                f"solver.laplacian='{laplacian}' is not recognised. "
-                "Valid values: 'five-point', 'isotropic-9pt'."
-            )
-        if laplacian == "isotropic-9pt" and grid.ndim == 1:
-            raise ValueError("solver.laplacian='isotropic-9pt' is not supported in 1D")
-        if laplacian == "isotropic-9pt":
-            rel_diff = abs(grid.dx - grid.dy) / max(grid.dx, grid.dy)
-            if rel_diff > 1e-8:
-                raise ValueError(
-                    f"solver.laplacian='isotropic-9pt' requires dx == dy, "
-                    f"got dx={grid.dx}, dy={grid.dy} (relative difference {rel_diff:.2e})."
-                )
-        self._laplacian_type = laplacian
 
         self._use_gpu = hasattr(self.xp, "cuda")
         self._reference_features = self._extended and not self._use_gpu
@@ -2796,19 +2864,19 @@ class RK4CudaSolver(AbstractSolver):
             self._spinor_term_arguments = tuple(arguments)
         source = build_spinor_tiled_rhs_source(
             real_type, grid.boundary, tile_x, tile_y,
-            model.terms if self._spinor_term_codegen else ())
+            model.terms if self._spinor_term_codegen else (), self._laplacian_type)
         self._spinor_kernel = self.xp.RawKernel(source, "spinor_tiled_rhs")
         stage_source = build_spinor_tiled_stage_source(
             real_type, grid.boundary, tile_x, tile_y,
             model.terms if self._spinor_term_codegen else (),
             varying_potential=model.time_dependent_potential,
-            drive=model.drive is not None)
+            drive=model.drive is not None, laplacian_type=self._laplacian_type)
         self._spinor_stage_kernel = self.xp.RawKernel(stage_source, "spinor_tiled_stage")
         self._spinor_graph_stage_kernel = self.xp.RawKernel(
             build_spinor_tiled_stage_source(real_type, grid.boundary, tile_x, tile_y,
                 model.terms if self._spinor_term_codegen else (), graph=True,
                 varying_potential=model.time_dependent_potential,
-                drive=model.drive is not None),
+                drive=model.drive is not None, laplacian_type=self._laplacian_type),
             "spinor_tiled_stage")
         self._spinor_finish_kernel = self.xp.RawKernel(
             build_spinor_finish_source(real_type), "spinor_finish")
@@ -2836,11 +2904,11 @@ class RK4CudaSolver(AbstractSolver):
                             reservoir_model, model.reservoir_components,
                             model.terms if self._spinor_term_codegen else (), graph,
                             model.time_dependent_potential, model.drive is not None, phase,
-                            relaxation),
+                            relaxation, self._laplacian_type),
                             "spinor_tiled_step")
                         if shared > props["sharedMemPerBlock"]:
                             kernel.max_dynamic_shared_size_bytes = shared
-                        self._spinor_step_kernels[(phase, graph)] = (
+                        self._spinor_step_kernels[(phase, graph, self._laplacian_type)] = (
                             kernel, (tile_x_step, tile_y_step), shared)
         self._spinor_buffers = None
         self._spinor_static_potential = None
@@ -3133,7 +3201,8 @@ class RK4CudaSolver(AbstractSolver):
                 tail += (graph_times, np.int32(graph_offset * 3))
             tail += self._spinor_term_arguments
         for phase in self._spinor_step_phases:
-            kernel, (tile_x, tile_y), shared = self._spinor_step_kernels[(phase, graph)]
+            kernel, (tile_x, tile_y), shared = self._spinor_step_kernels[
+                (phase, graph, self._laplacian_type)]
             produced = (outputs if phase == "whole" else
                         sum(partial_arrays, outputs if phase == "second" else ()))
             kernel(((grid.nx + tile_x - 1) // tile_x,
@@ -3265,7 +3334,8 @@ class RK4CudaSolver(AbstractSolver):
                                       noise._device_strength)
                     if noise.absorption_rate is not None:
                         static_arrays += (noise._device_absorption_rate,)
-                key = (length, tuple(int(item.data.ptr) if hasattr(item, "data") and
+                key = (self._laplacian_type, length,
+                       tuple(int(item.data.ptr) if hasattr(item, "data") and
                                      hasattr(item.data, "ptr") else item
                                      for item in static_arrays),
                        tuple(item.data.ptr for item in fields),
