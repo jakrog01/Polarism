@@ -33,7 +33,10 @@ class AbsorptionMaskStrategy(AbsorptionStrategy):
         Density attenuation rate coefficient in 1/ps.
     mask : numpy.ndarray or cupy.ndarray or None
         Amplitude multiplier, prepared by set_time_step.
+    _masks_by_dtype : dict
+        Cast masks cached by real field dtype for the current time step.
     """
+    uses_standard_profile = True
     grid: SimulationGrid
     absorption_cfg: BoundaryConditionParameters
 
@@ -43,9 +46,7 @@ class AbsorptionMaskStrategy(AbsorptionStrategy):
         absorption_cfg: BoundaryConditionParameters,
         physics_constants: PhysicsConstants | None = None
     ):
-        """Set up the absorption mask strategy.
-
-        The amplitude mask exp(-0.5*strength*profile*dt) gives density decay at strength*profile in 1/ps.
+        """Prepare the profile for a time-step-dependent amplitude mask.
 
         Parameters
         ----------
@@ -54,15 +55,14 @@ class AbsorptionMaskStrategy(AbsorptionStrategy):
         absorption_cfg : BoundaryConditionParameters
             Absorption type, edge width, and strength in 1/ps.
         physics_constants : PhysicsConstants | None
-            Physical constants including hbar in meV ps."""
+            Accepted for the factory interface; unused by a mask."""
         self.absorption_profile = create_absorption_profile(grid.shape, absorption_cfg)
         self.strength = absorption_cfg.strength
         self.mask = None
+        self._masks_by_dtype = {}
 
     def set_time_step(self, dt: float) -> None:
-        """Build the per-step mask for the solver time step.
-
-        Uses the configured model and grid state.
+        """Build a float64 source mask for the solver time step.
 
         Parameters
         ----------
@@ -70,16 +70,15 @@ class AbsorptionMaskStrategy(AbsorptionStrategy):
             Solver step duration in ps."""
         xp = compute_engine.xp
         self.mask = xp.exp(-0.5 * self.strength * self.absorption_profile * dt)
+        self._masks_by_dtype = {self.mask.dtype: self.mask}
 
     def get_potential_distribution(self):
-        """Return potential distribution.
-
-        Uses the configured model and grid state.
+        """Return zero because attenuation occurs after the step.
 
         Returns
         -------
-        array_like or float
-            Complex CAP potential in meV or scalar zero."""
+        float
+            Zero potential in meV."""
         return 0.0
 
     def density_loss_rate(self):
@@ -93,9 +92,7 @@ class AbsorptionMaskStrategy(AbsorptionStrategy):
         return self.strength * self.absorption_profile
 
     def apply_absorption(self, psi):
-        """Apply absorption.
-
-        Uses the configured model and grid state.
+        """Multiply psi by a mask cast to its real dtype.
 
         Parameters
         ----------
@@ -105,7 +102,7 @@ class AbsorptionMaskStrategy(AbsorptionStrategy):
         Returns
         -------
         array_like
-            Field shaped like psi after optional attenuation.
+            Attenuated field with the same shape and dtype as psi.
 
         Raises
         ------
@@ -113,6 +110,9 @@ class AbsorptionMaskStrategy(AbsorptionStrategy):
             If set_time_step has not prepared the mask."""
         if self.mask is None:
             raise RuntimeError("AbsorptionMaskStrategy.set_time_step must be called before apply_absorption")
-        if self.mask.dtype != psi.real.dtype:
-            self.mask = self.mask.astype(psi.real.dtype)
-        return psi * self.mask
+        dtype = psi.real.dtype
+        mask = self._masks_by_dtype.get(dtype)
+        if mask is None:
+            mask = self.mask.astype(dtype)
+            self._masks_by_dtype[dtype] = mask
+        return psi * mask

@@ -10,12 +10,10 @@ import numpy as np
 from polarism.profiles.profile_registry import register_profile
 
 
-def _positive(spec, key, required=True):
-    value = spec.get(key)
-    if value is None and not required:
-        return
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-        raise ValueError(f"profile.{key} must be a positive finite number")
+def _positive(spec, key):
+    from polarism.config.validation import _number
+
+    _number(f"profile.{key}", spec.get(key), minimum=0, strict=True)
 
 
 def _radius_squared(grid, params):
@@ -102,7 +100,8 @@ def supergaussian(grid, params, xp):
     ndarray
         Dimensionless profile of grid.shape.
     """
-    return xp.exp(-0.5 * (_radius_squared(grid, params) / params["sigma"] ** 2) ** params["order"])
+    with np.errstate(over="ignore"):
+        return xp.exp(-0.5 * (_radius_squared(grid, params) / params["sigma"] ** 2) ** params["order"])
 
 
 supergaussian.validate = _validate_supergaussian
@@ -141,6 +140,8 @@ ring.validate = _validate_ring
 
 
 def _validate_file(spec, ndim):
+    from polarism.config.validation import _number
+
     path = spec.get("path")
     if not isinstance(path, (str, Path)) or not str(path):
         raise ValueError("profile.path is required")
@@ -153,8 +154,8 @@ def _validate_file(spec, ndim):
     if extent is not None:
         if not isinstance(extent, (list, tuple)) or len(extent) != 2 * ndim:
             raise ValueError(f"profile.extent must contain {2 * ndim} bounds")
-        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in extent):
-            raise ValueError("profile.extent must contain finite numbers")
+        for value in extent:
+            _number("profile.extent", value)
         if extent[0] >= extent[1] or (ndim == 2 and extent[2] >= extent[3]):
             raise ValueError("profile.extent bounds must be increasing")
 
@@ -184,8 +185,10 @@ def _load_file(params):
 
 def _coordinate_indices(coordinate, lower, upper, length, xp):
     position = (coordinate - lower) * (length - 1) / (upper - lower)
-    inside = (position >= 0) & (position <= length - 1)
+    inside = (position >= -1e-9) & (position <= length - 1 + 1e-9)
     clipped = xp.clip(position, 0, length - 1)
+    nearest = xp.rint(clipped)
+    clipped = xp.where(xp.abs(clipped - nearest) <= 1e-9, nearest, clipped)
     low = xp.floor(clipped).astype(xp.int64)
     high = xp.minimum(low + 1, length - 1)
     fraction = clipped - low
@@ -226,9 +229,12 @@ def file_profile(grid, params, xp):
     data = xp.asarray(source, dtype=xp.float64)
     extent = params.get("extent")
     if extent is None:
-        extent = [-grid.lx / 2, grid.lx / 2]
+        if any(size < 2 for size in grid.shape):
+            raise ValueError("profile file needs explicit extent for a one-cell grid axis")
+        extent = [float(grid.X[0] if grid.ndim == 1 else grid.X[0, 0]),
+                  float(grid.X[-1] if grid.ndim == 1 else grid.X[-1, -1])]
         if grid.ndim == 2:
-            extent += [-grid.ly / 2, grid.ly / 2]
+            extent += [float(grid.Y[0, 0]), float(grid.Y[-1, -1])]
     ix0, ix1, fx, valid_x = _coordinate_indices(grid.X - params["x0"], extent[0], extent[1], source.shape[-1], xp)
     if grid.ndim == 1:
         return xp.where(valid_x, data[ix0] * (1 - fx) + data[ix1] * fx, 0.0)
@@ -242,6 +248,8 @@ file_profile.validate = _validate_file
 
 
 def _validate_lattice(spec, ndim):
+    from polarism.config.validation import _integer, _number
+
     if spec.get("lattice") not in {"square", "triangular", "honeycomb", "kagome", "lieb"}:
         raise ValueError("profile.lattice must be square, triangular, honeycomb, kagome or lieb")
     _positive(spec, "constant")
@@ -252,18 +260,15 @@ def _validate_lattice(spec, ndim):
         _positive(spec, "order")
     elif "order" in spec:
         raise ValueError("profile.order requires well: supergaussian")
-    disorder = spec.get("disorder", 0.0)
-    if isinstance(disorder, bool) or not isinstance(disorder, (int, float)) or not math.isfinite(disorder) or disorder < 0:
-        raise ValueError("profile.disorder must be a nonnegative finite number")
-    seed = spec.get("seed", 0)
-    if type(seed) is not int or seed < 0:
-        raise ValueError("profile.seed must be a nonnegative integer")
-    rotation = spec.get("rotation", 0.0)
-    if isinstance(rotation, bool) or not isinstance(rotation, (int, float)) or not math.isfinite(rotation):
-        raise ValueError("profile.rotation must be a finite number")
+    _number("profile.disorder", spec.get("disorder", 0.0), minimum=0)
+    _integer("profile.seed", spec.get("seed", 0), minimum=0)
+    _number("profile.rotation", spec.get("rotation", 0.0))
     defects = spec.get("defects", [])
-    if not isinstance(defects, list) or any(not isinstance(site, (list, tuple)) or len(site) != 3 or any(type(index) is not int for index in site) for site in defects):
+    if not isinstance(defects, list) or any(not isinstance(site, (list, tuple)) or len(site) != 3 for site in defects):
         raise ValueError("profile.defects must be a list of [i, j, s] integer indices")
+    for site in defects:
+        for index in site:
+            _integer("profile.defects index", index)
     counts = {"square": 1, "triangular": 1, "honeycomb": 2, "kagome": 3, "lieb": 3}
     if any(site[2] < 0 or site[2] >= counts[spec["lattice"]] for site in defects):
         raise ValueError("profile.defects contains an invalid sublattice index")
@@ -291,18 +296,23 @@ def _lattice_geometry(kind, a):
 
 
 def _lattice_sites(grid, params):
-    """Yield ``(i, j, s, x, y)`` for sites covering the box plus one cell."""
+    """Yield ``(i, j, s, x, y)`` for unit-depth well tails above 1e-16."""
     basis, offsets = _lattice_geometry(params["lattice"], params["constant"])
     theta = math.radians(params.get("rotation", 0.0))
     rotation = np.array([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]])
     basis = basis @ rotation.T
     offsets = offsets @ rotation.T
     origin = np.array([params["x0"], params["y0"]])
-    corners = np.array([[x, y] for x in (-grid.lx / 2, grid.lx / 2) for y in (-grid.ly / 2, grid.ly / 2)])
-    cell_coords = (corners - origin) @ np.linalg.inv(basis)
-    lower = np.floor(cell_coords.min(axis=0)).astype(int) - 2
-    upper = np.ceil(cell_coords.max(axis=0)).astype(int) + 2
-    margin = max(np.linalg.norm(basis[0]), np.linalg.norm(basis[1]))
+    order = params["order"] if params.get("well", "gaussian") == "supergaussian" else 1.0
+    radius = params["width"] * (2 * math.log(1e16)) ** (0.5 / order)
+    if not math.isfinite(radius):
+        raise ValueError("profile lattice well radius must be finite")
+    corners = np.array([[x, y] for x in (-grid.lx / 2 - radius, grid.lx / 2 + radius)
+                        for y in (-grid.ly / 2 - radius, grid.ly / 2 + radius)])
+    inverse = np.linalg.inv(basis)
+    cell_coords = np.concatenate([(corners - origin - offset) @ inverse for offset in offsets])
+    lower = np.floor(cell_coords.min(axis=0)).astype(int) - 1
+    upper = np.ceil(cell_coords.max(axis=0)).astype(int) + 1
     defects = {tuple(site) for site in params.get("defects", [])}
     for i in range(lower[0], upper[0] + 1):
         for j in range(lower[1], upper[1] + 1):
@@ -310,7 +320,7 @@ def _lattice_sites(grid, params):
                 if (i, j, s) in defects:
                     continue
                 x, y = origin + i * basis[0] + j * basis[1] + offset
-                if abs(x) <= grid.lx / 2 + margin and abs(y) <= grid.ly / 2 + margin:
+                if abs(x) <= grid.lx / 2 + radius and abs(y) <= grid.ly / 2 + radius:
                     yield i, j, s, float(x), float(y)
 
 
@@ -339,14 +349,29 @@ def lattice(grid, params, xp):
         Dimensionless summed wells of shape (ny, nx).
     """
     result = xp.zeros(grid.shape, dtype=xp.float64)
-    rng = np.random.default_rng(params.get("seed", 0))
     width = params["width"]
-    for _, _, _, x, y in _lattice_sites(grid, params):
-        depth = 1.0 + rng.normal(0.0, params.get("disorder", 0.0)) if params.get("disorder", 0.0) else 1.0
-        scaled = ((grid.X - x) ** 2 + (grid.Y - y) ** 2) / width ** 2
-        if params.get("well", "gaussian") == "supergaussian":
-            scaled = scaled ** params["order"]
-        result += depth * xp.exp(-0.5 * scaled)
+    order = params["order"] if params.get("well", "gaussian") == "supergaussian" else 1.0
+    radius = width * (2 * math.log(1e16)) ** (0.5 / order)
+    xfirst = float(grid.X[0, 0])
+    yfirst = float(grid.Y[0, 0])
+    disorder = params.get("disorder", 0.0)
+    seed = int(params.get("seed", 0))
+    for i, j, s, x, y in _lattice_sites(grid, params):
+        xlo = max(0, math.ceil((x - radius - xfirst) / grid.dx))
+        xhi = min(grid.nx, math.floor((x + radius - xfirst) / grid.dx) + 1)
+        ylo = max(0, math.ceil((y - radius - yfirst) / grid.dy))
+        yhi = min(grid.ny, math.floor((y + radius - yfirst) / grid.dy) + 1)
+        if xlo >= xhi or ylo >= yhi:
+            continue
+        depth = 1.0
+        if disorder:
+            entropy = [seed, i & 0xffffffff, (i >> 32) & 0xffffffff,
+                       j & 0xffffffff, (j >> 32) & 0xffffffff, s]
+            depth += np.random.default_rng(entropy).normal(0.0, disorder)
+        window = np.s_[ylo:yhi, xlo:xhi]
+        scaled = ((grid.X[window] - x) ** 2 + (grid.Y[window] - y) ** 2) / width ** 2
+        with np.errstate(over="ignore"):
+            result[window] += depth * xp.exp(-0.5 * scaled ** order)
     return result
 
 

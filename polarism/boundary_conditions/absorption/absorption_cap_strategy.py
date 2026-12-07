@@ -32,6 +32,8 @@ class AbsorptionCapStrategy(AbsorptionStrategy):
         Complex potential in meV with the same spatial shape.
     """
     after_step_is_noop = True
+    uses_standard_profile = True
+    uses_batched_hbar = True
 
     grid: SimulationGrid
     absorption_cfg: BoundaryConditionParameters
@@ -43,9 +45,7 @@ class AbsorptionCapStrategy(AbsorptionStrategy):
         absorption_cfg: BoundaryConditionParameters,
         physics_constants: PhysicsConstants,
     ):
-        """Set up the absorption cap strategy.
-
-        CAP = -0.5j*hbar*strength*profile; density decays at strength*profile in 1/ps.
+        """Build the CAP profile and scalar-hbar potential.
 
         Parameters
         ----------
@@ -64,15 +64,23 @@ class AbsorptionCapStrategy(AbsorptionStrategy):
             * self.absorption_profile
         )
 
-    def get_potential_distribution(self):
-        """Return potential distribution.
+    def set_batch_hbar(self, hbar) -> None:
+        """Rebuild the CAP potential using hbar for each batch member.
 
-        Uses the configured model and grid state.
+        Parameters
+        ----------
+        hbar : array_like
+            Member-specific hbar in meV ps, shaped for broadcasting.
+        """
+        self.potential_dist = -0.5j * hbar * self.strength * self.absorption_profile
+
+    def get_potential_distribution(self):
+        """Return the CAP potential in meV.
 
         Returns
         -------
-        array_like or float
-            Complex CAP potential in meV or scalar zero."""
+        numpy.ndarray or cupy.ndarray
+            Complex CAP potential in meV, with the spatial grid axes."""
         return self.potential_dist
 
     def density_loss_rate(self):
@@ -86,9 +94,7 @@ class AbsorptionCapStrategy(AbsorptionStrategy):
         return self.strength * self.absorption_profile
 
     def apply_absorption(self, psi):
-        """Apply absorption.
-
-        Uses the configured model and grid state.
+        """Leave psi unchanged; the solver applies the CAP potential.
 
         Parameters
         ----------
@@ -98,5 +104,5 @@ class AbsorptionCapStrategy(AbsorptionStrategy):
         Returns
         -------
         array_like
-            Field shaped like psi after optional attenuation."""
+            The same psi object; CAP attenuation occurs in the solver."""
         return psi

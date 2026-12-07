@@ -63,7 +63,7 @@ class PeriodicGrid:
         self.ndim = cfg.ndim
         self.nx = cfg.nx
         self.lx = cfg.lx
-        self.grid_type = "periodic"
+        self.grid_type = cfg.grid_type
 
         self.dx = self.lx / self.nx
         if self.ndim == 1:

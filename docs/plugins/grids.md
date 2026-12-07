@@ -15,12 +15,14 @@ Write a grid plugin to supply different coordinates or grid metadata while keepi
 | `shape` | Spatial array shape: `(nx,)` or `(ny, nx)` |
 | `spacing`, `lengths` | Tuples in the same axis order as `shape`: `(dx,)` or `(dy, dx)`, `(lx,)` or `(ly, lx)` |
 | `nx`, `lx`, `dx`, `X`, `kx`, `KX` | x-axis size, length, spacing, coordinates, frequencies, and spectral coordinates |
-| `grid_type`, `k_squared` | Registry identifier and spectral field of shape `grid.shape` |
+| `grid_type`, `k_squared` | Configured registry identifier and squared FFT frequency field of shape `grid.shape` |
 | `ny`, `ly`, `dy`, `Y`, `ky`, `KY` | Required only for 2D grids; absent from 1D grids |
 
 `X`, `KX`, and `k_squared` use shape `grid.shape`. In 2D, `X`, `Y`, `KX`, and `KY` use `(ny, nx)`. A 1D plugin should leave y-axis attributes undefined so accidental 2D assumptions fail clearly.
 
 The decorator rejects classes without a valid `boundary`. Solver compatibility uses that class attribute rather than the registration name. `GridParameters.extra` can carry setup values.
+
+Built-in grid constructors copy `cfg.grid_type`, so subclasses keep their registered name. On a closed-interval grid, FFT frequencies use the node spacing and imply a period of `n × spacing`, which differs from the interval length. They are not closed-interval spectral eigenvalues.
 
 ## Step-by-step
 

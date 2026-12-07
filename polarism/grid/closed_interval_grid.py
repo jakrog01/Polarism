@@ -29,9 +29,12 @@ class ClosedIntervalGrid:
     dx, dy : float
         Grid spacings in um; dy exists in 2D.
     kx, ky, KX, KY : numpy.ndarray or cupy.ndarray
-        Fourier frequency coordinates in 1/um; y arrays exist in 2D.
+        FFT frequency coordinates in 1/um, based on the node spacing.
+        Their implied period is n times the spacing, not the interval
+        length; y arrays exist in 2D.
     k_squared : numpy.ndarray or cupy.ndarray
-        Squared frequency magnitude in 1/um^2.
+        Squared FFT frequency magnitude in 1/um^2, not a closed-interval
+        spectral eigenvalue.
     """
     boundary = "closed-interval"
     nx: int
@@ -50,14 +53,12 @@ class ClosedIntervalGrid:
     k_squared: Union["np.ndarray", "cp.ndarray"]
 
     def __init__(self, cfg: GridParameters):
-        """Set up the closed interval simulation grid 2 d.
-
-        Uses the configured model and grid state.
+        """Set up one- or two-dimensional closed-interval coordinates.
 
         Parameters
         ----------
         cfg : GridParameters
-            Configuration values for this grid or potential.
+            Grid dimensions, lengths, and registered type.
 
         Raises
         ------
@@ -74,7 +75,7 @@ class ClosedIntervalGrid:
         self.ndim = cfg.ndim
         self.nx = cfg.nx
         self.lx = cfg.lx
-        self.grid_type = "closed-interval"
+        self.grid_type = cfg.grid_type
 
         self.dx = self.lx / (self.nx - 1)
         if self.ndim == 1:

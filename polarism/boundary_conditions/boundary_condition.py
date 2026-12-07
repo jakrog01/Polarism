@@ -37,9 +37,7 @@ class BoundaryCondition:
         dt: float,
         batch_physics=None,
     ):
-        """Set up the boundary absorption strategy.
-
-        Uses the configured model and grid state.
+        """Create the selected absorber and provide its solver time step.
 
         Parameters
         ----------
@@ -57,18 +55,13 @@ class BoundaryCondition:
             grid, boundary_conditions_config, physics_constants
         )
         self.absorption.set_time_step(dt)
-        if batch_physics:
+        if batch_physics and self.absorption.uses_batched_hbar:
             physics = BatchPhysics(physics_constants, batch_physics, compute_engine.xp, ndim=grid.ndim)
-            if boundary_conditions_config.absorption == "cap" and "hbar" in physics.host:
-                self.absorption.potential_dist = (
-                    -0.5j * physics.get("hbar") * boundary_conditions_config.strength
-                    * self.absorption.absorption_profile
-                )
+            if "hbar" in physics.host:
+                self.absorption.set_batch_hbar(physics.get("hbar"))
 
     def before_step_action(self) -> Union[np.ndarray, cp.ndarray]:
-        """Return the boundary potential term.
-
-        Uses the configured model and grid state.
+        """Return the absorber's pre-step potential in meV.
 
         Returns
         -------
@@ -79,9 +72,7 @@ class BoundaryCondition:
     def after_step_action(
         self, psi: Union[np.ndarray, cp.ndarray]
     ) -> Union[np.ndarray, cp.ndarray]:
-        """Apply the boundary action to psi.
-
-        Uses the configured model and grid state.
+        """Return psi after the absorber's post-step action.
 
         Parameters
         ----------

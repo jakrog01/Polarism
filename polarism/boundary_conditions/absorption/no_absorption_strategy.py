@@ -32,37 +32,31 @@ class NoAbsorptionStrategy(AbsorptionStrategy):
         absorption_cfg: BoundaryConditionParameters | None,
         physics_constants: PhysicsConstants | None,
     ):
-        """Set up the no absorption strategy.
-
-        Uses the configured model and grid state.
+        """Accept the factory arguments without creating boundary state.
 
         Parameters
         ----------
         grid : SimulationGrid | None
-            Simulation grid with spatial axes (nx,) or (ny, nx), coordinates in um.
+            Unused grid supplied by the factory.
         absorption_cfg : BoundaryConditionParameters | None
-            Absorption type, edge width, and strength in 1/ps.
+            Unused absorption configuration supplied by the factory.
         physics_constants : PhysicsConstants | None
-            Physical constants including hbar in meV ps."""
+            Unused physics constants supplied by the factory."""
         super().__init__()
 
     def get_potential_distribution(self) -> Union[np.ndarray, cp.ndarray]:
-        """Return potential distribution.
-
-        Uses the configured model and grid state.
+        """Return zero because no edge potential is applied.
 
         Returns
         -------
-        array_like or float
-            Complex CAP potential in meV or scalar zero."""
+        float
+            Zero potential in meV."""
         return 0.0
 
     def apply_absorption(
         self, psi: Union[np.ndarray, cp.ndarray]
     ) -> Union[np.ndarray, cp.ndarray]:
-        """Apply absorption.
-
-        Uses the configured model and grid state.
+        """Return psi unchanged.
 
         Parameters
         ----------
@@ -72,5 +66,5 @@ class NoAbsorptionStrategy(AbsorptionStrategy):
         Returns
         -------
         array_like
-            Field shaped like psi after optional attenuation."""
+            The same psi object."""
         return psi

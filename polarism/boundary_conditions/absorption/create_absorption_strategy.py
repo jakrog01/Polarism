@@ -23,9 +23,7 @@ def create_absorption_strategy(
     boundary_conditions_config: BoundaryConditionParameters,
     physics_constants: PhysicsConstants,
 ) -> AbsorptionStrategy:
-    """Create absorption strategy.
-
-    Uses the configured model and grid state.
+    """Instantiate the strategy registered under the configured name.
 
     Parameters
     ----------

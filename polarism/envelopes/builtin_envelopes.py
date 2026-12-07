@@ -11,9 +11,9 @@ from polarism.envelopes.envelope_registry import register_envelope
 
 
 def _number(value, name, positive=False):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or (positive and value <= 0):
-        raise ValueError(f"envelope.{name} must be a {'positive ' if positive else ''}finite number")
-    return float(value)
+    from polarism.config.validation import _number as validate_number
+
+    return float(validate_number(f"envelope.{name}", value, minimum=0 if positive else None, strict=positive))
 
 
 def _constant(t):
@@ -86,8 +86,9 @@ def gaussian_pulses(spec):
     center = _number(spec.get("center"), "center")
     sigma = _number(spec.get("sigma"), "sigma", positive=True)
     count = spec.get("count", 1)
-    if type(count) is not int or count < 1:
-        raise ValueError("envelope.count must be a positive integer")
+    from polarism.config.validation import _integer
+
+    _integer("envelope.count", count, minimum=1)
     separation = _number(spec.get("separation", 0.0), "separation")
     if count > 1 and separation <= 0:
         raise ValueError("envelope.separation must be positive when count > 1")

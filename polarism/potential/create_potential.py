@@ -28,11 +28,25 @@ def create_potential(
 
     Returns
     -------
-    array_like
-        Potential field in meV, shape grid.shape."""
+    ndarray
+        Finite real or complex floating potential in meV, shape grid.shape.
+
+    Raises
+    ------
+    ValueError
+        If a factory returns a wrong shape, dtype or nonfinite values."""
     from polarism.compute_engine import compute_engine
-    Y = compute_engine.xp.zeros_like(grid.X) if grid.ndim == 1 else grid.Y
+    xp = compute_engine.xp
+    Y = xp.zeros_like(grid.X) if grid.ndim == 1 else grid.Y
     factory = available_potentials.lookup(potential_config.potential_type)
     if potential_config.potential_type == "profile":
-        return factory(grid.X, Y, potential_config, grid)
-    return factory(grid.X, Y, potential_config)
+        result = xp.asarray(factory(grid.X, Y, potential_config, grid))
+    else:
+        result = xp.asarray(factory(grid.X, Y, potential_config))
+    if result.shape != grid.shape:
+        raise ValueError(f"Potential returned shape {result.shape}, expected {grid.shape}")
+    if result.dtype.kind not in "fc":
+        raise ValueError("Potential must return a real or complex floating array")
+    if not bool(xp.all(xp.isfinite(result))):
+        raise ValueError("Potential must contain only finite values")
+    return result

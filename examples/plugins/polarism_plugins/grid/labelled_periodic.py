@@ -30,7 +30,6 @@ class LabelledPeriodicGrid(PeriodicGrid):
             If the supplied label is not a nonempty string.
         """
         super().__init__(cfg)
-        self.grid_type = cfg.grid_type
         self.label = cfg.extra.get("label", "example")
         if not isinstance(self.label, str) or not self.label.strip():
             raise ValueError("grid.extra.label must be a nonempty string")

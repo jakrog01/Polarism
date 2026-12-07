@@ -92,7 +92,10 @@ def vortex(grid, cfg, xp, cdtype):
 
 
 def _read_hdf5(path: Path, frame: int):
-    """Read a field from a Polarism results file or a checkpoint v2."""
+    """Read member zero from a results file or checkpoint v2.
+
+    The frame index applies only to results files.
+    """
     with h5py.File(path, "r") as h5:
         if h5.attrs.get("checkpoint_version") == 2:
             field = h5["field"]
@@ -103,13 +106,16 @@ def _read_hdf5(path: Path, frame: int):
                 "results file with a saved psi field (set result.save_psi)"
             )
         dataset = h5["fields/psi"]
+        dims = dataset.attrs.get("dims")
+        if dims is None:
+            raise ValueError(f"initial_condition.path {str(path)!r} has no 'dims' attribute on fields/psi")
         count = dataset.shape[0]
         if not -count <= frame < count:
             raise ValueError(
                 f"initial_condition.frame={frame} is outside the {count} saved frames of {str(path)!r}"
             )
         index = frame if frame >= 0 else count + frame
-        if "member" in dataset.attrs["dims"]:
+        if "member" in dims:
             return dataset[index, 0] if dataset.shape[2] == 2 else dataset[index, 0, 0]
         return dataset[index] if dataset.shape[1] == 2 else dataset[index, 0]
 
@@ -139,16 +145,18 @@ def from_file(grid, cfg, xp, cdtype):
     FileNotFoundError
         If the configured path does not exist.
     ValueError
-        If the suffix or shape is unsupported; HDF5 content and frame
-        validation errors from the reader propagate.
+        If the suffix, shape, contents, or frame are invalid.
     """
-    path = Path(cfg.path)
+    path = Path(cfg.path).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"initial_condition.path {str(path)!r} does not exist")
     if path.suffix == ".npy":
         psi = np.load(path)
     elif path.suffix in (".h5", ".hdf5"):
-        psi = _read_hdf5(path, cfg.frame)
+        try:
+            psi = _read_hdf5(path, cfg.frame)
+        except OSError as exc:
+            raise ValueError(f"initial_condition.path {str(path)!r} is not a readable HDF5 file: {exc}") from exc
     else:
         raise ValueError(
             f"initial_condition.path {str(path)!r} must be a .npy, .h5 or .hdf5 file"
@@ -158,4 +166,7 @@ def from_file(grid, cfg, xp, cdtype):
             f"initial_condition.path {str(path)!r} holds a field of shape {tuple(psi.shape)}, "
             f"but the grid shape is {tuple(grid.shape)}; interpolation is not supported"
         )
-    return xp.asarray(psi, dtype=cdtype)
+    field = xp.asarray(psi, dtype=cdtype)
+    if not bool(xp.all(xp.isfinite(field))):
+        raise ValueError(f"initial_condition.path {str(path)!r} contains a non-finite field")
+    return field

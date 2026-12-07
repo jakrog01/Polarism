@@ -1,8 +1,6 @@
 """Create a dimensionless spatial array from a registered profile."""
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
 from polarism.compute_engine import compute_engine
@@ -26,6 +24,8 @@ def validate_profile_spec(spec: dict, ndim: int) -> None:
         If the type, keys, values, or dimension are invalid; registered
         factory validation errors propagate.
     """
+    from polarism.config.validation import _number
+
     if not isinstance(spec, dict) or not isinstance(spec.get("type"), str):
         raise ValueError("profile.type is required and must be a string")
     factory = available_profiles.lookup(spec["type"])
@@ -34,8 +34,7 @@ def validate_profile_spec(spec: dict, ndim: int) -> None:
         raise ValueError(f"Unknown profile key(s): {sorted(unknown)}")
     for key in ("amplitude", "x0", "y0"):
         value = spec.get(key, 1.0 if key == "amplitude" else 0.0)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ValueError(f"profile.{key} must be a finite number")
+        _number(f"profile.{key}", value)
     if spec["type"] in {"ring", "lattice"} and ndim != 2:
         raise ValueError(f"profile.type={spec['type']!r} requires a 2D grid")
     validator = getattr(factory, "validate", None)
@@ -76,4 +75,8 @@ def create_profile(spec: dict, grid):
         result = result.astype(xp.float64)
     if not bool(xp.all(xp.isfinite(result))):
         raise ValueError("Profile must contain only finite values")
-    return result * spec.get("amplitude", 1.0)
+    with np.errstate(over="ignore"):
+        scaled = result * spec.get("amplitude", 1.0)
+    if not bool(xp.all(xp.isfinite(scaled))):
+        raise ValueError("Scaled profile must contain only finite values")
+    return scaled

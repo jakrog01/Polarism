@@ -14,6 +14,8 @@ class SoftEdgeAbsorption(AbsorptionStrategy):
     ----------
     after_step_is_noop : bool
         False because the mask changes the field.
+    uses_standard_profile : bool
+        True because this example uses create_absorption_profile.
     xp : module
         Active NumPy or CuPy backend.
     profile : ndarray
@@ -24,6 +26,7 @@ class SoftEdgeAbsorption(AbsorptionStrategy):
         Current solver time step in ps.
     """
     after_step_is_noop = False
+    uses_standard_profile = True
 
     def __init__(self, grid, absorption_cfg, physics_constants):
         """Prepare the edge profile and absorption strength.
@@ -86,6 +89,7 @@ class SoftEdgeAbsorption(AbsorptionStrategy):
         ndarray
             Damped field of the same shape and units.
         """
-        return psi * self.xp.exp(-0.5 * self.strength * self.dt * self.profile)
+        mask = self.xp.exp(-0.5 * self.strength * self.dt * self.profile)
+        return psi * mask.astype(psi.real.dtype)
 
 POLARISM_PLUGIN_API = 2

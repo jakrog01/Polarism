@@ -32,7 +32,7 @@ def grid_boundary(grid_type: str) -> str:
     Parameters
     ----------
     grid_type : str
-        Boundary convention, periodic or closed-interval.
+        Registered grid name, including plugin-defined names.
 
     Returns
     -------
