@@ -6,6 +6,11 @@ import numpy as np
 from polarism.compute_engine import compute_engine
 from polarism.config.dtype_utils import real_dtype
 from polarism.laser.abstract_laser import AbstractLaser
+from polarism.laser.continuous_exp import ContinuousExponentialPump
+from polarism.laser.continuous_exp_length import ContinuousExponentialLengthPump
+from polarism.laser.continuous_gaussian import ContinuousGaussian
+from polarism.laser.pulse_gaussian import PulseGaussian
+from polarism.laser.uniform_laser import UniformLaser
 
 
 def _scalar_settings(laser):
@@ -13,10 +18,14 @@ def _scalar_settings(laser):
             if isinstance(value, (str, int, float, bool, type(None)))}
 
 
+_BATCH_COEFFICIENT_TYPES = frozenset({
+    ContinuousExponentialPump, ContinuousExponentialLengthPump,
+    ContinuousGaussian, PulseGaussian, UniformLaser,
+})
+
+
 def evaluate_pump(pump, t):
     """Evaluate a vector coefficient with its member axis when present.
-
-    Uses the configured model and grid state.
 
     Parameters
     ----------
@@ -29,6 +38,8 @@ def evaluate_pump(pump, t):
     -------
     array_like
         Total pump field with spatial axes and optional member axis."""
+    if isinstance(pump, (PumpField, BatchedPumpField)):
+        return pump(t)
     terms = pump.separable_terms() if hasattr(pump, "separable_terms") else None
     if terms is None and hasattr(pump, "separable_term"):
         term = pump.separable_term()
@@ -62,9 +73,7 @@ class PumpField:
     """
 
     def __init__(self, lasers, grid, precision: str):
-        """Describe the   init   operation.
-
-        Uses the configured model and grid state.
+        """Store lasers and the grid used for each pump evaluation.
 
         Parameters
         ----------
@@ -80,20 +89,27 @@ class PumpField:
         self.xp = compute_engine.xp
 
     def __call__(self, t: float):
+        """Sum laser fields at time t, evaluating each coefficient once."""
         lasers = self.lasers
         X = self.grid.X
         Y = self.xp.zeros_like(X) if self.grid.ndim == 1 else self.grid.Y
         terms = self.separable_terms()
         if terms:
             coefficients = [coefficient(t) for _, coefficient in terms]
-            if any(np.ndim(value) != 0 for value in coefficients):
-                total = 0
-                for (envelope, _), value in zip(terms, coefficients):
-                    vector = self.xp.asarray(value)
-                    if vector.ndim:
-                        vector = vector.reshape((-1, 1, *(1,) * self.grid.ndim))
-                    total = total + envelope * vector
-                return total
+            vector_coefficients = any(np.ndim(value) != 0 for value in coefficients)
+            total = None
+            for laser, (envelope, _), value in zip(lasers, terms, coefficients):
+                if not vector_coefficients and value == 0:
+                    component = laser._zero_power
+                else:
+                    coefficient = self.xp.asarray(value, dtype=real_dtype(self.xp, self.precision))
+                    if coefficient.ndim:
+                        coefficient = coefficient.reshape((-1, 1, *(1,) * self.grid.ndim))
+                    component = envelope * coefficient
+                if not vector_coefficients:
+                    laser.P = component
+                total = component if total is None else total + component
+            return total
         if not lasers:
             return self.xp.zeros(X.shape, dtype=real_dtype(self.xp, self.precision))
         first = lasers[0].get_power(X, Y, t)
@@ -106,8 +122,6 @@ class PumpField:
 
     def separable_term(self):
         """Return (envelope, coefficient function) for one standard laser.
-
-        Uses the configured model and grid state.
 
         Returns
         -------
@@ -123,8 +137,6 @@ class PumpField:
 
     def separable_terms(self):
         """Return every standard laser's (envelope, coefficient), or None if any differs.
-
-        Uses the configured model and grid state.
 
         Returns
         -------
@@ -190,15 +202,17 @@ class BatchedPumpField:
             envelopes = [laser._spatial_envelope for laser in slot]
             shared = all(bool(self.xp.array_equal(envelopes[0], item)) for item in envelopes[1:])
             envelope = envelopes[0] if shared else self.xp.stack(envelopes)[:, None]
-            if all(type(laser) is type(slot[0]) and
-                   _scalar_settings(laser) == _scalar_settings(slot[0])
-                   for laser in slot[1:]):
+            if all(laser is slot[0] for laser in slot[1:]) or (
+                    type(slot[0]) in _BATCH_COEFFICIENT_TYPES
+                    and all(type(laser) is type(slot[0])
+                            and _scalar_settings(laser) == _scalar_settings(slot[0])
+                            for laser in slot[1:])):
                 coefficient = slot[0].power_coefficient
             else:
                 def coefficient(t, slot=slot, dtype=envelope.dtype):
-                    if self.xp is np or len({type(laser) for laser in slot}) != 1:
-                        return np.asarray([laser.power_coefficient(t) for laser in slot], dtype=dtype)
-                    return type(slot[0]).batch_power_coefficient(slot, [t])[0].astype(dtype)
+                    if self.xp is not np and type(slot[0]) in _BATCH_COEFFICIENT_TYPES and all(type(laser) is type(slot[0]) for laser in slot):
+                        return type(slot[0]).batch_power_coefficient(slot, [t])[0].astype(dtype)
+                    return np.asarray([laser.power_coefficient(t) for laser in slot], dtype=dtype)
             terms.append((envelope, coefficient))
         return terms
 
@@ -237,11 +251,14 @@ class BatchedPumpField:
                 )
             total = 0
             components = [] if self.capture_components else None
+            shape = (len(self.member_lasers), 1, *self.grid.X.shape)
             for envelope, coefficient in self._terms:
-                value = self.xp.asarray(coefficient(t))
+                value = self.xp.asarray(coefficient(t), dtype=real_dtype(self.xp, self.precision))
                 if value.ndim:
                     value = value.reshape((-1, 1, *(1,) * self.grid.ndim))
                 component = envelope * value
+                if component.shape != shape:
+                    component = self.xp.broadcast_to(component, shape)
                 if components is not None:
                     components.append(component)
                 total = total + component

@@ -1,10 +1,9 @@
 """Continuous Gaussian laser model."""
 from __future__ import annotations
 from typing import TYPE_CHECKING, Union
-import numpy as np
 
 from polarism.config.simulation_parameters import LaserParameters
-from polarism.laser.abstract_laser import AbstractLaser
+from polarism.laser.abstract_laser import ConstantLaser
 from polarism.laser.laser_registry import register_laser
 
 if TYPE_CHECKING:
@@ -12,7 +11,7 @@ if TYPE_CHECKING:
     import cupy as cp
 
 @register_laser("continuous-gaussian")
-class ContinuousGaussian(AbstractLaser):
+class ContinuousGaussian(ConstantLaser):
     """Use a delayed spatial Gaussian pump.
 
     For t >= delay the field is P0*exp(-r^2/(2*sigma_space^2)); it is
@@ -27,35 +26,10 @@ class ContinuousGaussian(AbstractLaser):
     """
     time_independent = True
 
-    @classmethod
-    def batch_power_coefficient(cls, lasers, times):
-        """Describe the batch power coefficient operation.
-
-        Uses the configured model and grid state.
-
-        Parameters
-        ----------
-        lasers : object
-            Laser sequence, one per coefficient column.
-        times : object
-            Evaluation times in ps.
-
-        Returns
-        -------
-        numpy.ndarray
-            Coefficient matrix of shape (len(times), len(lasers))."""
-        times = np.asarray(times)[:, None]
-        power = np.asarray([laser.P0 for laser in lasers])[None, :]
-        delay = np.asarray([laser.delay for laser in lasers])[None, :]
-        return np.broadcast_to(np.where(times < delay, 0.0, power),
-                               (len(times), len(lasers))).copy()
-
     sigma_space: float
 
     def __init__(self, laser_config: LaserParameters, X: Union[np.ndarray, cp.ndarray], Y: Union[np.ndarray, cp.ndarray], precision: str = "double"):
         """Set up the continuous gaussian.
-
-        Uses the configured model and grid state.
 
         Parameters
         ----------

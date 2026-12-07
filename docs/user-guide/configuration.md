@@ -44,7 +44,7 @@ See [Configuration reference](../reference/configuration.md) for every key, defa
 
 ## Python, YAML and CLI
 
-Save a Python config with `cfg.to_yaml("run.yaml")`. Load and validate it with `ps.Config.from_yaml("run.yaml")`. A YAML file can contain only the blocks you want to change:
+Save a Python config with `cfg.to_yaml("run.yaml")`, including complex `drive.polarization` values, which are written as quoted strings without changing `cfg`. Load and validate it with `ps.Config.from_yaml("run.yaml")`. A YAML file can contain only the blocks you want to change. Write scientific notation with a decimal point, such as `1.0e-3`; `1e-3` is parsed as a string and rejected with `ConfigValidationError`:
 
 ```yaml
 grid:
@@ -64,7 +64,7 @@ solver:
   total_time: 150.0
 ```
 
-Run it with `polarism --config run.yaml`. CLI flags override file values, for example `polarism --config run.yaml --grid.nx 32`. Use `polarism --help` to see the generated flags.
+Run it with `polarism --config run.yaml`. CLI flags override file values, for example `polarism --config run.yaml --grid.nx 32`. Use `--sweep sweep.yaml` to add sweep parameters from another YAML file. `polarism --help` lists both file switches and the generated config flags.
 
 Field names are exact and case sensitive: `laser.P0` is valid; `laser.p0` is not. Assignment in Python rejects unknown fields. `Config.from_yaml` also rejects unknown blocks and fields, often with a suggested spelling. Values are checked when YAML loads and when `SimulationController` starts; a direct Python assignment alone does not validate a value.
 

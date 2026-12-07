@@ -32,7 +32,8 @@ class PulseGaussian(AbstractLaser):
     sigma_time, pulse_separation : float
         Temporal width and pulse spacing in ps.
     P0, Pmax : float
-        First and capped later pulse amplitudes or energies.
+        First pulse strength and every later pulse strength. Pmax defaults
+        to P0 and may be lower than P0 without changing the first pulse.
     n_pulses : int
         Positive pulse limit; nonpositive values permit unlimited pulses.
     power_definition : str
@@ -99,10 +100,7 @@ class PulseGaussian(AbstractLaser):
                 & (pulse_index <= last)
                 & ((count <= 0) | (pulse_index < count))
             )
-            amplitude = np.minimum(
-                first_amplitude + pulse_index * (max_amplitude - first_amplitude),
-                max_amplitude,
-            )
+            amplitude = np.where(pulse_index == 0, first_amplitude, max_amplitude)
             coefficients += np.where(
                 active, amplitude * np.exp(-0.5 * (displacement / sigma) ** 2), 0.0,
             )
@@ -110,8 +108,6 @@ class PulseGaussian(AbstractLaser):
 
     def __init__(self, laser_config: LaserParameters, X: Union[np.ndarray, cp.ndarray], Y: Union[np.ndarray, cp.ndarray], precision: str = "double"):
         """Set up the pulse gaussian.
-
-        Uses the configured model and grid state.
 
         Parameters
         ----------
@@ -130,7 +126,7 @@ class PulseGaussian(AbstractLaser):
             If power_definition or pulse-energy normalization is invalid."""
         super().__init__(laser_config, X, Y, precision)
         self.sigma_space = laser_config.sigma_space
-        self.Pmax = laser_config.Pmax
+        self.Pmax = laser_config.P0 if laser_config.Pmax is None else laser_config.Pmax
         self.sigma_time = laser_config.sigma_time
         self.pulse_separation = laser_config.pulse_separation
         self.P0 = laser_config.P0
@@ -174,9 +170,6 @@ class PulseGaussian(AbstractLaser):
             self.temporal_integral = None
             self._finalize_spatial_envelope(X, Y)
 
-    def _pulse_index(self, t: float) -> int:
-        return max(0, round((t - self.phase) / self.pulse_separation))
-
     def _amplitude(self, t: float) -> float:
         """Return unity because the temporal profile includes pulse amplitudes.
 
@@ -218,7 +211,7 @@ class PulseGaussian(AbstractLaser):
         coefficient = 0.0
         for n in range(first, last + 1):
             offset = t - n * self.pulse_separation - self.phase
-            amplitude = min(self.P0 + n * (self.Pmax - self.P0), self.Pmax)
+            amplitude = self.P0 if n == 0 else self.Pmax
             coefficient += amplitude * math.exp(-0.5 * (offset / self.sigma_time) ** 2)
         if self.power_definition == "pulse_energy":
             return coefficient / self.temporal_integral
@@ -226,14 +219,12 @@ class PulseGaussian(AbstractLaser):
 
     @property
     def peak_amplitude_at_center(self) -> float:
-        """Peak source density at the Gaussian center for the first pulse.
-
-        Uses the configured model and grid state.
+        """Peak contribution of the first pulse at the Gaussian center.
 
         Returns
         -------
         float
-            First-pulse peak source density at the center."""
+            First-pulse contribution at the center, excluding overlapping pulses."""
         if self.power_definition == "pulse_energy":
             return self.P0 / (self.spatial_integral * self.temporal_integral)
         return self.P0

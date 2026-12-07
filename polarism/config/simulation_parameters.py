@@ -4,7 +4,20 @@ from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import yaml
+
+
+def _yaml_safe(value):
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, complex):
+        return str(value)
+    if isinstance(value, dict):
+        return {_yaml_safe(key): _yaml_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_yaml_safe(item) for item in value]
+    return value
 
 
 def unknown_field_message(owner: str, name: str, known) -> str:
@@ -113,7 +126,8 @@ class PhysicsConstants(StrictFields):
      kappa : float
          Quadratic inactive-to-active transfer in um^2/ps; default 0.05.
      kinetic_relaxation_eta : float
-         Dimensionless active-density-dependent kinetic relaxation; default 0.
+         Active-density-dependent kinetic relaxation in um^2 for 2D and um
+         for 1D; default 0.
      reservoir_diffusion_I : float
          Inactive reservoir diffusion in um^2/ps; default 0.
      reservoir_diffusion_A : float
@@ -244,7 +258,7 @@ class BoundaryConditionParameters(StrictFields):
      absorption : str
          Registered absorption implementation; default "no-absorption".
      mask_width_percent : float
-         Fraction of box width occupied by edge mask; default 0.2.
+         Fraction of samples occupied by the mask on each edge; default 0.2.
     """
     profile_type: str = "sin2"
     strength: float = 1.0
@@ -258,8 +272,6 @@ class PotentialParameters(StrictFields):
 
      Attributes
      ----------
-     expose_results : bool
-         Include potential data in result output; default True.
      potential_type : str
          Registered potential implementation; default "zero".
      profile : dict[str, Any]
@@ -285,7 +297,6 @@ class PotentialParameters(StrictFields):
      order : float
          Well shape exponent, dimensionless; default 2.
     """
-    expose_results: bool = True
     potential_type: str = "zero"
     profile: dict[str, Any] = field(default_factory=dict)
     envelope: dict[str, Any] = field(default_factory=lambda: {"type": "constant"})
@@ -324,8 +335,8 @@ class LaserParameters(StrictFields):
          Pump amplitude in density per ps for the selected reservoir; default 0.4.
      circular_polarization : float
          Spin pump imbalance in [-1, 1]; default 0.
-     Pmax : float
-         Peak pump scale in density per ps; default 1.2.
+     Pmax : float or None
+         Strength of every pulse after the first; None uses P0. May be below P0.
      x0 : float
          Spatial pulse center x in um; default 0.
      y0 : float
@@ -335,13 +346,13 @@ class LaserParameters(StrictFields):
      sigma_time : float
          Temporal Gaussian width in ps; default 0.1.
      pulse_separation : float
-         Pulse spacing in ps; default 0.6.
+         Positive pulse spacing in ps for every pulse-gaussian laser; default 0.6.
      cutoff_sigma : float
          Temporal truncation radius in standard deviations; default 3.
      delay : float
          Pulse train offset in ps; default 0.
      n_pulses : int
-         Number of pulses, with 0 disabling the train; default 0.
+         Number of pulses, with 0 selecting an unlimited train; default 0.
      power_definition : str
          "peak_amplitude" or "pulse_energy"; default "peak_amplitude".
      extra : dict[str, Any]
@@ -356,7 +367,7 @@ class LaserParameters(StrictFields):
     envelope: dict[str, Any] = field(default_factory=lambda: {"type": "constant"})
     P0: float = 0.4
     circular_polarization: float = 0.0
-    Pmax: float = 1.2
+    Pmax: float | None = None
     x0: float = 0.0
     y0: float = 0.0
     sigma_space: float = 15.0
@@ -386,7 +397,7 @@ class DriveParameters(StrictFields):
      ky : float
          Drive y wave number in 1/um; default 0.
      polarization : list[complex]
-         Two complex spin amplitudes, normalized by validation; default [1, 0].
+         Two complex spin amplitudes with nonzero norm; default [1, 0].
      profile : dict[str, Any]
          Dimensionless spatial profile spec; default {"type": "uniform"}.
      envelope : dict[str, Any]
@@ -508,8 +519,6 @@ class ResultParameters(StrictFields):
          Render an animation; default False.
      animation_fps : int
          Animation frames per second; default 8.
-     animation_target_seconds : int
-         Target movie duration in seconds; default 60.
      animation_fields : tuple[str, ...]
          Field names to animate; default empty tuple.
      animation_backend : str
@@ -537,7 +546,6 @@ class ResultParameters(StrictFields):
     output_directory: str = "simulation_results"
     animate: bool = False
     animation_fps: int = 8
-    animation_target_seconds: int = 60
     animation_fields: tuple[str, ...] = ()
     animation_backend: str = "auto"
     animation_encoder: str = "h264_nvenc"
@@ -612,7 +620,7 @@ class SweepParameters(StrictFields):
      memory_fraction : float
          Maximum GPU memory fraction to use, between 0 and 1; default 0.8.
      max_batch : int or None
-         Maximum automatically chosen member count; default None.
+         Maximum members per batch; default None.
     """
     batch_size: int | None = None
     memory_fraction: float = 0.8
@@ -745,8 +753,9 @@ class Config(StrictFields):
             Path of the written YAML file.
         """
         output = Path(path)
+        data = _yaml_safe(asdict(self))
         with output.open("w", encoding="utf-8") as handle:
-            yaml.safe_dump(asdict(self), handle, sort_keys=False)
+            yaml.safe_dump(data, handle, sort_keys=False)
         return output
 
 

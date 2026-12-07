@@ -50,8 +50,6 @@ class AbstractLaser(ABC):
     ):
         """Set up the shared laser state.
 
-        Uses the configured model and grid state.
-
         Parameters
         ----------
         laser_config : LaserParameters
@@ -105,8 +103,6 @@ class AbstractLaser(ABC):
     def power_coefficient(self, t: float) -> float:
         """Return the scalar time coefficient of the cached spatial envelope.
 
-        Uses the configured model and grid state.
-
         Parameters
         ----------
         t : float
@@ -124,8 +120,6 @@ class AbstractLaser(ABC):
     @classmethod
     def batch_power_coefficient(cls, lasers, times):
         """Return one power coefficient per time and laser.
-
-        Uses the configured model and grid state.
 
         Parameters
         ----------
@@ -149,14 +143,12 @@ class AbstractLaser(ABC):
     ) -> Union[np.ndarray, cp.ndarray]:
         """Return the full pump field at time t; callers must treat it as read-only.
 
-        Uses the configured model and grid state.
-
         Parameters
         ----------
         X : Union[np.ndarray, cp.ndarray]
-            X coordinates in um, shape (nx,) or (ny, nx).
+            Coordinate array supplied by the caller; the cached envelope is used.
         Y : numpy.ndarray or cupy.ndarray
-            Y coordinates in um; shape matches X, with zeros allowed in 1D.
+            Coordinate array supplied by the caller; the cached envelope is used.
         t : float
             Evaluation time in ps.
 
@@ -168,5 +160,18 @@ class AbstractLaser(ABC):
         if coeff == 0:
             self.P = self._zero_power
             return self.P
-        self.P = self._spatial_envelope * coeff
+        self.P = self._spatial_envelope * self.xp.asarray(coeff, dtype=self._real_dtype)
         return self.P
+
+
+class ConstantLaser(AbstractLaser):
+    """Share the delayed constant coefficient of continuous built-in lasers."""
+
+    @classmethod
+    def batch_power_coefficient(cls, lasers, times):
+        """Return delayed constant coefficients with time and laser axes."""
+        times = np.asarray(times)[:, None]
+        power = np.asarray([laser.P0 for laser in lasers])[None, :]
+        delay = np.asarray([laser.delay for laser in lasers])[None, :]
+        return np.broadcast_to(np.where(times < delay, 0.0, power),
+                               (len(times), len(lasers))).copy()

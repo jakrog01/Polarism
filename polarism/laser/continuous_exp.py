@@ -3,10 +3,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Union
 
-import numpy as np
-
 from polarism.config.simulation_parameters import LaserParameters
-from polarism.laser.abstract_laser import AbstractLaser
+from polarism.laser.abstract_laser import ConstantLaser
 from polarism.laser.laser_registry import register_laser
 
 if TYPE_CHECKING:
@@ -15,7 +13,7 @@ if TYPE_CHECKING:
 
 
 @register_laser("continuous-exp")
-class ContinuousExponentialPump(AbstractLaser):
+class ContinuousExponentialPump(ConstantLaser):
     """Use a delayed exponential spatial pump.
 
     For t >= delay the field is P0*exp(-r/sigma_space^2), where r is
@@ -25,38 +23,12 @@ class ContinuousExponentialPump(AbstractLaser):
     ----------
     w : float
         sigma_space parameter used through its square in the exponent.
-    cutoff_sigma : float
-        Configured cutoff value; this class does not apply a cutoff.
     P : numpy.ndarray or cupy.ndarray
         Last evaluated pump field.
     """
     time_independent = True
 
-    @classmethod
-    def batch_power_coefficient(cls, lasers, times):
-        """Describe the batch power coefficient operation.
-
-        Uses the configured model and grid state.
-
-        Parameters
-        ----------
-        lasers : object
-            Laser sequence, one per coefficient column.
-        times : object
-            Evaluation times in ps.
-
-        Returns
-        -------
-        numpy.ndarray
-            Coefficient matrix of shape (len(times), len(lasers))."""
-        times = np.asarray(times)[:, None]
-        power = np.asarray([laser.P0 for laser in lasers])[None, :]
-        delay = np.asarray([laser.delay for laser in lasers])[None, :]
-        return np.broadcast_to(np.where(times < delay, 0.0, power),
-                               (len(times), len(lasers))).copy()
-
     w: float
-    cutoff_sigma: float
 
     def __init__(
         self,
@@ -66,8 +38,6 @@ class ContinuousExponentialPump(AbstractLaser):
         precision: str = "double",
     ):
         """Set up the continuous exponential pump.
-
-        Uses the configured model and grid state.
 
         Parameters
         ----------
@@ -81,7 +51,6 @@ class ContinuousExponentialPump(AbstractLaser):
             Floating precision, single or double."""
         super().__init__(laser_config, X, Y, precision)
         self.w = laser_config.sigma_space
-        self.cutoff_sigma = laser_config.cutoff_sigma
         self._finalize_spatial_envelope(X, Y)
 
     def _amplitude(self, t: float) -> float:

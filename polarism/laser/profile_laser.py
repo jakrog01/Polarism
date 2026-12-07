@@ -43,9 +43,7 @@ class ProfileLaser(AbstractLaser):
     """
 
     def __init__(self, laser_config, X, Y, precision="double", grid=None):
-        """Describe the   init   operation.
-
-        Uses the configured model and grid state.
+        """Build the configured spatial profile and temporal envelope.
 
         Parameters
         ----------

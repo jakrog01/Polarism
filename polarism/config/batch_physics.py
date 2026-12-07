@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import fields
+from numbers import Integral
 
 import numpy as np
 
 from polarism.config.simulation_parameters import PhysicsConstants
+from polarism.config.physics_rules import PHYSICS_NONNEGATIVE, PHYSICS_POSITIVE
 
 
 _FLOAT_FIELDS = frozenset(
@@ -61,32 +63,49 @@ class BatchPhysics:
             If a field is unknown, non-float, nonfinite, empty, or has a
             different batch length.
         """
+        explicit_members = members is not None
         if isinstance(values, BatchPhysics):
             self.host = values.host
             self.size = values.size
             ndim = values.ndim
-            members = members or values.members
+            if members is None:
+                members = values.members
+                explicit_members = values._members_explicit
         else:
             self.host = {}
             self.size = None
             for name, value in (values or {}).items():
                 if name not in _FLOAT_FIELDS:
                     raise ValueError(f"Unknown or non-float batch_physics field: {name!r}")
-                array = np.asarray(value.get() if hasattr(value, "get") else value,
-                                   dtype=np.float64)
+                array = np.asarray(value.get() if hasattr(value, "get") else value)
                 if array.ndim != 1 or array.size == 0:
                     raise ValueError(f"batch_physics.{name} must be a nonempty 1-D array")
+                if array.dtype.kind not in "iuf":
+                    raise ValueError(f"batch_physics.{name} must contain real numbers")
+                array = array.astype(np.float64)
                 if self.size is not None and array.size != self.size:
                     raise ValueError(f"batch_physics.{name} has length {array.size}; expected {self.size}")
                 if not np.all(np.isfinite(array)):
                     raise ValueError(f"batch_physics.{name} must contain finite values")
+                if name in PHYSICS_POSITIVE and np.any(array <= 0):
+                    raise ValueError(f"batch_physics.{name} must be > 0")
+                if name in PHYSICS_NONNEGATIVE and np.any(array < 0):
+                    raise ValueError(f"batch_physics.{name} must be >= 0")
                 self.size = array.size
                 self.host[name] = array
-        self.members = members or self.size or 1
+        if members is not None and (isinstance(members, (bool, np.bool_)) or not isinstance(members, (Integral, np.integer)) or members < 1):
+            raise ValueError("batch_physics.members must be a positive integer")
+        if members is not None and self.size is not None and members != self.size:
+            raise ValueError(f"batch_physics.members={members} does not match coefficient length {self.size}")
+        self.members = members if members is not None else (self.size if self.size is not None else 1)
+        self._members_explicit = explicit_members
         self.physics = physics
         self.xp = xp
         self.ndim = ndim
         dtype = np.float32 if precision == "single" else np.float64
+        for name, value in self.host.items():
+            if not np.all(np.isfinite(value.astype(dtype))):
+                raise ValueError(f"batch_physics.{name} must remain finite in {precision} precision")
         self.arrays = {name: xp.asarray(value, dtype=dtype).reshape((-1, 1, *(1,) * ndim))
                        for name, value in self.host.items()}
 
@@ -139,8 +158,8 @@ class BatchPhysics:
         """
         if field.ndim != self.ndim + 2 or field.shape[1] != components:
             raise ValueError(f"batch_physics requires canonical field shape; got {field.shape}")
-        if self.size is None:
+        if self.size is None and not self._members_explicit:
             return
         actual = field.shape[0]
-        if actual != self.size:
-            raise ValueError(f"batch_physics length {self.size} requires state batch size {self.size}; got {actual}")
+        if actual != self.members:
+            raise ValueError(f"batch_physics length {self.members} requires state batch size {self.members}; got {actual}")

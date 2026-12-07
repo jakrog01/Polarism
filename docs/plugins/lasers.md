@@ -19,12 +19,17 @@ In 1D, `Y` is a zero array, so a 2D spatial profile is sampled at y = 0.
 | `_amplitude(t)` | `power_coefficient`, on each pump sample | Scalar amplitude | Abstract |
 | `_P_time(t)` | `power_coefficient`, on each pump sample | Scalar time factor | Abstract |
 | `_finalize_spatial_envelope(X, Y)` | Subclass init, after parameters | Sets dtype-aware `_spatial_envelope` | Required call |
-| `power_coefficient(t)` | Base `get_power`, and CUDA separable path | Scalar; applies `delay` | Inherited; override only if needed |
+| `power_coefficient(t)` | `PumpField`, `BatchedPumpField`, and base `get_power`, on each pump sample | Scalar; applies `delay` | Inherited; override only if needed |
+| `batch_power_coefficient(lasers, times)` | Batched GPU path for exact built-in laser classes | Matrix with time and laser axes | Inherited fallback calls each laser; plugin subclasses use scalar coefficients in pump evaluation |
+| `time_independent` | Controller, when deciding whether pump output is static | Boolean class or instance attribute | Set for time-independent pumps |
 | `get_power(X, Y, t)` | `PumpField` at solver stage and output times | Read-only pump array; updates `self.P` | Inherited; override only if needed |
 
-!!! warning "Keep coefficients scalar"
-    The inherited `get_power()` checks `if coeff == 0`. Returning an array
-    from `_amplitude` or `_P_time` makes that condition ambiguous.
+!!! warning "Coefficient shapes"
+    The inherited `get_power()` requires a scalar coefficient. A vector
+    coefficient can be used through `PumpField` or `evaluate_pump` when the
+    laser retains the inherited `get_power` and a cached spatial envelope.
+    Subclasses of built-in lasers with overridden temporal hooks use their
+    scalar `power_coefficient` in batched runs.
 
 ## Step-by-step
 
@@ -44,7 +49,7 @@ In 1D, `Y` is a zero array, so a 2D spatial profile is sampled at y = 0.
 --8<-- "examples/plugins/polarism_plugins/laser/ring_laser.py"
 ```
 
-The decorator registers `example-ring`. The `radius` is a required key of
+The decorator registers `example-ring`. The `ring_radius` is a required key of
 `extra` and must be positive, otherwise the constructor raises.
 `sigma_space` supplies ring width. The peak is
 `P0` on the ring, so total power grows with the radius. `_P_space` computes a Gaussian in

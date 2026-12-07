@@ -1,3 +1,5 @@
+import numpy as np
+
 from polarism.laser import register_laser
 from polarism.laser.abstract_laser import AbstractLaser
 
@@ -31,13 +33,15 @@ class RingLaser(AbstractLaser):
         KeyError
             If extra["ring_radius"] is missing (propagated from the dict lookup).
         ValueError
-            If ring_radius is nonpositive.
+            If ring_radius or sigma_space is nonfinite or nonpositive.
         """
         super().__init__(laser_config, X, Y, precision)
         self.radius = float(laser_config.extra["ring_radius"])
-        if self.radius <= 0.0:
-            raise ValueError(f"ring_radius must be positive, got {self.radius}")
+        if not np.isfinite(self.radius) or self.radius <= 0.0:
+            raise ValueError(f"ring_radius must be finite and positive, got {self.radius}")
         self.width = laser_config.sigma_space
+        if not np.isfinite(self.width) or self.width <= 0.0:
+            raise ValueError(f"sigma_space must be finite and positive, got {self.width}")
         self._finalize_spatial_envelope(X, Y)
 
     def _distance(self, X, Y):

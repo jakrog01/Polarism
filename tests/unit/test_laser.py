@@ -51,16 +51,14 @@ def test_continuous_exponential_length_scale_is_pinned() -> None:
     assert isinstance(created, ContinuousExponentialLengthPump)
 
 
-def test_pulse_timing_cutoff_ramp_and_count() -> None:
+def test_pulse_timing_cutoff_step_and_count() -> None:
     cfg = LaserParameters(laser_type="pulse-gaussian", P0=0.4, Pmax=1.2, x0=0.25, y0=-0.25, sigma_time=0.1, pulse_separation=1.0, n_pulses=0)
     laser, g = _laser(cfg)
-    assert laser._pulse_index(0.0) == 0
-    assert laser._pulse_index(cfg.pulse_separation + laser.phase) == 1
     assert laser.get_power(g.X, g.Y, laser.phase + cfg.cutoff_sigma * cfg.sigma_time + 1e-9).max() == 0.0
     iy, ix = np.where((g.X == cfg.x0) & (g.Y == cfg.y0))
     for k in range(6):
         got = laser.get_power(g.X, g.Y, laser.phase + k * cfg.pulse_separation)[iy[0], ix[0]]
-        assert np.isclose(got, min(cfg.P0 + k * (cfg.Pmax - cfg.P0), cfg.Pmax))
+        assert np.isclose(got, cfg.P0 if k == 0 else cfg.Pmax)
     limited, _ = _laser(LaserParameters(**{**vars(cfg), "n_pulses": 3}))
     assert limited.get_power(g.X, g.Y, limited.phase + 3 * cfg.pulse_separation).max() == 0.0
 

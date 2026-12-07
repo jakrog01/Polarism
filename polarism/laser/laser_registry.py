@@ -15,8 +15,6 @@ available_lasers: Registry[type[AbstractLaser]] = Registry("laser")
 def register_laser(name: str) -> Callable[[type[AbstractLaser]], type[AbstractLaser]]:
     """Return a decorator that registers a laser under ``name``.
 
-    Uses the configured model and grid state.
-
     Parameters
     ----------
     name : str

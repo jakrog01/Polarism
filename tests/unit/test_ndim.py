@@ -78,7 +78,7 @@ def test_1d_validation():
         with pytest.raises(ConfigValidationError, match="visualization of 1D runs is not supported yet"):
             validate_config(invalid)
     cfg.solver.method = "custom-plugin-solver"
-    with pytest.raises(ValueError, match="Unknown solver"):
+    with pytest.raises(ValueError, match="solver.method: unknown name"):
         validate_config(cfg)
 
 
@@ -113,8 +113,8 @@ def test_1d_absorption_and_potential_cut():
 
 
 def test_1d_set_initial_state_batched():
-    run = SimulationController(configuration())
-    psi = np.ones((2, 32), dtype=np.complex128)
+    run = SimulationController(configuration(), members=[{}, {}])
+    psi = np.ones((2, 1, 32), dtype=np.complex128)
     reservoir = (np.full((2, 32), 0.2),)
     run.set_initial_state(psi, reservoir, t=0.002)
     assert run.state.field.shape == (2, 1, 32)
