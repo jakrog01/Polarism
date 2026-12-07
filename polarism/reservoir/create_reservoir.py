@@ -25,7 +25,7 @@ def create_reservoir(
     batch_size: int | None = None,
     batch_physics=None,
 ) -> AbstractReservoir:
-    """Create a reservoir with canonical zero fields shaped ``(B, 1, *S)``.
+    """Create a reservoir with canonical zero fields shaped ``(B, C_R, *S)``.
 
     Uses the configured model and grid state.
 

@@ -73,7 +73,7 @@ def test_fast_output_matches_uncompressed_cpu_run(tmp_path) -> None:
         simulation.run()
         paths.append(simulation.storage_visitor.output_dir)
     with h5py.File(paths[0] / "results.h5") as plain, h5py.File(paths[1] / "results.h5") as fast:
-        for name in ("time", "fields/density", "fields/N_R", "fields/psi", "static/pump", "scalars/norm"):
+        for name in ("time", "fields/density", "fields/nR", "fields/psi", "static/pump", "scalars/norm"):
             assert np.array_equal(plain[name][:], fast[name][:])
         with np.load(paths[1] / "batch_000000.npz") as npy:
             assert np.array_equal(npy["field_psi"], fast["fields/psi"][:3, 0])
@@ -124,7 +124,7 @@ def test_gpu_fast_output_matches_synchronous_fields(tmp_path, monkeypatch) -> No
     reference = SimulationController(cfg)
     reference.run()
     with h5py.File(fast.storage_visitor.output_dir / "results.h5") as actual, h5py.File(reference.storage_visitor.output_dir / "results.h5") as expected:
-        for name in ("time", "fields/density", "fields/N_R", "fields/psi", "static/pump"):
+        for name in ("time", "fields/density", "fields/nR", "fields/psi", "static/pump"):
             assert np.array_equal(actual[name][:], expected[name][:])
 
 

@@ -31,9 +31,12 @@ class SlowSingleReservoir(AbstractReservoir):
     boundary : str
         Grid boundary convention.
     nR : ndarray
-        Active density of shape (1, 1, nx) or (1, 1, ny, nx),
+        Active density of shape (B, 1, nx) or (B, 1, ny, nx),
         in 1/um^2.
     """
+    state_names = ("nR",)
+    components = 1
+
     def __init__(self, reservoir_config, physics, grid, precision="double"):
         """Allocate zero reservoir density on the chosen mesh.
 
@@ -56,7 +59,17 @@ class SlowSingleReservoir(AbstractReservoir):
         self.dx = grid.dx
         self.dy = grid.dy if grid.ndim == 2 else None
         self.boundary = grid.boundary
+        self._spatial_shape = grid.shape
+        self._batched = False
         self.nR = self.xp.zeros((1, 1, *grid.shape), dtype=real_dtype(self.xp, precision))
+
+    def reset(self, batch_size=None):
+        """Reset the reservoir to zero for one run or a batch of runs."""
+        if batch_size is not None and (isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1):
+            raise ValueError("batch_size must be a positive integer")
+        self._batched = batch_size is not None
+        size = 1 if batch_size is None else batch_size
+        self.nR = self.xp.zeros((size, 1, *self._spatial_shape), dtype=self.nR.dtype)
 
     def get_state(self):
         """Expose the single canonical reservoir field.
@@ -64,7 +77,7 @@ class SlowSingleReservoir(AbstractReservoir):
         Returns
         -------
         tuple[ndarray]
-            Density with shape (1, 1, nx) or (1, 1, ny, nx), in 1/um^2.
+            Density with shape (B, 1, nx) or (B, 1, ny, nx), in 1/um^2.
         """
         return (self.nR,)
 
@@ -86,7 +99,7 @@ class SlowSingleReservoir(AbstractReservoir):
         ndarray
             Active density of grid.shape in 1/um^2.
         """
-        return self.nR[0, 0]
+        return self.nR[:, 0] if self._batched else self.nR[0, 0]
 
     def get_derivatives(self, psi, pump, state, rho=None):
         """Evaluate pump, loss, scattering, and optional diffusion.
@@ -118,22 +131,22 @@ class SlowSingleReservoir(AbstractReservoir):
             )
         return (rate,)
 
-    def step(self, dt, psi_mid, pump):
+    def step(self, dt, psi, Pxy):
         """Advance reservoir density with an explicit midpoint step.
 
         Parameters
         ----------
         dt : float
             Step duration in ps.
-        psi_mid : ndarray
+        psi : ndarray
             Midpoint condensate field in sqrt(1/um^2).
-        pump : ndarray
+        Pxy : ndarray
             Reservoir injection in 1/(um^2 ps).
         """
         fields0 = self.get_state()
-        (k1,) = self.get_derivatives(psi_mid, pump, fields0)
+        (k1,) = self.get_derivatives(psi, Pxy, fields0)
         midpoint = (fields0[0] + 0.5 * dt * k1,)
-        (k2,) = self.get_derivatives(psi_mid, pump, midpoint)
+        (k2,) = self.get_derivatives(psi, Pxy, midpoint)
         self.set_state((fields0[0] + dt * k2,))
 
     def make_result_nodes(self):

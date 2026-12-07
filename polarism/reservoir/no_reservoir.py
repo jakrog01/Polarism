@@ -12,7 +12,7 @@ class NoReservoir(AbstractReservoir):
     state_names = ()
 
     def __init__(self, reservoir_config, physics, grid, precision="double", batch_physics=None):
-        """Describe the   init   operation.
+        """Initialize an empty reservoir.
 
         Uses the configured model and grid state.
 
@@ -42,7 +42,7 @@ class NoReservoir(AbstractReservoir):
             Positive batch count, or None for one unbatched state."""
         self._batched = batch_size is not None
 
-    def step(self, dt, psi_mid, pump):
+    def step(self, dt, psi, Pxy):
         """Advance no reservoir fields.
 
         Uses the configured model and grid state.
@@ -51,10 +51,10 @@ class NoReservoir(AbstractReservoir):
         ----------
         dt : object
             Solver step duration in ps.
-        psi_mid : object
+        psi : object
             Complex midpoint field with canonical batch and component axes.
-        pump : object
-            Pump field or callable, as required by the caller."""
+        Pxy : object
+            Evaluated pump rate array or broadcastable scalar."""
 
     def get_reservoir_density(self):
         """Return zero density.
@@ -103,8 +103,8 @@ class NoReservoir(AbstractReservoir):
         ------
         ValueError
             If state is not empty."""
-        if state != ():
-            raise ValueError("NoReservoir expects an empty state")
+        if not isinstance(state, (tuple, list)) or len(state) != 0:
+            raise ValueError("NoReservoir expects exactly 0 state fields")
 
     def get_derivatives(self, psi, pump, state, rho=None):
         """Return no reservoir derivatives.
@@ -116,7 +116,7 @@ class NoReservoir(AbstractReservoir):
         psi : object
             Complex field shaped (batch, component, nx) or (batch, component, ny, nx).
         pump : object
-            Pump field or callable, as required by the caller.
+            Evaluated pump rate array or broadcastable scalar.
         state : object
             State tuple in model order; each field is (batch, component, *grid.shape).
         rho : object

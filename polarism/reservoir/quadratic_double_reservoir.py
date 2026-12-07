@@ -10,8 +10,8 @@ nI : inactive reservoir density
 
 Equations of motion (state order: ``(nR, nI)``)
 -------------------------------------------------
-``dnR/dt = kappa * nI² - gammaR * nR - R * nR * abs(psi)^2``
-``dnI/dt = P(x,y,t) - kappa * nI² - gammaI * nI``
+``dnR/dt = kappa * nI² - gammaR * nR - R * nR * abs(psi)^2 + D_R * Laplacian(nR)``
+``dnI/dt = P(x,y,t) - kappa * nI² - gammaI * nI + D_I * Laplacian(nI)``
 
 The active density ``nR`` is passed to the GPE as the reservoir source term.
 """
@@ -28,7 +28,6 @@ from polarism.reservoir.abstract_reservoir import AbstractReservoir
 from polarism.reservoir.laplacian import real_laplacian
 from polarism.reservoir.reservoir_registry import register_reservoir
 from polarism.results.result_node import ResultNode
-from polarism.results.result_provider import ResultProvider
 
 if TYPE_CHECKING:
     import cupy as cp
@@ -39,7 +38,7 @@ _QDOUBLE_RHS_KERNELS: dict[tuple[str, int], object] = {}
 
 
 @register_reservoir("quadratic-double")
-class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
+class QuadraticDoubleReservoir(AbstractReservoir):
     """Evolve quadratic transfer from inactive to active density.
 
     State order is (nR, nI). The rates are dnR/dt = kappa*nI^2 -
@@ -51,10 +50,12 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
     ----------
     nR, nI : numpy.ndarray or cupy.ndarray
         Active and inactive densities, each (batch, component, *grid.shape).
-    R, gamma_R, gamma_I : float or array_like
-        Scattering and decay rates in 1/ps.
+    R : float or array_like
+        Stimulated scattering coefficient in µm²/ps (1D: µm/ps).
+    gamma_R, gamma_I : float or array_like
+        Decay rates in 1/ps.
     kappa : float or array_like
-        Quadratic transfer coefficient for kappa*nI^2.
+        Quadratic transfer coefficient in µm²/ps (1D: µm/ps).
     reservoir_diffusion_R, reservoir_diffusion_I : float or array_like
         Diffusion coefficients in um^2/ps.
     dx, dy : float
@@ -63,7 +64,6 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
         Periodic or closed-interval boundary convention.
     """
     state_names = ("nR", "nI")
-    """Two-reservoir model with quadratic inactive→active transfer."""
 
     config: ReservoirParameters
     R: float
@@ -105,6 +105,7 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
         self.xp = compute_engine.xp
         self.config = reservoir_config
         self.components = getattr(reservoir_config, "components", None) or (2 if getattr(physics, "spin", "scalar") == "spinor" else 1)
+        self._shared_spinor = getattr(physics, "spin", "scalar") == "spinor" and self.components == 1
         self.batch_physics = BatchPhysics(physics, batch_physics, self.xp, precision, ndim=grid.ndim)
         self.R = self.batch_physics.get("R")
         self.gamma_R = self.batch_physics.get("gamma_R")
@@ -120,6 +121,7 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
         rdtype = real_dtype(self.xp, precision)
         self.nR = self.xp.zeros((1, self.components, *grid.shape), dtype=rdtype)
         self.nI = self.xp.zeros((1, self.components, *grid.shape), dtype=rdtype)
+        self._rhs_kernel = self._get_qdouble_rhs_kernel()
 
     def reset(self, batch_size: int | None = None) -> None:
         """Reset zero density fields, optionally with a leading batch axis.
@@ -167,12 +169,9 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
 
         Parameters
         ----------
-           Union["np.ndarray"
         state : tuple[array_like, ...]
             State tuple in model order; each field is (batch, component, *grid.shape).
-        "cp.ndarray"]
-        ] : object
-            Model parameter used by this operation; see its configuration for units."""
+        """
         self._check_state_shape(state, self.nR.shape)
         self.nR = self.xp.maximum(state[0], 0).astype(self.nR.dtype, copy=False)
         self.nI = self.xp.maximum(state[1], 0).astype(self.nI.dtype, copy=False)
@@ -189,10 +188,8 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
 
         Parameters
         ----------
-           Union["np.ndarray"
         state : tuple[array_like, ...]
             State tuple in model order; each field is (batch, component, *grid.shape).
-       ] : object
 
         Returns
         -------
@@ -212,10 +209,8 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
 
         Parameters
         ----------
-           Union["np.ndarray"
         state : tuple[array_like, ...]
             State tuple in model order; each field is (batch, component, *grid.shape).
-       ] : object
 
         Returns
         -------
@@ -244,12 +239,10 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
             Complex field shaped (batch, component, nx) or (batch, component, ny, nx).
         Pxy : numpy.ndarray or cupy.ndarray
             Pump rate field broadcastable to reservoir state shape.
-           Union["np.ndarray"
         state : tuple[array_like, ...]
             State tuple in model order; each field is (batch, component, *grid.shape).
-       ] : object
         rho : numpy.ndarray or cupy.ndarray
-            Optional condensate density |psi|^2 shaped like psi.
+            Optional precomputed density in reservoir component shape.
 
         Returns
         -------
@@ -262,24 +255,10 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
             If a CuPy kernel receives mismatched density dtype.
         ValueError
             If pump or state trailing grid shape disagrees."""
-        self.batch_physics.check(psi, self.components)
-        self._check_state_shape(state, psi.shape)
+        abs_psi2 = self._checked_density(psi, Pxy, state, rho, self.nR.shape)
         nR, nI = state
-        abs_psi2 = rho if rho is not None else psi.real * psi.real + psi.imag * psi.imag
 
-        spatial = self._spatial_shape
-        if nR.shape[-len(spatial):] != spatial or nI.shape[-len(spatial):] != spatial:
-            raise ValueError(
-                "reservoir state and psi must share trailing grid shape, "
-                f"got nR={nR.shape}, nI={nI.shape}, psi={psi.shape}"
-            )
-        if Pxy.shape[-len(spatial):] != spatial:
-            raise ValueError(
-                "pump and psi must share trailing grid shape, "
-                f"got pump={Pxy.shape}, psi={psi.shape}"
-            )
-
-        kernel = self._get_qdouble_rhs_kernel()
+        kernel = self._rhs_kernel
         if kernel is None:
             transfer = self.kappa * nI * nI
             dnR = transfer - self.gamma_R * nR - self.R * nR * abs_psi2
@@ -352,8 +331,7 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
             Complex field shaped (batch, component, nx) or (batch, component, ny, nx).
         Pxy : numpy.ndarray or cupy.ndarray
             Pump rate field broadcastable to reservoir state shape.
-        "cp.ndarray"] : object
-            Model parameter used by this operation; see its configuration for units."""
+        """
         s0 = self.get_state()
         k1 = self.get_derivatives(psi, Pxy, s0)
         s_mid = (s0[0] + 0.5 * dt * k1[0], s0[1] + 0.5 * dt * k1[1])
@@ -398,56 +376,52 @@ class QuadraticDoubleReservoir(AbstractReservoir, ResultProvider):
             nodes.append(
                 ResultNode(
                     "nR",
+                    units=f"µm^-{1 if self.dy is None else 2}",
                     compute_fn=lambda **ctx: self._public_density(self.nR),
                     reduce_dim_fn=lambda f: float(f.max()),
                     cmap="viridis",
-                    scaling=None,
                     clim=None,
                     expose=True,
                     save=True,
-                    cut=None,
                     is_field=True,
                 )
             )
             nodes.append(
                 ResultNode(
                     "nI",
+                    units=f"µm^-{1 if self.dy is None else 2}",
                     compute_fn=lambda **ctx: self._public_density(self.nI),
                     reduce_dim_fn=lambda f: float(f.max()),
                     cmap="plasma",
-                    scaling=None,
                     clim=None,
                     expose=True,
                     save=True,
-                    cut=None,
                     is_field=True,
                 )
             )
             nodes.append(
                 ResultNode(
                     "nR_max",
+                    units=f"µm^-{1 if self.dy is None else 2}",
                     compute_fn=lambda **ctx: self.nR.max(),
                     reduce_dim_fn=lambda v: float(v),
                     cmap=None,
-                    scaling=None,
                     clim=None,
                     expose=True,
                     save=True,
-                    cut=None,
                     is_field=False,
                 )
             )
             nodes.append(
                 ResultNode(
                     "nI_max",
+                    units=f"µm^-{1 if self.dy is None else 2}",
                     compute_fn=lambda **ctx: self.nI.max(),
                     reduce_dim_fn=lambda v: float(v),
                     cmap=None,
-                    scaling=None,
                     clim=None,
                     expose=True,
                     save=True,
-                    cut=None,
                     is_field=False,
                 )
             )

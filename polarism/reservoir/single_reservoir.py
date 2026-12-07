@@ -12,7 +12,6 @@ from polarism.reservoir.abstract_reservoir import AbstractReservoir
 from polarism.reservoir.laplacian import real_laplacian
 from polarism.reservoir.reservoir_registry import register_reservoir
 from polarism.results.result_node import ResultNode
-from polarism.results.result_provider import ResultProvider
 
 if TYPE_CHECKING:
     import cupy as cp
@@ -20,7 +19,7 @@ if TYPE_CHECKING:
 
 
 @register_reservoir("single")
-class SingleReservoir(AbstractReservoir, ResultProvider):
+class SingleReservoir(AbstractReservoir):
     """Evolve one pumped active reservoir density.
 
     State order is (nR,). Its rate is dnR/dt = Pxy -
@@ -30,8 +29,10 @@ class SingleReservoir(AbstractReservoir, ResultProvider):
     ----------
     nR : numpy.ndarray or cupy.ndarray
         Active density, shape (batch, component, *grid.shape).
-    R, gamma_r : float or array_like
-        Stimulated scattering and decay rates in 1/ps.
+    R : float or array_like
+        Stimulated scattering coefficient in µm²/ps (1D: µm/ps).
+    gamma_r : float or array_like
+        Decay rate in 1/ps.
     reservoir_diffusion_R : float or array_like
         Active reservoir diffusivity in um^2/ps.
     dx, dy : float
@@ -40,7 +41,6 @@ class SingleReservoir(AbstractReservoir, ResultProvider):
         Periodic or closed-interval boundary convention.
     """
     state_names = ("nR",)
-    """Model a single active reservoir."""
     config: ReservoirParameters
     R: float
     gamma_r: float
@@ -77,6 +77,7 @@ class SingleReservoir(AbstractReservoir, ResultProvider):
         self.xp = compute_engine.xp
         self.config = reservoir_config
         self.components = getattr(reservoir_config, "components", None) or (2 if getattr(physics, "spin", "scalar") == "spinor" else 1)
+        self._shared_spinor = getattr(physics, "spin", "scalar") == "spinor" and self.components == 1
         self.batch_physics = BatchPhysics(physics, batch_physics, self.xp, precision, ndim=grid.ndim)
         self.R = self.batch_physics.get("R")
         self.gamma_r = self.batch_physics.get("gamma_R")
@@ -128,8 +129,7 @@ class SingleReservoir(AbstractReservoir, ResultProvider):
         ----------
         state : tuple[array_like, ...]
             State tuple in model order; each field is (batch, component, *grid.shape).
-        cp.ndarray]] : object
-            Model parameter used by this operation; see its configuration for units."""
+        """
         self._check_state_shape(state, self.nR.shape)
         self.nR = self.xp.maximum(state[0], 0).astype(self.nR.dtype, copy=False)
 
@@ -171,16 +171,14 @@ class SingleReservoir(AbstractReservoir, ResultProvider):
         state : tuple[array_like, ...]
             State tuple in model order; each field is (batch, component, *grid.shape).
         rho : numpy.ndarray or cupy.ndarray
-            Optional condensate density |psi|^2 shaped like psi.
+            Optional precomputed density in reservoir component shape.
 
         Returns
         -------
         tuple[array_like, ...]
             State time derivatives in model order, in density/ps."""
-        self.batch_physics.check(psi, self.components)
-        self._check_state_shape(state, psi.shape)
+        abs_psi2 = self._checked_density(psi, Pxy, state, rho, self.nR.shape)
         nR = state[0]
-        abs_psi2 = rho if rho is not None else psi.real * psi.real + psi.imag * psi.imag
         dnR = Pxy - (self.gamma_r + self.R * abs_psi2) * nR
         if self.batch_physics.any_nonzero("reservoir_diffusion_R"):
             dnR = dnR + self.reservoir_diffusion_R * real_laplacian(
@@ -206,8 +204,7 @@ class SingleReservoir(AbstractReservoir, ResultProvider):
             Complex field shaped (batch, component, nx) or (batch, component, ny, nx).
         Pxy : numpy.ndarray or cupy.ndarray
             Pump rate field broadcastable to reservoir state shape.
-        cp.ndarray] : object
-            Model parameter used by this operation; see its configuration for units."""
+        """
         s0 = self.get_state()
         (k1,) = self.get_derivatives(psi, Pxy, s0)
         s_mid = (s0[0] + 0.5 * dt * k1,)
@@ -215,7 +212,7 @@ class SingleReservoir(AbstractReservoir, ResultProvider):
         self.set_state((s0[0] + dt * k2,))
 
     def get_reservoir_density(self) -> Union[np.ndarray, cp.ndarray]:
-        """Return the total reservoir density.
+        """Return the active reservoir density.
 
         Uses the configured model and grid state.
 
@@ -238,29 +235,27 @@ class SingleReservoir(AbstractReservoir, ResultProvider):
         if self.config.expose_results:
             nodes.append(
                 ResultNode(
-                    "N_R",
+                    "nR",
+                    units=f"µm^-{1 if self.dy is None else 2}",
                     compute_fn=lambda **ctx: self._public_density(self.nR),
                     reduce_dim_fn=lambda f: float(f.max()),
                     cmap="viridis",
-                    scaling=None,
                     clim=None,
                     expose=True,
                     save=True,
-                    cut=None,
                     is_field=True,
                 )
             )
             nodes.append(
                 ResultNode(
-                    "N_R_max",
+                    "nR_max",
+                    units=f"µm^-{1 if self.dy is None else 2}",
                     compute_fn=lambda **ctx: self.nR.max(),
                     reduce_dim_fn=lambda v: float(v),
                     cmap=None,
-                    scaling=None,
                     clim=None,
                     expose=True,
                     save=True,
-                    cut=None,
                     is_field=False,
                 )
             )
