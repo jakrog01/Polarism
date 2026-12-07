@@ -34,7 +34,8 @@ def _controller(method: str, size: int, precision: str, reservoir: str,
     cfg.compute_engine.use_gpu = True
     cfg.noise.seed = 42
     cfg.noise.stochastic = noise
-    controller = SimulationController(cfg, members=[{} for _ in range(batch)] if batch > 1 else None)
+    controller = SimulationController(cfg, members=[{"laser.P0": cfg.laser.P0} for _ in range(batch)]
+                                      if batch > 1 else None)
     controller.pump_field.lasers = controller.lasers
     return controller
 
@@ -55,7 +56,7 @@ def _time_run(method, size, precision, reservoir, steps, chunked, cp,
     args = _arguments(controller)
     dt = controller.cfg.solver.dt
     if chunked:
-        def chunks(first_step):
+        def chunks():
             done = 0
             while done < steps:
                 length = min(64, steps - done)
@@ -63,10 +64,10 @@ def _time_run(method, size, precision, reservoir, steps, chunked, cp,
                 done += length
 
 
-        chunks(0)
+        chunks()
         cp.cuda.Device().synchronize()
         start = time.perf_counter()
-        chunks(steps)
+        chunks()
     else:
         noise_applier = None if controller.solver.injects_noise else controller.model.noise
         for k in range(4):
@@ -129,7 +130,10 @@ def _copy_bandwidth(cp):
         copy()
     cp.cuda.Device().synchronize()
 
-    return 2 * source.nbytes * 16 / (time.perf_counter() - start) / 1e9
+    bandwidth = 2 * source.nbytes * 16 / (time.perf_counter() - start) / 1e9
+    del source, target
+    cp.get_default_memory_pool().free_all_blocks()
+    return bandwidth
 
 
 def main(argv: list[str] | None = None) -> int:

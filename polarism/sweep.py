@@ -4,6 +4,7 @@ from __future__ import annotations
 from itertools import product
 from dataclasses import asdict, replace
 from copy import copy, deepcopy
+from collections.abc import Iterable
 import json
 import math
 import os
@@ -41,6 +42,8 @@ def autotune_batch_size(limit, timer, *, max_steps=16384, initial_steps=8):
     int
         Measured best batch size, in members.
     """
+    if limit < 1:
+        raise ValueError("batch size limit must be at least 1")
     choices = [1]
     while choices[-1] * 2 <= limit:
         choices.append(choices[-1] * 2)
@@ -84,6 +87,20 @@ def _write_cache(path, cache):
             temporary.unlink(missing_ok=True)
 
 
+def _write_manifest(path, manifest):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".sweep_", suffix=".tmp",
+                                         delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(manifest, handle, indent=2, default=_json_value)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def _array_bytes(obj):
     seen = set()
     total = 0
@@ -95,10 +112,16 @@ def _array_bytes(obj):
     return total
 
 
+def _estimated_member_bytes(probe, measured, precision):
+    arrays = sum(_array_bytes(item) for item in (probe.solver, probe.state, probe.reservoir))
+    spatial = math.prod(probe.grid.shape) * (32 if precision == "double" else 16)
+    return 4 * (max(measured, arrays) + spatial)
+
+
 def _json_value(value):
     """Convert NumPy scalars while preserving the manifest's numeric values.
     """
-    if hasattr(value, "item"):
+    if hasattr(value, "item") and getattr(value, "size", 1) == 1:
         return value.item()
     raise TypeError(f"Sweep value {value!r} cannot be encoded as JSON")
 
@@ -109,7 +132,7 @@ def _config_signature(cfg):
     data = asdict(cfg)
     relevant = {name: data[name] for name in ("grid", "solver", "reservoir", "physics",
                                               "terms", "initial_condition", "laser", "potential", "drive",
-                                              "boundary_condition", "stop", "compute_engine")}
+                                              "boundary_condition", "stop", "compute_engine", "noise")}
     return json.loads(json.dumps(relevant, default=_json_value))
 
 
@@ -150,9 +173,9 @@ class Sweep:
 
         Raises
         ------
-    ValueError
-        Raised for an unknown override path, invalid mode, empty parameter
-        sequence, unequal zip lengths, or a view member outside the sweep.
+        ValueError
+            Raised for an unknown override path, invalid mode, empty parameter
+            sequence, unequal zip lengths, or a view member outside the sweep.
         """
         load_plugins()
         self._requested_cfg = cfg
@@ -161,15 +184,23 @@ class Sweep:
         if not isinstance(parameters, dict):
             raise ValueError("parameters must map dotted paths to sequences")
         keys = list(parameters)
+        if not keys:
+            raise ValueError("sweep parameters must contain at least one path")
         for key in keys:
             override_kind(key)
-        values = [list(parameters[key]) for key in keys]
+        values = []
+        for key in keys:
+            value = parameters[key]
+            if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+                raise ValueError(f"sweep parameter {key!r} must be a nonempty sequence, not a string or scalar")
+            values.append(list(value))
         if any(not values_for_key for values_for_key in values):
             raise ValueError("sweep parameter sequences must be nonempty")
         if mode == "zip" and len({len(value) for value in values}) > 1:
             raise ValueError("zip sweep parameter sequences must have equal lengths")
         rows = product(*values) if mode == "product" else zip(*values)
         self.cfg = cfg
+        self.run_directory = None
         self.mode = mode
         self.members = [dict(zip(keys, row)) for row in rows]
         if cfg.result.view_member >= len(self.members):
@@ -206,15 +237,7 @@ class Sweep:
         used_before = pool.used_bytes()
         probe = SimulationController(probe_cfg, members=[overrides[0]])
         measured = max(0, pool.used_bytes() - used_before)
-        getter = getattr(probe.solver, "bytes_per_member", None)
-        if callable(getter):
-            bytes_per_member = getter()
-        elif getter is not None:
-            bytes_per_member = getter
-        else:
-            bytes_per_member = max(measured, sum(_array_bytes(item) for item in
-                                   (probe.solver, probe.state, probe.reservoir)))
-            bytes_per_member += math.prod(probe.grid.shape) * (32 if cfg.solver.precision == "double" else 16)
+        bytes_per_member = _estimated_member_bytes(probe, measured, cfg.solver.precision)
         del probe
         limit = min(count, max(1, int(free * settings.memory_fraction // max(1, bytes_per_member))))
         if settings.max_batch is not None:
@@ -222,40 +245,40 @@ class Sweep:
         device = cp.cuda.runtime.getDeviceProperties(cp.cuda.runtime.getDevice())["name"]
         if isinstance(device, bytes):
             device = device.decode()
-        names = sorted(key for member in overrides for key in member
-                       if key.startswith("physics.") or key in {"noise.seed", "noise.initial",
-                       "noise.initial_amplitude", "noise.initial_k_cutoff_um", "noise.stochastic_strength"})
-        pump_kind = cfg.laser.laser_type if cfg.laser.mode == "single" else "multiple"
-        cache_key = json.dumps([device, cfg.solver.method, [cfg.grid.nx] if cfg.grid.ndim == 1 else [cfg.grid.ny, cfg.grid.nx],
-                                cfg.solver.precision, cfg.reservoir.reservoir_type,
-                                sorted(set(names)), pump_kind, cfg.noise.enabled,
-                                cfg.noise.stochastic])
+        names = sorted({key for member in overrides for key in member})
+        cache_key = json.dumps([device, _config_signature(cfg), names], sort_keys=True)
         cache_file = _cache_file()
         try:
             cache = json.loads(cache_file.read_text())
         except (OSError, ValueError):
             cache = {}
         cached = cache.get(cache_key)
-        if (isinstance(cached, dict) and cached.get("version") == 2
+        if (isinstance(cached, dict) and cached.get("version") == 3
                 and cached.get("limit", 0) >= limit):
             return min(limit, cached["choice"])
 
         max_steps = min(16384, max(1, round(cfg.solver.total_time / cfg.solver.dt)))
 
         def timer(size, steps):
-            controller = SimulationController(probe_cfg, members=overrides[:size])
-            solver = controller.solver
-            args = (controller.model, controller.state)
-            solver.advance(*args, steps)
-            cp.cuda.Stream.null.synchronize()
-            start = time.perf_counter()
-            solver.advance(*args, steps)
-            cp.cuda.Stream.null.synchronize()
-            return max(time.perf_counter() - start, 1e-12)
+            try:
+                controller = SimulationController(probe_cfg, members=overrides[:size])
+                solver = controller.solver
+                args = (controller.model, controller.state)
+                solver.advance(*args, steps)
+                cp.cuda.Stream.null.synchronize()
+                start = time.perf_counter()
+                solver.advance(*args, steps)
+                cp.cuda.Stream.null.synchronize()
+                return max(time.perf_counter() - start, 1e-12)
+            except cp.cuda.memory.OutOfMemoryError as exc:
+                cp.get_default_memory_pool().free_all_blocks()
+                if size == 1:
+                    raise RuntimeError("one GPU sweep member exceeds available device memory") from exc
+                return math.inf
 
         choice = autotune_batch_size(limit, timer, max_steps=max_steps)
         try:
-            cache[cache_key] = {"choice": choice, "limit": limit, "version": 2}
+            cache[cache_key] = {"choice": choice, "limit": limit, "version": 3}
             _write_cache(cache_file, cache)
         except OSError:
             pass
@@ -271,17 +294,17 @@ class Sweep:
 
         Returns
         -------
-    SweepResults or list[dict[str, object]] or None
-        Saved sweep reader when output is enabled. Otherwise one dict per
-        member contains final ``psi`` and ``reservoir`` arrays with spatial
-        shape ``(ny, nx)`` or ``(nx,)`` and optional component axes. Returns
-        None after a requested stop.
+        SweepResults or list[dict[str, object]] or None
+            Saved sweep reader when output is enabled. Otherwise one dict per
+            member contains final ``psi`` and ``reservoir`` CPU arrays with
+            spatial shape ``(ny, nx)`` or ``(nx,)`` and optional component
+            axes. Returns None after a requested stop.
 
         Raises
         ------
-    ValueError
-        Raised when output has no storage format, or when the requested
-        resume manifest differs in sweep parameters or simulation settings.
+        ValueError
+            Raised when output has no storage format, or when the requested
+            resume manifest differs in sweep parameters or simulation settings.
         """
         from polarism import __version__
 
@@ -344,7 +367,7 @@ class Sweep:
                             "config_signature": _config_signature(self.cfg),
                             "seed": self.cfg.noise.seed,
                             "member_seeds": member_seeds}
-                manifest_path.write_text(json.dumps(manifest, indent=2, default=_json_value))
+                _write_manifest(manifest_path, manifest)
 
         results = [None] * len(self.members)
         for batch_index, batch in enumerate(planned):
@@ -388,6 +411,6 @@ class Sweep:
                     member_psi = psi[position] if len(local) > 1 else psi
                     member_fields = tuple(field[position] if len(local) > 1 else field
                                           for field in fields)
-                    results[index] = {"psi": member_psi.copy(),
-                                      "reservoir": tuple(field.copy() for field in member_fields)}
+                    results[index] = {"psi": compute_engine.to_cpu(member_psi).copy(),
+                                      "reservoir": tuple(compute_engine.to_cpu(field).copy() for field in member_fields)}
         return load_results(run_dir) if output else results

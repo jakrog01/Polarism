@@ -16,6 +16,8 @@ class Registry(dict[str, T]):
         Component category used in diagnostics.
     """
 
+    _instances = []
+
     def __init__(self, kind: str) -> None:
         """Create an empty mapping with a category for diagnostics.
 
@@ -26,6 +28,7 @@ class Registry(dict[str, T]):
         """
         super().__init__()
         self.kind = kind
+        self._instances.append(self)
 
     def register(self, name: str, *, override: bool = False) -> Callable[[T], T]:
         """Return a decorator that registers an implementation.
@@ -74,8 +77,8 @@ class Registry(dict[str, T]):
 
         Parameters
         ----------
-    name : str
-        Key of the implementation to retrieve.
+        name : str
+            Key of the implementation to retrieve.
 
         Returns
         -------
@@ -84,8 +87,8 @@ class Registry(dict[str, T]):
 
         Raises
         ------
-    ValueError
-        Raised when the key is absent; the message lists available keys.
+        ValueError
+            Raised when the key is absent; the message lists available keys.
         """
         try:
             return self[name]

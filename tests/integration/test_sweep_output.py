@@ -255,7 +255,7 @@ def test_checkpoint_rejects_changed_member_pump(tmp_path):
     first = SimulationController(cfg, members=[{"laser.P0": 0.2}, {"laser.P0": 0.3}])
     first.run()
     second = SimulationController(cfg, members=[{"laser.P0": 0.2}, {"laser.P0": 0.4}])
-    with pytest.raises(ValueError, match="member physics, pump"):
+    with pytest.raises(ValueError, match=r"members\[1\]\.laser"):
         second.load_checkpoint(first.run_directory / "checkpoint.h5")
 
 
@@ -277,7 +277,7 @@ def test_multiple_laser_overrides_survive_checkpoint_and_sweep_resume(tmp_path):
     same = SimulationController(cfg, members=[{"lasers[0].P0": 0.4}, {"lasers[0].P0": 0.5}])
     same.load_checkpoint(checkpoint)
     changed = SimulationController(cfg, members=[{"lasers[0].P0": 0.4}, {"lasers[0].P0": 0.6}])
-    with pytest.raises(ValueError, match="member physics, pump"):
+    with pytest.raises(ValueError, match=r"members\[1\]\.laser"):
         changed.load_checkpoint(checkpoint)
     sweep = Sweep(cfg, {"lasers[0].P0": [0.4, 0.5]})
     with sweep.run() as result:
@@ -296,9 +296,9 @@ def test_view_visitors_select_member():
             self.values = values
 
     field = ResultNode("density", lambda **ctx: None, lambda value: value,
-                       "magma", None, None, True, True, None, is_field=True)
+                       "magma", None, True, True, is_field=True)
     scalar = ResultNode("norm", lambda **ctx: None, lambda value: value,
-                        None, None, None, True, True, None, is_field=False)
+                        None, None, True, True, is_field=False)
     values = np.arange(8).reshape(2, 2, 2)
     view = View()
     VisualizationVisitor(view, member=1).visit_all(
@@ -321,7 +321,7 @@ def test_batched_scalar_observable_stays_per_member(tmp_path, monkeypatch):
 
     def member_power(controller):
         return ResultNode("member_power", lambda **ctx: (compute_engine.xp.abs(ctx["state"].psi) ** 2).sum(axis=(-2, -1)),
-                          lambda value: value, None, None, None, False, True, None,
+                          lambda value: value, None, None, False, True,
                           is_field=False)
 
     monkeypatch.setitem(available_observables, "member-power", member_power)

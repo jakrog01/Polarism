@@ -5,6 +5,8 @@ import importlib
 import sys
 from pathlib import Path
 
+from polarism.registry import Registry
+
 PLUGIN_PACKAGE = "polarism_plugins"
 PLUGIN_API = 2
 
@@ -55,12 +57,27 @@ def load_plugins(root: str | Path | None = None) -> list[str]:
                     f"Plugin module {name!r} is already loaded from {origin}; "
                     f"cannot load the same module name from {path}."
                 )
-        module = importlib.import_module(name)
-        declared = getattr(module, "POLARISM_PLUGIN_API", None)
-        if declared is not None and declared != PLUGIN_API:
-            raise RuntimeError(
-                f"Plugin module {name!r} declares POLARISM_PLUGIN_API={declared}; "
-                f"this version requires {PLUGIN_API}."
-            )
+        registries = {id(registry): (registry, dict(registry)) for registry in Registry._instances}
+        modules_before = set(sys.modules)
+        try:
+            module = importlib.import_module(name)
+            declared = getattr(module, "POLARISM_PLUGIN_API", None)
+            if declared is not None and declared != PLUGIN_API:
+                raise RuntimeError(
+                    f"Plugin module {name!r} declares POLARISM_PLUGIN_API={declared}; "
+                    f"this version requires {PLUGIN_API}."
+                )
+        except Exception:
+            for registry, snapshot in registries.values():
+                registry.clear()
+                registry.update(snapshot)
+            for module_name in sorted(set(sys.modules) - modules_before, reverse=True):
+                if module_name == PLUGIN_PACKAGE or module_name.startswith(f"{PLUGIN_PACKAGE}."):
+                    parent_name, _, child_name = module_name.rpartition(".")
+                    parent = sys.modules.get(parent_name)
+                    if parent is not None and getattr(parent, child_name, None) is sys.modules[module_name]:
+                        delattr(parent, child_name)
+                    del sys.modules[module_name]
+            raise
         loaded.append(name)
     return loaded

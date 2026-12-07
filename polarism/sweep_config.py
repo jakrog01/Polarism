@@ -7,7 +7,7 @@ import re
 
 import yaml
 
-from polarism.config.simulation_parameters import LaserParameters
+from polarism.config.simulation_parameters import Config, LaserParameters
 from polarism.config.validation import validate_config
 from polarism.envelopes import available_envelopes
 from polarism.profiles import available_profiles
@@ -16,7 +16,7 @@ from polarism.solver.solver_compatibility import check_solver_compatibility
 
 _LASER_ENTRY = re.compile(r"lasers\[(\d+)\]\.(.+)\Z")
 _GROUP_SECTIONS = {"grid", "solver", "reservoir", "boundary_condition",
-                   "compute_engine", "result", "checkpoint", "stop", "sweep", "terms"}
+                   "compute_engine", "sweep", "terms"}
 
 
 def _mapping_with_type(mapping, value, name):
@@ -54,8 +54,10 @@ def override_kind(path):
         parts = path.split(".")
         section, field = parts[0], ".".join(parts[1:])
     if section == "lasers":
-        if field:
+        if match and field:
             return "group" if field == "laser_type" or field in {"profile.type", "envelope.type"} else "batch"
+    if section in {"result", "checkpoint", "stop"} and field:
+        raise ValueError(f"Sweep cannot override {path!r}; set {section} settings in the base config")
     if section == "physics":
         from polarism.config.simulation_parameters import PhysicsConstants
         if field in {item.name for item in fields(PhysicsConstants)}:
@@ -78,7 +80,9 @@ def override_kind(path):
             return "group" if field.endswith(".type") else "batch"
         if field in {item.name for item in fields(known)} or section == "laser" and field.startswith("extra.") and len(field) > 6:
             return "group" if field in {"laser_type", "potential_type", "enabled"} else "batch"
-    if section in _GROUP_SECTIONS and field:
+    if section == "terms" and len(field.split(".")) >= 2 and all(field.split(".")[:2]):
+        return "group"
+    if section in _GROUP_SECTIONS - {"terms"} and field in {item.name for item in fields(getattr(Config(), section))}:
         return "group"
     raise ValueError(f"Unknown sweep path {path!r}; use paths such as physics.g_C, laser.P0, laser.extra.name, potential.V1 or lasers[1].delay")
 
