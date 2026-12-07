@@ -143,3 +143,33 @@ def test_autotuned_limit_fits_and_runs(tmp_path, monkeypatch):
     assert peak_bytes(cfg, size) <= 0.05 * free * 1.1
     results = sweep.run()
     assert len(results) == 24
+
+
+@pytest.mark.parametrize("code,splits", [(2, True), (5, False)])
+def test_cufft_alloc_failure_splits_and_other_errors_propagate(tmp_path, monkeypatch, code, splits):
+    import polarism.sweep as sweep_module
+
+    cp.fft.fft(cp.ones(8))
+    from cupy.cuda import cufft
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    original_run = sweep_module.SimulationController.run
+
+    def fail_above_two(self):
+        if len(self._member_indices) > 2:
+            raise cufft.CuFFTError(code)
+        return original_run(self)
+
+    monkeypatch.setattr(sweep_module.SimulationController, "run", fail_above_two)
+    cfg = gpu_config("rk4-cuda", n=32)
+    cfg.sweep.batch_size = 4
+    cfg.checkpoint.every = cfg.solver.dt * 2
+    cfg.result.output_directory = str(tmp_path / "out")
+    sweep = Sweep(cfg, {"laser.P0": [0.2, 0.3, 0.4, 0.5, 0.6]})
+    if splits:
+        assert len(sweep.run()) == 5
+        manifest = json.loads((sweep.run_directory / "sweep.json").read_text())
+        assert manifest["batch_sizes"] == [2, 2, 1]
+    else:
+        with pytest.raises(cufft.CuFFTError):
+            sweep.run()

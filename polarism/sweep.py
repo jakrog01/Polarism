@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import time
 
@@ -120,6 +121,20 @@ def _probe_bytes(probe_cfg, members):
         del controller
         plan_cache.clear()
         pool.free_all_blocks()
+
+
+def _is_gpu_oom(exc):
+    """Return whether an exception reports exhausted GPU memory.
+
+    Covers CuPy pool allocation failures and cuFFT work-area allocation
+    failures (``CUFFT_ALLOC_FAILED``, result code 2).
+    """
+    import cupy as cp
+
+    if isinstance(exc, cp.cuda.memory.OutOfMemoryError):
+        return True
+    cufft = sys.modules.get("cupy.cuda.cufft")
+    return cufft is not None and isinstance(exc, cufft.CuFFTError) and exc.result == 2
 
 
 def _manifest_layout(planned, count):
@@ -270,14 +285,18 @@ class Sweep:
             return limit
         try:
             b1 = _probe_bytes(probe_cfg, overrides[:1])
-        except cp.cuda.memory.OutOfMemoryError as exc:
+        except Exception as exc:
+            if not _is_gpu_oom(exc):
+                raise
             raise RuntimeError("one GPU sweep member exceeds available device memory") from exc
         if count == 1:
             limit = 1
         else:
             try:
                 b2 = _probe_bytes(probe_cfg, overrides[:2])
-            except cp.cuda.memory.OutOfMemoryError:
+            except Exception as exc:
+                if not _is_gpu_oom(exc):
+                    raise
                 limit = 1
             else:
                 per_member = max(b2 - b1, 1)
@@ -304,7 +323,10 @@ class Sweep:
                 solver.advance(*args, steps)
                 cp.cuda.Stream.null.synchronize()
                 return max(time.perf_counter() - start, 1e-12)
-            except cp.cuda.memory.OutOfMemoryError as exc:
+            except Exception as exc:
+                if not _is_gpu_oom(exc):
+                    raise
+                cp.fft.config.get_plan_cache().clear()
                 cp.get_default_memory_pool().free_all_blocks()
                 if size == 1:
                     raise RuntimeError("one GPU sweep member exceeds available device memory") from exc
@@ -464,7 +486,9 @@ class Sweep:
                     controller = SimulationController(cfg, members=local, output_dir=batch_dir if output else None,
                                                       member_indices=indices)
                     controller.run()
-                except cp.cuda.memory.OutOfMemoryError as exc:
+                except Exception as exc:
+                    if not _is_gpu_oom(exc):
+                        raise
                     del controller
                     cp.fft.config.get_plan_cache().clear()
                     cp.get_default_memory_pool().free_all_blocks()
