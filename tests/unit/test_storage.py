@@ -16,8 +16,8 @@ TOL_MACHINE_F64 = 1e-12
 
 def _nodes():
     return [
-        ResultNode("psi2", lambda **ctx: None, lambda x: x, "magma", None, None, True, True, None, True),
-        ResultNode("N", lambda **ctx: None, lambda x: x, None, None, None, True, True, None, False),
+        ResultNode("psi2", lambda **ctx: None, lambda x: x, "magma", None, True, True, True),
+        ResultNode("N", lambda **ctx: None, lambda x: x, None, None, True, True, False),
     ]
 
 
@@ -35,7 +35,7 @@ def test_batch_format_layouts(tmp_path) -> None:
         assert np.allclose(f["time"][:], [0.0, 0.1], rtol=TOL_MACHINE_F64)
     npy = NPYStorage(tmp_path / "npy", 2, None, None, None, StorageContext()); _frames(npy)
     with np.load(tmp_path / "npy" / "batch_000000.npz") as data:
-        assert {"time", "field_psi2", "scalar_N", "group_group_label"} <= set(data.files)
+        assert {"time", "field_psi2", "scalar_N", "group_5_group_label"} <= set(data.files)
     js = JSONStorage(tmp_path / "json", 2, None, None, None, StorageContext()); _frames(js)
     assert set(json.loads((tmp_path / "json" / "batch_000000.json").read_text())) == {"time", "fields", "scalars", "scalar_groups"}
 

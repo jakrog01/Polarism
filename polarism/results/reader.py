@@ -1,4 +1,4 @@
-"""Read saved HDF5 and NumPy simulation results."""
+"""Read saved HDF5, NumPy, and JSON simulation results."""
 from __future__ import annotations
 
 import json
@@ -45,14 +45,14 @@ class Results:
         Named scalar traces or lazy datasets, indexed by frame.
     scalar_groups : mapping
         Named groups of labeled scalar traces.
-    static : mapping or bool
-        Time-independent arrays, or the static-dataset flag.
+    static : mapping
+        Time-independent arrays keyed by result name.
     config : mapping
         Serialized simulation configuration for this result.
     x : ndarray or None
         X-grid coordinates in µm, shape (nx,).
-    y : float or ndarray or None
-        Selected y-cut in µm, or y-grid coordinates for loaded results.
+    y : ndarray or None
+        Y-grid coordinates in µm for two-dimensional runs.
     attrs : mapping
         Storage metadata such as format version and grid dimensionality.
     accumulated : mapping
@@ -74,8 +74,8 @@ class Results:
             scalar values or saved scalar arrays keyed by name.
         scalar_groups : mapping
             groups of labeled scalar values or arrays.
-        static : bool
-            whether the dataset lacks a time axis; default False.
+        static : mapping
+            Time-independent arrays keyed by result name.
         config : mapping
             serialized simulation configuration.
         x : array or None
@@ -178,16 +178,37 @@ class _ScalarComponentDataset:
     def __array__(self, dtype=None, copy=None):
         return np.asarray(self[:], dtype=dtype)
 
+    def __len__(self):
+        return self.shape[0]
+
+    @property
+    def size(self):
+        return int(np.prod(self.shape))
+
+
+def _expand_key(key, ndim):
+    if not isinstance(key, tuple):
+        key = (key,)
+    parts = list(key)
+    ellipses = [index for index, part in enumerate(parts) if part is Ellipsis]
+    if len(ellipses) > 1:
+        raise IndexError("an index can only have a single ellipsis")
+    if ellipses:
+        index = ellipses[0]
+        parts[index:index + 1] = [slice(None)] * (ndim - len(parts) + 1)
+    if len(parts) > ndim:
+        raise IndexError("too many indices for result dataset")
+    return tuple(parts + [slice(None)] * (ndim - len(parts)))
+
 
 class _MemberDataset:
     """Read one member's frames from its batch dataset."""
 
-    def __init__(self, dataset, position, static=False, spatial_ndim=2):
+    def __init__(self, dataset, position, static=False, dims=()):
         self.dataset = dataset
         self.position = position
         self.static = static
-        self._static_member = static and ("member" in getattr(dataset, "attrs", {}).get("dims", ())
-                                          or not hasattr(dataset, "attrs") and dataset.ndim == spatial_ndim + 1)
+        self._static_member = static and "member" in dims
         self.shape = dataset.shape[1:] if self._static_member else (
             dataset.shape if static else (dataset.shape[0], *dataset.shape[2:])
         )
@@ -196,11 +217,20 @@ class _MemberDataset:
 
     def __getitem__(self, key):
         if self.static:
-            return self.dataset[self.position][key] if self._static_member else self.dataset[key]
-        return self.dataset[key, self.position]
+            key = _expand_key(key, len(self.shape))
+            return self.dataset[(self.position, *key)] if self._static_member else self.dataset[key]
+        key = _expand_key(key, len(self.shape))
+        return self.dataset[(key[0], self.position, *key[1:])]
 
     def __array__(self, dtype=None, copy=None):
         return np.asarray(self[:], dtype=dtype)
+
+    def __len__(self):
+        return self.shape[0]
+
+    @property
+    def size(self):
+        return int(np.prod(self.shape))
 
 
 class _SweepDataset:
@@ -218,8 +248,7 @@ class _SweepDataset:
         self.attrs = getattr(first, "attrs", {})
 
     def __getitem__(self, key):
-        if not isinstance(key, tuple):
-            key = (key,)
+        key = _expand_key(key, len(self.shape))
         frame = key[0]
         member_key = key[1] if len(key) > 1 else slice(None)
         spatial = key[2:]
@@ -230,10 +259,22 @@ class _SweepDataset:
         values = [self.datasets[batch][(frame, local, *spatial)]
                   for batch, local in (self.locations[int(i)] for i in positions)]
         axis = 0 if isinstance(frame, (int, np.integer)) else 1
+        if not values:
+            sample = np.asarray(self.datasets[0][(frame, 0, *spatial)])
+            shape = list(sample.shape)
+            shape.insert(axis, 0)
+            return np.empty(shape, dtype=self.dtype)
         return np.stack(values, axis=axis)
 
     def __array__(self, dtype=None, copy=None):
         return np.asarray(self[:], dtype=dtype)
+
+    def __len__(self):
+        return self.shape[0]
+
+    @property
+    def size(self):
+        return int(np.prod(self.shape))
 
 
 class _SweepMapping(Mapping):
@@ -278,15 +319,20 @@ class SweepResults:
 
         Parameters
         ----------
-        path : Path
-            str or pathlib.Path; result directory, HDF5 file, or sweep directory."""
+        path : pathlib.Path
+            Sweep directory containing ``sweep.json``."""
         self.path = path
         self.manifest = json.loads((path / "sweep.json").read_text())
         self.parameters = self.manifest["parameters"]
         self.parameter_table = {key: np.asarray([row[key] for row in self.parameters])
                                 for key in self.manifest["parameter_keys"]}
-        self._results = [load_results(path / f"batch_{i:03d}")
-                         for i in range(len(self.manifest["batches"]))]
+        self._results = []
+        try:
+            for i in range(len(self.manifest["batches"])):
+                self._results.append(load_results(path / f"batch_{i:03d}"))
+        except BaseException:
+            self.close()
+            raise
         self._locations = [(entry["batch"], entry["position"])
                            for entry in self.manifest["members"]]
         self.fields = _SweepMapping(self._results, self._locations, "fields")
@@ -315,26 +361,29 @@ class SweepResults:
         config = deepcopy(result.config)
         for path, value in self.parameters[index].items():
             if path.startswith("lasers["):
+                entry, field = path.split("].", 1)
+                config["laser"].setdefault("entry_overrides", {}).setdefault(str(int(entry[7:])), {})[field] = value
                 continue
             parts = path.split(".")
             target = config
             for part in parts[:-1]:
                 target = target[part]
             target[parts[-1]] = value
-        select = lambda mapping, static=False: {
-            name: _MemberDataset(value, position, static=static,
-                                 spatial_ndim=int(result.attrs.get("ndim", 2)))
-            for name, value in mapping.items()
-        }
+        def select(mapping, section, static=False):
+            return {
+                name: _MemberDataset(value, position, static=static,
+                                     dims=getattr(value, "attrs", {}).get("dims", result.attrs.get("datasets", {}).get(f"{section}/{name}", {}).get("dims", ())))
+                for name, value in mapping.items()
+            }
         accumulated = {
             name: (_MemberDataset(value, position, static=True,
-                                  spatial_ndim=int(result.attrs.get("ndim", 2)))
+                                  dims=result.accumulated_meta[name]["dims"])
                    if "member" in result.accumulated_meta[name]["dims"] else value)
             for name, value in result.accumulated.items()
         }
-        return Results(result.time, select(result.fields), select(result.scalars),
-                       {name: select(group) for name, group in result.scalar_groups.items()},
-                       select(result.static, static=True), config, result.x, result.y,
+        return Results(result.time, select(result.fields, "fields"), select(result.scalars, "scalars"),
+                       {name: select(group, f"scalar_groups/{name}") for name, group in result.scalar_groups.items()},
+                       select(result.static, "static", static=True), config, result.x, result.y,
                        {**result.attrs, "member_index": index,
                         **({"stop_time": float(result.attrs["stop_time"][position])}
                            if "stop_time" in result.attrs else {}),
@@ -343,6 +392,8 @@ class SweepResults:
 
     def mean(self, name: str, members=None):
         """Return the sample-weighted mean of a linear accumulated result.
+
+        Spectra require identical energy coordinates for every selected member.
 
         Parameters
         ----------
@@ -365,8 +416,19 @@ class SweepResults:
         selected = range(len(self)) if members is None else members
         numerator = None
         total = 0
+        reference_energy = None
         for index in selected:
             result = self.member(index)
+            if name in ("spectrum_k", "spectrum_x"):
+                energy_name = f"{name}_energy"
+                try:
+                    energy = np.asarray(result.accumulated[energy_name])
+                except KeyError as exc:
+                    raise ValueError(f"{name!r} requires saved {energy_name!r} coordinates for averaging") from exc
+                if reference_energy is None:
+                    reference_energy = energy
+                elif not np.array_equal(energy, reference_energy):
+                    raise ValueError(f"{name!r} cannot be averaged: selected members have different energy axes")
             count = int(result.accumulated_meta[name]["samples"])
             value = np.asarray(result.accumulated[name])
             numerator = value * count if numerator is None else numerator + value * count
@@ -417,29 +479,57 @@ def _load_hdf5(path: Path) -> Results:
         raise
 
 
+def _empty_records(metadata):
+    grid = metadata.get("config", {}).get("grid", {})
+    lengths = {"time": 0, "member": metadata.get("members", 0),
+               "component": 2 if metadata.get("config", {}).get("physics", {}).get("spin") == "spinor" else 1,
+               "stokes": 4, "x": grid.get("nx", 0), "y": grid.get("ny", 0)}
+    lengths["kx"] = lengths["x"]
+    lengths["ky"] = lengths["y"]
+    sections = {"fields": {}, "scalars": {}, "scalar_groups": {}}
+    for path, attributes in metadata.get("datasets", {}).items():
+        section, separator, name = path.partition("/")
+        if not separator or section not in sections:
+            continue
+        shape = tuple(lengths.get(axis, 0) for axis in attributes.get("dims", ()))
+        value = np.empty(shape, dtype=complex if name == "psi" else float)
+        if section == "scalar_groups":
+            group, _, label = name.partition("/")
+            sections[section].setdefault(group, {})[label] = value
+        else:
+            sections[section][name] = value
+    return sections
+
+
 def _load_npy(path: Path) -> Results:
     metadata_path = path / "metadata.json"
-    metadata = json.loads(metadata_path.read_text()) if metadata_path.exists() else {}
+    if not metadata_path.exists():
+        raise FileNotFoundError(f"Missing result metadata: {metadata_path}")
+    metadata = json.loads(metadata_path.read_text())
     version = metadata.get("format_version")
     if version != 3:
         raise ValueError(f"results format v{version} is not supported by this Polarism version; supported: 3")
     batches = sorted(path.glob("batch_*.npz"))
-    if not batches:
-        raise FileNotFoundError(f"No NumPy result batches in {path}")
     arrays = {}
     for batch in batches:
         with np.load(batch) as data:
             for name in data.files:
                 arrays.setdefault(name, []).append(data[name])
     combined = {name: np.concatenate(parts, axis=0) for name, parts in arrays.items()}
+    combined.setdefault("time", np.empty(0))
     fields = {key[6:]: value for key, value in combined.items() if key.startswith("field_")}
     scalars = {key[7:]: value for key, value in combined.items() if key.startswith("scalar_")}
     scalar_groups = {}
     for key, value in combined.items():
         if key.startswith("group_"):
-            group, label = key[6:].rsplit("_", 1)
+            length, _, encoded = key[6:].partition("_")
+            group_length = int(length)
+            group, label = encoded[:group_length], encoded[group_length + 1:]
             scalar_groups.setdefault(group, {})[label] = value
     static = {file.stem[7:]: np.load(file) for file in path.glob("static_*.npy")}
+    if not batches:
+        empty = _empty_records(metadata)
+        fields, scalars, scalar_groups = empty["fields"], empty["scalars"], empty["scalar_groups"]
     x_path, y_path = path / "grid_x.npy", path / "grid_y.npy"
     accumulated_meta = metadata.get("accumulated", {})
     accumulated = {name: np.load(path / f"accumulated_{name}.npy", mmap_mode="r")
@@ -453,10 +543,10 @@ def _load_npy(path: Path) -> Results:
 
 def _load_json(path: Path) -> Results:
     batches = sorted(path.glob("batch_*.json"))
-    if not batches:
-        raise FileNotFoundError(f"No JSON result batches in {path}")
     metadata_path = path / "metadata.json"
-    metadata = json.loads(metadata_path.read_text()) if metadata_path.exists() else {}
+    if not metadata_path.exists():
+        raise FileNotFoundError(f"Missing result metadata: {metadata_path}")
+    metadata = json.loads(metadata_path.read_text())
     version = metadata.get("format_version")
     if version != 3:
         raise ValueError(f"results format v{version} is not supported by this Polarism version; supported: 3")
@@ -470,20 +560,25 @@ def _load_json(path: Path) -> Results:
         return np.asarray(value)
 
     def combine(section):
-        return {name: np.concatenate([decode(batch[section][name]) for batch in data
-                                      if batch["time"]])
-                for name in data[0][section]}
+        return {name: (np.concatenate([decode(batch[section][name]) for batch in data
+                                       if batch["time"]]) if any(batch["time"] for batch in data)
+                       else np.empty(0))
+                for name in data[0][section]} if data else {}
 
     fields = combine("fields")
     scalars = combine("scalars")
-    groups = {name: {label: np.concatenate([decode(batch["scalar_groups"][name][label])
-                                        for batch in data if batch["time"]]) for label in labels}
-              for name, labels in data[0]["scalar_groups"].items()}
-    static = {name: decode(value) for name, value in data[0].get("static", {}).items()}
+    groups = {name: {label: (np.concatenate([decode(batch["scalar_groups"][name][label])
+                                         for batch in data if batch["time"]]) if any(batch["time"] for batch in data)
+                                 else np.empty(0)) for label in labels}
+              for name, labels in data[0]["scalar_groups"].items()} if data else {}
+    static = {name: decode(value) for name, value in data[0].get("static", {}).items()} if data else {}
+    if not any(batch["time"] for batch in data):
+        empty = _empty_records(metadata)
+        fields, scalars, groups = empty["fields"], empty["scalars"], empty["scalar_groups"]
     x_path, y_path = path / "grid_x.json", path / "grid_y.json"
     accumulated_meta = metadata.get("accumulated", {})
     accumulated = {name: decode(value["value"]) for name, value in accumulated_meta.items()}
-    return Results(np.concatenate([np.asarray(batch["time"]) for batch in data]),
+    return Results(np.concatenate([np.asarray(batch["time"]) for batch in data]) if data else np.empty(0),
                    fields, scalars, groups, static, metadata.get("config", {}),
                    np.asarray(json.loads(x_path.read_text())) if x_path.exists() else None,
                    np.asarray(json.loads(y_path.read_text())) if y_path.exists() else None,
@@ -502,7 +597,7 @@ def load_results(path: str | Path) -> Results | SweepResults:
     Returns
     -------
     Results or SweepResults
-        lazy view of a run or sweep.
+        Saved run or sweep data; HDF5 datasets are read lazily.
 
     Raises
     ------
@@ -521,6 +616,15 @@ def load_results(path: str | Path) -> Results | SweepResults:
         return SweepResults(path)
     if (path / "results.h5").exists():
         return _load_hdf5(path / "results.h5")
-    if not list(path.glob("batch_*.npz")):
+    if list(path.glob("batch_*.npz")):
+        return _load_npy(path)
+    if list(path.glob("batch_*.json")):
         return _load_json(path)
-    return _load_npy(path)
+    metadata_path = path / "metadata.json"
+    if metadata_path.exists():
+        metadata = json.loads(metadata_path.read_text())
+        if metadata.get("storage_format") == "json":
+            return _load_json(path)
+        if metadata.get("storage_format") == "npy":
+            return _load_npy(path)
+    raise FileNotFoundError(f"No results found in {path}")

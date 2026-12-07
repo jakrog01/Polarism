@@ -21,7 +21,7 @@ from polarism.results.visitors.visualization_visitor import VisualizationVisitor
 
 
 def _node(name, *, static=False, field=True):
-    return ResultNode(name, lambda **ctx: None, lambda x: x, None, None, None, False, True, None, field, static)
+    return ResultNode(name, lambda **ctx: None, lambda x: x, None, None, False, True, field, static)
 
 
 def _config(tmp_path, **options):
@@ -185,7 +185,7 @@ def test_visualization_receives_python_floats_for_backend_scalars():
             self.kwargs = kwargs
 
     recorder = Recorder()
-    node = ResultNode("N", lambda **ctx: np.float32(2.0), lambda v: v, None, None, None, True, True, None, False)
+    node = ResultNode("N", lambda **ctx: np.float32(2.0), lambda v: v, None, None, True, True, False)
     VisualizationVisitor(recorder).visit_all(
         [node], t=0.0, cached={"N": (np.array(2.0), np.array(2.0))},
         scalar_groups={"P": {"L0": np.array(3.0)}},

@@ -61,7 +61,7 @@ def main() -> None:
 
     n_k = accumulated["momentum_distribution"].value
     g1 = np.abs(accumulated["g1"].value)
-    x = np.fft.fftshift(np.fft.fftfreq(cfg.grid.nx, 1 / cfg.grid.lx))
+    lag_x = np.fft.fftshift(np.fft.fftfreq(cfg.grid.nx, 1 / cfg.grid.lx))
 
     figure, (left, middle, right) = plt.subplots(1, 3, figsize=(14, 4.2))
     left.pcolormesh(kx, energy, np.log10(spectrum + spectrum.max() * 1e-6), shading="auto")
@@ -74,7 +74,7 @@ def main() -> None:
     middle.semilogy(kx, n_k[cfg.grid.ny // 2])
     middle.set(xlim=(-3, 3), xlabel="kx (µm⁻¹)", ylabel="n(k) (particles/mode)",
                title="Momentum distribution, ky = 0")
-    right.plot(x, g1[cfg.grid.ny // 2])
+    right.plot(lag_x, g1[cfg.grid.ny // 2])
     right.set(xlabel="Δx (µm)", ylabel="|g1(Δx)|", ylim=(0, 1.05), title="First-order coherence")
     figure.tight_layout()
     figure.savefig("spectra_and_correlations.png", dpi=150)

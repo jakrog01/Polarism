@@ -29,7 +29,7 @@ class Visitor(ResultVisitor):
 
 
 def _node(counter, reduce):
-    return ResultNode("X", lambda **ctx: counter.__setitem__("n", counter["n"] + 1) or np.ones((2, 2)), reduce, None, None, None, True, True, None, True)
+    return ResultNode("X", lambda **ctx: counter.__setitem__("n", counter["n"] + 1) or np.ones((2, 2)), reduce, None, None, True, True, True)
 
 
 def test_results_manager_cache_and_optional_error_handling() -> None:

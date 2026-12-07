@@ -27,8 +27,8 @@ def failing_node() -> ResultNode:
     def fail(**context):
         raise RuntimeError("observable failed")
 
-    return ResultNode("broken", fail, lambda value: value, None, None, None,
-                      True, True, None, False)
+    return ResultNode("broken", fail, lambda value: value, None, None,
+                      True, True, False)
 
 
 def test_optional_only_observable_failure_disables_visitor() -> None:

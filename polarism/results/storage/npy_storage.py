@@ -7,8 +7,9 @@ from dataclasses import asdict, is_dataclass
 
 import numpy as np
 
-from polarism.results.storage.base_storage import BaseStorage, StorageContext
+from polarism.results.storage.base_storage import BaseStorage, StorageContext, json_ready
 from polarism.results.storage.storage_registry import register_storage
+from polarism.results.storage.resume import _replace_npz
 
 
 @register_storage("npy")
@@ -44,13 +45,13 @@ class NPYStorage(BaseStorage):
             One-dimensional x grid coordinates in µm, or None.
         y : array_like or None
             One-dimensional y grid coordinates in µm for 2D grids, or None.
-    context : StorageContext
-        Member indices and seeds, plus resume state and restored time in ps.
+        context : StorageContext
+            Member indices and seeds, plus resume state and restored time in ps.
 
     Raises
     ------
-    ValueError
-        Raised when resumed output declares a format version other than 3.
+        ValueError
+            Raised when resumed output declares a format version other than 3.
         """
         super().__init__(output_dir, batch_size)
         self.ndim = config.grid.ndim if config is not None else (2 if y is not None else 1)
@@ -59,8 +60,9 @@ class NPYStorage(BaseStorage):
         self.batch_number = 0
         self._resume = context.resume
         metadata_path = self.output_dir / "metadata.json"
-        if self._resume and metadata_path.exists():
-            found = json.loads(metadata_path.read_text()).get("format_version")
+        self._previous_metadata = json.loads(metadata_path.read_text()) if self._resume and metadata_path.exists() else None
+        if self._previous_metadata is not None:
+            found = self._previous_metadata.get("format_version")
             if found != 3:
                 raise ValueError(f"results format v{found} is not supported by this Polarism version; supported: 3")
         self.members = context.members
@@ -70,14 +72,15 @@ class NPYStorage(BaseStorage):
         from polarism import __version__
         self.metadata = {
             "format_version": 3,
+            "storage_format": "npy",
             "ndim": self.ndim,
             "polarism_version": __version__,
             "datasets": {"time": {"label": "time", "units": "ps", "dims": ["time"]}},
-            "config": asdict(config) if is_dataclass(config) else config or {},
+            "config": json_ready(asdict(config) if is_dataclass(config) else config or {}),
         }
         if self.members is not None:
             self.metadata["members"] = self.members
-            self.metadata["member_seeds"] = context.member_seeds
+            self.metadata["member_seeds"] = json_ready(context.member_seeds)
             self.metadata["datasets"]["member_index"] = {"dims": ["member"], "units": ""}
             member_path = self.output_dir / "member_index.npy"
             if not self._resume or not member_path.exists():
@@ -110,11 +113,11 @@ class NPYStorage(BaseStorage):
 
         for group_name, group_dict in self.scalar_group_buffers.items():
             for label, value_list in group_dict.items():
-                key = f"group_{group_name}_{label}"
+                key = f"group_{len(group_name)}_{group_name}_{label}"
                 arrays[key] = np.array(value_list)
 
         batch_path = self.output_dir / f"batch_{self.batch_number:06d}.npz"
-        (np.savez_compressed if self.compress else np.savez)(batch_path, **arrays)
+        _replace_npz(batch_path, arrays, self.compress)
 
         self.batch_number += 1
         for name in self.field_buffers:
@@ -123,7 +126,8 @@ class NPYStorage(BaseStorage):
             self.metadata["datasets"][f"scalars/{name}"] = self.dataset_metadata(name)
         for group, values in self.scalar_group_buffers.items():
             for label in values:
-                self.metadata["datasets"][f"scalar_groups/{group}/{label}"] = self.dataset_metadata(label)
+                self.metadata["datasets"][f"scalar_groups/{group}/{label}"] = {
+                    "label": label, "dims": self.dataset_metadata(label)["dims"], "units": ""}
         if self.batch_number == 1:
             (self.output_dir / "metadata.json").write_text(json.dumps(self.metadata, sort_keys=True))
         self.total_saved += len(self.time_buffer)
@@ -134,17 +138,17 @@ class NPYStorage(BaseStorage):
 
         Parameters
         ----------
-    name : str
-        Saved result-node name.
-    field : numpy.ndarray
-        Spatial values with shape ``(ny, nx)`` or ``(nx,)``, optionally
-        prefixed by member or component axes; units follow the result node.
+        name : str
+            Saved result-node name.
+        field : numpy.ndarray
+            Spatial values with shape ``(ny, nx)`` or ``(nx,)``, optionally
+            prefixed by member or component axes; units follow the result node.
         """
         path = self.output_dir / f"static_{name}.npy"
         if not self._resume or not path.exists():
             np.save(path, field)
         metadata = self.dataset_metadata(name, static=True, field=True)
-        if self.members is not None and field.ndim == self.ndim:
+        if self.members is not None and field.ndim == len(metadata["dims"]) - 1:
             metadata["dims"].remove("member")
         self.metadata["datasets"][f"static/{name}"] = metadata
 
@@ -154,14 +158,14 @@ class NPYStorage(BaseStorage):
         if self.batch_count > 0:
             self.dump_batch()
         path = self.output_dir / "metadata.json"
-        if path.exists() and self.batch_number > 0:
-            previous = json.loads(path.read_text())
-            previous["datasets"].update(self.metadata["datasets"])
-            if "stop_time" in self.metadata:
-                previous["stop_time"] = self.metadata["stop_time"]
-            if "accumulated" in self.metadata:
-                previous["accumulated"] = self.metadata["accumulated"]
-            self.metadata = previous
+        if self._previous_metadata is not None:
+            previous = self._previous_metadata
+            merged = {**previous, **self.metadata,
+                      "datasets": {**previous.get("datasets", {}), **self.metadata["datasets"]}}
+            if "accumulated" in previous or "accumulated" in self.metadata:
+                merged["accumulated"] = {**previous.get("accumulated", {}),
+                                         **self.metadata.get("accumulated", {})}
+            self.metadata = merged
         path.write_text(json.dumps(self.metadata, sort_keys=True))
 
     def set_stop_times(self, stop_times) -> None:

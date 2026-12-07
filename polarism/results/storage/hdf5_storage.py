@@ -9,7 +9,7 @@ from typing import Any
 import h5py
 import numpy as np
 
-from polarism.results.storage.base_storage import BaseStorage, StorageContext
+from polarism.results.storage.base_storage import BaseStorage, StorageContext, json_ready
 from polarism.results.storage.storage_registry import register_storage
 
 
@@ -57,25 +57,27 @@ class HDF5Storage(BaseStorage):
             One-dimensional x grid coordinates in µm, or None.
         y : array_like or None
             One-dimensional y grid coordinates in µm for 2D grids, or None.
-    context : StorageContext
-        Member indices and seeds, plus resume state and restored time in ps.
+        context : StorageContext
+            Member indices and seeds, plus resume state and restored time in ps.
 
     Raises
     ------
-    ValueError
-        Raised when resumed output declares a format version other than 3.
+        ValueError
+            Raised when resumed output declares a format version other than 3.
         """
         super().__init__(output_dir, batch_size)
         self.ndim = config.grid.ndim if config is not None else (2 if y is not None else 1)
         self.components = 2 if config is not None and config.physics.spin == "spinor" else 1
         self.reservoir_components = (config.reservoir.components or self.components) if config is not None else 1
         self.h5_path = self.output_dir / "results.h5"
+        if context.resume and self.h5_path.exists():
+            with h5py.File(self.h5_path, "r") as existing:
+                found = existing.attrs.get("format_version")
+                if found is not None and found != 3:
+                    raise ValueError(f"results format v{found} is not supported by this Polarism version; supported: 3")
         self.h5_file = h5py.File(self.h5_path, "a" if context.resume else "w")
         self.h5_datasets = {}
         from polarism import __version__
-        if context.resume and "format_version" in self.h5_file.attrs and self.h5_file.attrs["format_version"] != 3:
-            found = self.h5_file.attrs["format_version"]
-            raise ValueError(f"results format v{found} is not supported by this Polarism version; supported: 3")
         self.h5_file.attrs["format_version"] = 3
         self.h5_file.attrs["ndim"] = self.ndim
         self.h5_file.attrs["grid_type"] = config.grid.grid_type if config is not None else ""
@@ -101,7 +103,7 @@ class HDF5Storage(BaseStorage):
         if config is not None:
             config_group = self.h5_file.require_group("config")
             config_group.attrs["json"] = json.dumps(
-                asdict(config) if is_dataclass(config) else config,
+                json_ready(asdict(config) if is_dataclass(config) else config),
                 sort_keys=True,
             )
             member_seeds = context.member_seeds
@@ -178,6 +180,9 @@ class HDF5Storage(BaseStorage):
             leaf = name.split("/")[-1]
             if name == "time":
                 metadata = {"label": "time", "units": "ps", "dims": ["time"]}
+            elif name.startswith("scalar_groups/"):
+                metadata = {"label": leaf, "units": "",
+                            "dims": ["time", "member"] if self.members is not None else ["time"]}
             else:
                 metadata = self.dataset_metadata(leaf, field=not is_scalar)
                 if not is_scalar and leaf != "stokes" and "component" not in metadata["dims"]:
@@ -196,11 +201,11 @@ class HDF5Storage(BaseStorage):
 
         Parameters
         ----------
-    name : str
-        Saved result-node name.
-    field : numpy.ndarray
-        Spatial values with shape ``(ny, nx)`` or ``(nx,)``, optionally
-        prefixed by member or component axes; units follow the result node.
+        name : str
+            Saved result-node name.
+        field : numpy.ndarray
+            Spatial values with shape ``(ny, nx)`` or ``(nx,)``, optionally
+            prefixed by member or component axes; units follow the result node.
         """
         compression = None if self.compression == "none" else self.compression
         options = self.compression_level if compression == "gzip" else None
@@ -211,7 +216,7 @@ class HDF5Storage(BaseStorage):
             compression_opts=options, shuffle=compression is not None,
         )
         metadata = self.dataset_metadata(name, static=True, field=True)
-        if self.members is not None and field.ndim == self.ndim:
+        if self.members is not None and field.ndim == len(metadata["dims"]) - 1:
             metadata["dims"].remove("member")
         dataset.attrs.update(metadata)
 

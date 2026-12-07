@@ -1,18 +1,8 @@
-"""Online GPU-side animation visitor for polarism simulations.
+"""Online animation visitor for polarism simulations.
 
-Two usage modes
----------------
-**ResultVisitor mode** (via ResultsManager)
-    Attach to a :class:`~polarism.results.results_manager.ResultsManager`.
-    ``panel_specs[i].source`` must match the name of a registered
-    :class:`~polarism.results.result_node.ResultNode`.  ``transform`` should
-    be ``None`` because node ``compute_fn`` already applies the transform.
-    ``data_location = "device"`` causes the manager to deliver backend-native
-    arrays.
-
-**Direct mode** (external batch pipelines)
-    Call :meth:`record_frame` with a raw-fields dict.  ``panel_specs[i].source``
-    is the key in that dict and ``transform`` is applied by this visitor.
+Attach to a :class:`~polarism.results.results_manager.ResultsManager`.
+Panel sources name registered result nodes; the manager delivers backend-native
+arrays to the visitor.
 
 Colour-range sampling
 ---------------------
@@ -32,7 +22,6 @@ from typing import Any
 
 from polarism.compute_engine import compute_engine
 from polarism.results.rendering.gpu_movie import (
-    apply_transform,
     build_lut,
     render_panels,
 )
@@ -40,6 +29,7 @@ from polarism.results.rendering.video_encoder import (
     VideoEncoder,
     create_encoder,
     output_extension_for,
+    probe_nvenc_with_fallback,
 )
 from polarism.results.visitors.result_visitor import ResultVisitor
 
@@ -53,35 +43,22 @@ class AnimationFieldSpec:
     Parameters
     ----------
     source : str
-        Key in the raw-fields dict (direct mode) *or* the node name (visitor
-        mode).  In visitor mode ``transform`` should normally be ``None``.
+        Registered result-node name.
     cmap : str
         Matplotlib colormap name.
-    transform : str or None
-        ``"abs2"`` → |raw|², ``"kspace_log"`` → log₁₀ normalised k-space
-        power, ``None`` → pass-through / real part.
-    norm : str or None
-        ``"power"`` for gamma-compressed mapping, ``None`` for linear.
-    norm_gamma : float
-        Exponent used when ``norm="power"``.
     clim : tuple of float or None
         Fixed ``(vmin, vmax)`` colour limits.  ``None`` → auto-sample from
         the first ``sample_frames`` frames.  **Set this for scientific
         accuracy when the field range changes significantly across the run.**
-
+    label : str or None
+        Optional title above the panel.
 
     Attributes
     ----------
     source : str
-        Result-node name or raw-field key.
+        Registered result-node name.
     cmap : str
         Matplotlib colormap name.
-    transform : str or None
-        'abs2', 'kspace_log', or None.
-    norm : str or None
-        'power' or None.
-    norm_gamma : float
-        Exponent for power normalization; default 0.3.
     clim : tuple[float, float] or None
         Fixed colour limits or None for sampled limits.
     label : str or None
@@ -89,9 +66,6 @@ class AnimationFieldSpec:
     """
     source: str
     cmap: str
-    transform: str | None = None
-    norm: str | None = None
-    norm_gamma: float = 0.3
     clim: tuple[float, float] | None = None
     label: str | None = None
 
@@ -112,15 +86,15 @@ class AnimationVisitor(ResultVisitor):
         Panels to render, left-to-right.
     fps : int
         Output frame rate.
-    target_seconds : int
-        Informational; used for log messages.
     backend : str
-        ``"auto"``, ``"pynvvideocodec"``, or ``"ffmpeg"``.
+        ``"auto"`` or ``"ffmpeg"``.
     encoder_name : str
         Preferred ffmpeg encoder (e.g. ``"h264_nvenc"``).
     sample_frames : int
         Number of frames to buffer before computing auto colour limits.
-        Ignored for panels with a fixed ``clim``.
+        Ignored when all panels have fixed ``clim``. Auto-limit sampling holds
+        up to ``sample_frames`` host float32 copies per panel, costing about
+        ``sample_frames × panel size × 4 bytes`` per panel.
     clim_margin : float
         Fraction by which to expand the sampled colour range on each side.
         Provides a safety buffer against per-frame maxima that slightly
@@ -151,7 +125,6 @@ class AnimationVisitor(ResultVisitor):
         output_path: str,
         panel_specs: list[AnimationFieldSpec],
         fps: int = 8,
-        target_seconds: int = 60,
         backend: str = "auto",
         encoder_name: str = "h264_nvenc",
         member: int | None = None,
@@ -169,10 +142,8 @@ class AnimationVisitor(ResultVisitor):
             Panel definitions in left-to-right render order.
         fps : int
             Encoded output frames per second; default 8.
-        target_seconds : int
-            Target animation duration in seconds for reporting; default 60.
         backend : str
-            Encoder backend: 'auto', 'pynvvideocodec', or 'ffmpeg'; default 'auto'.
+            Encoder backend: 'auto' or 'ffmpeg'; default 'auto'.
         encoder_name : str
             Preferred video encoder name, such as 'h264_nvenc'.
         member : int or None
@@ -187,7 +158,6 @@ class AnimationVisitor(ResultVisitor):
         self._output_path = output_path
         self._panel_specs = panel_specs
         self._fps = fps
-        self._target_seconds = target_seconds
         self._backend = backend
         self._encoder_name = encoder_name
         self.member = member
@@ -200,6 +170,7 @@ class AnimationVisitor(ResultVisitor):
         self._title_strip = None
 
         self._sample_buf: list[list[Any]] = []
+        self._host_luts: list[Any] | None = None
         self._vmins: list[float] | None = None
         self._vmaxs: list[float] | None = None
 
@@ -239,12 +210,17 @@ class AnimationVisitor(ResultVisitor):
         """
         return {spec.source for spec in self._panel_specs}
 
+    def validate_sources(self, nodes: list) -> None:
+        """Reject panels whose source is absent from the manager's nodes."""
+        missing = self.needs(nodes) - {node.name for node in nodes}
+        if missing:
+            raise ValueError(f"Unknown animation panel source(s): {', '.join(sorted(missing))}")
+
     def visit_all(self, nodes: list, t: float = 0.0, cached: dict | None = None, **context) -> None:
         """Receive pre-transformed device arrays from ResultsManager.
 
         ``cached`` maps node name → ``(field_device, reduced_device)``.
-        ``transform`` in each ``AnimationFieldSpec`` is **not** re-applied
-        because the node's ``compute_fn`` already transformed the field.
+        The node's compute function has already transformed each field.
 
         Parameters
         ----------
@@ -259,34 +235,14 @@ class AnimationVisitor(ResultVisitor):
         """
         if cached is None:
             return
-        needed = self.needs(nodes)
-        if not all(spec.source in cached for spec in self._panel_specs if spec.source in needed):
+        if not all(spec.source in cached for spec in self._panel_specs):
             return
         already_transformed = [cached[spec.source][0][self.member] if self.member is not None
                                else cached[spec.source][0] for spec in self._panel_specs]
         self._encode_frame(already_transformed, t=t)
 
-    def record_frame(self, raw_fields: dict[str, Any], t: float | None = None) -> None:
-        """Accept one raw-field frame and apply transforms (direct-call mode).
-
-        Parameters
-        ----------
-        raw_fields : dict
-            Mapping from field key to backend array (CuPy or NumPy).
-        t : float or None
-            Current simulation time in ps, for progress logging.
-        """
-        t_r0 = time.monotonic()
-        transformed = [
-            apply_transform(self._xp, raw_fields[spec.source], spec.transform)
-            for spec in self._panel_specs
-        ]
-        self._t_render_total += time.monotonic() - t_r0
-        self._encode_frame(transformed, t=t)
-
     def _encode_frame(self, transformed: list[Any], t: float | None) -> None:
-        """Core encode path shared by visit_all and record_frame.
-        """
+        """Encode a device frame or buffer host samples for auto limits."""
         if self._encoder is None:
             all_fixed = all(spec.clim is not None for spec in self._panel_specs)
             if all_fixed and not self._sample_buf:
@@ -297,8 +253,9 @@ class AnimationVisitor(ResultVisitor):
                 print("  [animation] first frame encoded", flush=True)
                 return
 
+            import numpy as np
             self._sample_buf.append([
-                arr.astype(self._xp.float32) if hasattr(arr, "astype") else arr
+                np.array(compute_engine.to_cpu(arr), dtype=np.float32, copy=True)
                 for arr in transformed
             ])
 
@@ -316,11 +273,8 @@ class AnimationVisitor(ResultVisitor):
 
         t_r0 = time.monotonic()
         frame = render_panels(
-            self._xp, transformed,
-            [s.norm for s in self._panel_specs],
-            [s.norm_gamma for s in self._panel_specs],
-            self._luts, self._vmins, self._vmaxs,
-            self._title_strip,
+            self._xp, transformed, self._luts, self._vmins, self._vmaxs,
+            self._xp.asarray(self._title_strip) if self._title_strip is not None else None,
         )
         self._t_render_total += time.monotonic() - t_r0
 
@@ -340,6 +294,8 @@ class AnimationVisitor(ResultVisitor):
             )
 
     def _stats_from_buffer(self) -> tuple[list[float], list[float]]:
+        import numpy as np
+
         n = len(self._panel_specs)
         vmins: list[float] = [float("inf")] * n
         vmaxs: list[float] = [float("-inf")] * n
@@ -349,9 +305,14 @@ class AnimationVisitor(ResultVisitor):
                     vmins[i] = spec.clim[0]
                     vmaxs[i] = spec.clim[1]
                 else:
-                    vmins[i] = min(vmins[i], float(frame_arrays[i].min()))
-                    vmaxs[i] = max(vmaxs[i], float(frame_arrays[i].max()))
+                    finite = frame_arrays[i][np.isfinite(frame_arrays[i])]
+                    if finite.size:
+                        vmins[i] = min(vmins[i], float(np.nanmin(finite)))
+                        vmaxs[i] = max(vmaxs[i], float(np.nanmax(finite)))
         for i in range(n):
+            if not np.isfinite(vmins[i]) or not np.isfinite(vmaxs[i]):
+                vmins[i], vmaxs[i] = 0.0, 1.0
+                continue
             if vmaxs[i] <= vmins[i]:
                 vmaxs[i] = vmins[i] + 1e-12
             if self._panel_specs[i].clim is None and self._clim_margin > 0.0:
@@ -361,13 +322,12 @@ class AnimationVisitor(ResultVisitor):
         return vmins, vmaxs
 
     def _open_encoder(self, probe_transformed: list[Any]) -> None:
+        width = sum(frame.shape[1] for frame in probe_transformed)
         if any(spec.label is not None for spec in self._panel_specs):
             from matplotlib.backends.backend_agg import FigureCanvasAgg
             from matplotlib.figure import Figure
             import numpy as np
 
-            panel_width = probe_transformed[0].shape[1]
-            width = panel_width * len(self._panel_specs)
             figure = Figure(figsize=(width / 100, 0.32), dpi=100, facecolor="black")
             canvas = FigureCanvasAgg(figure)
             for index, spec in enumerate(self._panel_specs):
@@ -375,27 +335,17 @@ class AnimationVisitor(ResultVisitor):
                             spec.label or spec.source, color="white", ha="center",
                             va="center", fontsize=12)
             canvas.draw()
-            self._title_strip = self._xp.asarray(np.asarray(canvas.buffer_rgba())[:, :, :3].copy())
-        probe_frame = render_panels(
-            self._xp, probe_transformed,
-            [s.norm for s in self._panel_specs],
-            [s.norm_gamma for s in self._panel_specs],
-            self._luts, self._vmins, self._vmaxs,
-            self._title_strip,
-        )
-        probe_cpu = probe_frame.get() if hasattr(probe_frame, "get") else probe_frame
-        import numpy as np
-        probe_cpu = np.asarray(probe_cpu)
-        height, width = probe_cpu.shape[:2]
-
-        base = self._output_path
-        if "." in base:
-            base = base.rsplit(".", 1)[0]
+            self._title_strip = np.asarray(canvas.buffer_rgba())[:, :, :3].copy()
+        height = probe_transformed[0].shape[0] + (0 if self._title_strip is None else self._title_strip.shape[0])
+        height += height % 2
+        width += width % 2
 
         encoder, resolved = create_encoder(self._backend, self._encoder_name)
+        encoder, resolved = probe_nvenc_with_fallback(encoder, resolved, width, height, self._fps)
         self._resolved_encoder_name = resolved
         ext = output_extension_for(resolved)
-        out_path = base + ext
+        path = Path(self._output_path)
+        out_path = str(path.with_suffix(ext) if path.suffix else path.with_name(path.name + ext))
         self._output_path = out_path
 
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
@@ -414,13 +364,17 @@ class AnimationVisitor(ResultVisitor):
         )
 
     def _write_one(self, transformed: list[Any]) -> None:
+        import numpy as np
+
         t_r0 = time.monotonic()
+        host_frame = isinstance(transformed[0], np.ndarray)
+        if host_frame and self._host_luts is None:
+            self._host_luts = [np.asarray(compute_engine.to_cpu(lut)) for lut in self._luts]
+        xp = np if host_frame else self._xp
+        luts = self._host_luts if host_frame else self._luts
+        strip = self._title_strip if host_frame or self._title_strip is None else self._xp.asarray(self._title_strip)
         frame = render_panels(
-            self._xp, transformed,
-            [s.norm for s in self._panel_specs],
-            [s.norm_gamma for s in self._panel_specs],
-            self._luts, self._vmins, self._vmaxs,
-            self._title_strip,
+            xp, transformed, luts, self._vmins, self._vmaxs, strip,
         )
         self._t_render_total += time.monotonic() - t_r0
         t_w0 = time.monotonic()
@@ -456,18 +410,24 @@ class AnimationVisitor(ResultVisitor):
 
         Safe to call multiple times; idempotent after the first call.
         """
+        try:
+            self._finalize_frames()
+        except Exception as exc:
+            self.abort(exc)
+            raise
+
+    def _finalize_frames(self) -> None:
         if self._encoder is None and self._sample_buf:
             if self._vmins is None:
                 self._vmins, self._vmaxs = self._stats_from_buffer()
-            if self._vmins is not None:
-                self._open_encoder(self._sample_buf[0])
-                first = True
-                for frame_arrays in self._sample_buf:
-                    self._write_one(frame_arrays)
-                    if first:
-                        print("  [animation] first frame encoded", flush=True)
-                        first = False
-                self._sample_buf.clear()
+            self._open_encoder(self._sample_buf[0])
+            first = True
+            for frame_arrays in self._sample_buf:
+                self._write_one(frame_arrays)
+                if first:
+                    print("  [animation] first frame encoded", flush=True)
+                    first = False
+            self._sample_buf.clear()
 
         if self._encoder is None:
             if self.status != "failed":

@@ -17,6 +17,7 @@ class VisualizationVisitor(ResultVisitor):
         Selected zero-based member, if batched.
     """
     visualizer: RealTimeVisualization
+    fatal_on_error = False
 
     def __init__(self, visualizer: RealTimeVisualization, member: int | None = None):
         """Store the live visualizer.
@@ -30,6 +31,10 @@ class VisualizationVisitor(ResultVisitor):
         """
         self.visualizer = visualizer
         self.member = member
+
+    def abort(self, exc: BaseException) -> None:
+        """Disable a failed live view while allowing the simulation to continue."""
+        self.visualizer._disabled = True
 
     def needs(self, nodes: list[ResultNode]) -> set[str]:
         """Return names of nodes that are exposed for visualization.

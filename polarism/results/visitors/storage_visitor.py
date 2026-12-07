@@ -78,9 +78,9 @@ class StorageVisitor(ResultVisitor):
         y : array_like or None
             One-dimensional y grid coordinates in µm for 2D grids, or None.
         output_dir : str or pathlib.Path or None
-            Existing result directory; None creates a timestamped directory.
-    context : StorageContext or mapping
-        Member ordering and seeds, plus resume state and restored time in ps.
+            Result directory, created if needed; None creates a timestamped directory.
+        context : StorageContext
+            Member ordering and seeds, plus resume state and restored time in ps.
         """
         self.cfg = cfg
         self.context = context

@@ -33,8 +33,8 @@ def center_of_mass_x(controller):
     return ResultNode(
         name="center_x", label="Condensate centre x", units="µm",
         compute_fn=compute, reduce_dim_fn=lambda value: value,
-        cmap=None, scaling=None, clim=None, expose=True, save=True,
-        cut=None, is_field=False,
+        cmap=None, clim=None, expose=True, save=True,
+        is_field=False,
     )
 
 POLARISM_PLUGIN_API = 2

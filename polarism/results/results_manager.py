@@ -45,18 +45,25 @@ class ResultsManager:
         ----------
         visitor : ResultVisitor
             ResultVisitor; consumer of saved or live result values."""
+        validate_sources = getattr(visitor, "validate_sources", None)
+        if callable(validate_sources):
+            validate_sources(self.nodes)
         self.visitors.append(visitor)
 
-    def step(self, t: float, **context) -> None:
+    def step(self, t: float, visitors: list[ResultVisitor] | None = None, **context) -> None:
         """Compute needed nodes once and dispatch to all visitors.
 
         Parameters
         ----------
         t : float
             float; simulation time in ps.
+        visitors : list[ResultVisitor] or None
+            Registered visitors due on this tick; None selects all visitors.
         context : mapping
             simulation context passed to the observable, including state and grid when needed."""
-        active = [v for v in self.visitors if id(v) not in self._disabled_visitor_ids]
+        selected = self.visitors if visitors is None else visitors
+        registered_ids = {id(v) for v in self.visitors}
+        active = [v for v in selected if id(v) in registered_ids and id(v) not in self._disabled_visitor_ids]
 
         needed_device: set[str] = set()
         needed_cpu: set[str] = set()

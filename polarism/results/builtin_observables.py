@@ -21,8 +21,8 @@ def _node(name, label, units, compute_fn, *, field):
     """Build a saved node; fields are not exposed to the scalar live view."""
     return ResultNode(
         name=name, label=label, units=units, compute_fn=compute_fn,
-        reduce_dim_fn=lambda value: value, cmap=None, scaling=None, clim=None,
-        expose=not field, save=True, cut=None, is_field=field,
+        reduce_dim_fn=lambda value: value, cmap=None, clim=None,
+        expose=not field, save=True, is_field=field,
     )
 
 

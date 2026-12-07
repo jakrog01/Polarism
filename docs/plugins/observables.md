@@ -17,6 +17,14 @@ CuPy operations. For `is_field=False`, storage records the value returned by
 view. A device-only visitor can skip this reduction. Return a 0-D backend array for a scalar to avoid a GPU sync during
 result computation. Set `save` and `expose` to control storage and live view.
 
+`ResultNode(name, compute_fn, reduce_dim_fn, cmap, clim, expose, save,
+is_field=None, static=False, label=None, units=None)` defines the saved
+observable. `cmap` and `clim` control field display; `label` and `units`
+describe saved data. `static=True` saves a field once. When `is_field` is
+omitted, it defaults to whether `cmap` is set. Pass `is_field=True` explicitly
+for a spatial field without a colormap. Scalar nodes in a batch return one
+value per member; fields retain the member axis.
+
 ```python
 --8<-- "examples/plugins/polarism_plugins/observable/center_of_mass.py"
 ```
@@ -36,8 +44,9 @@ node names to `(field, reduced)` pairs. Set `data_location` to `"cpu"` or
 a visit error or a failure in an observable needed only by optional visitors
 stops the run. Required storage dependencies remain fatal. An optional
 `finalize()` is called at the end of
-the run, including after an exception. Sampling uses `result.save_every`
-and always includes the initial state.
+the run, including after an exception. Custom visitors and storage sample at
+`result.save_every` and include the initial state and any stop tick. Live view
+refreshes and animation frames do not add storage samples.
 
 ## Accumulator plugins
 
@@ -53,7 +62,12 @@ arrays together with base sampling metadata; `load_state_dict(values)` restores
 them for checkpoint resume. `results()` returns `AccumulatedResult` instances
 with `name`, `value`, `dims`, `units`, `label`, `wigner_corrected`, and
 `linear`. Set `linear=True` for values that can be averaged across sweep
-members; `SweepResults.mean` checks this field. Include a leading `member`
-dimension in batched runs. The base class tracks `samples`, `t_first`, and
-`t_last`; call `_sampled(t)` once per update. Finalized results are written at
-the end of the run and exposed through `controller.accumulated`.
+members; `SweepResults.mean` also checks matching energy axes for spectra.
+Include a leading `member` dimension in batched runs. The base class exposes
+`ndim` (spatial rank), `shape` and `dims` (public observable shape and axes),
+`cell` (cell length or area), `cells` (spatial cell count), `delta` (broadcast
+Wigner vacuum density correction), `strength` (broadcast noise strength), and
+`wigner_corrected` (whether Wigner correction applies). It also tracks
+`samples`, `t_first`, and `t_last`; call `_sampled(t)` once per update.
+Finalized results are written at the end of the run and exposed through
+`controller.accumulated`.

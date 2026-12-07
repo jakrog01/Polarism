@@ -21,14 +21,16 @@ class AccumulatedResult:
         Finalized observable values on the active array backend.
     dims : tuple[str, ...]
         Axis names in array order, including member and component when present.
-    units : str or None
-        Physical units used for saved values and plot labels.
+    units : str
+        Required physical-units string for saved values and plot labels;
+        use an empty string for dimensionless values.
     label : str or None
         Human-readable plot label; empty or None uses the result name.
     wigner_corrected : bool
         Whether vacuum half-quanta were subtracted from this estimate.
     linear : bool
-        Whether sample-weighted averaging across sweep members is valid."""
+        Whether sample-weighted averaging across sweep members is valid, subject
+        to matching coordinate axes for spectra."""
     name: str
     value: object
     dims: tuple[str, ...]
@@ -224,7 +226,7 @@ class MomentumDistribution(Accumulator):
         self.sum_k = self.xp.zeros(self.shape, dtype=self.xp.float64)
 
     def update(self, state, t) -> None:
-        """Add a scheduled field sample or refresh the live display.
+        """Add a scheduled field sample.
 
         Parameters
         ----------
@@ -237,8 +239,8 @@ class MomentumDistribution(Accumulator):
         public = field_k if state.batched else field_k[0]
         if state.components == 1:
             public = public[:, 0] if state.batched else public[0]
-        real = public.real.astype(self.xp.float64)
-        imag = public.imag.astype(self.xp.float64)
+        real = public.real.astype(self.xp.float64, copy=False)
+        imag = public.imag.astype(self.xp.float64, copy=False)
         self.sum_k += real * real + imag * imag
         self._sampled(t)
 
@@ -268,14 +270,18 @@ class MomentumDistribution(Accumulator):
         -------
         list[AccumulatedResult]
             finalized arrays and their axis and unit metadata."""
+        if not self.samples:
+            warnings.warn(f"{self.name} has no samples; no results emitted", UserWarning, stacklevel=2)
+            return []
         axes = tuple(range(-self.ndim, 0))
         value = self.xp.fft.fftshift(self.sum_k * (self.cell / (self.cells * self.samples)), axes=axes)
         if self.wigner_corrected:
             value = value - self.strength / 2
         dims = tuple("k" + axis if axis in ("x", "y") else axis for axis in self.dims)
+        lag_dims = self.dims[:-self.ndim] + (("lag_y", "lag_x") if self.ndim == 2 else ("lag_x",))
         return [AccumulatedResult("momentum_distribution", value, dims, "particles/mode",
                                   "Momentum distribution", self.wigner_corrected, True),
-                AccumulatedResult("g1", g1(value, ndim=self.ndim), self.dims, "",
+                AccumulatedResult("g1", g1(value, ndim=self.ndim), lag_dims, "",
                                   "First-order spatial correlation", self.wigner_corrected)]
 
 
@@ -305,7 +311,7 @@ class G2Accumulator(Accumulator):
         self.sum_density_squared = self.xp.zeros(self.shape, dtype=self.xp.float64)
 
     def update(self, state, t) -> None:
-        """Add a scheduled field sample or refresh the live display.
+        """Add a scheduled field sample.
 
         Parameters
         ----------
@@ -313,8 +319,8 @@ class G2Accumulator(Accumulator):
             device field state at the sample time.
         t : float
             simulation time in ps."""
-        real = state.psi.real.astype(self.xp.float64)
-        imag = state.psi.imag.astype(self.xp.float64)
+        real = state.psi.real.astype(self.xp.float64, copy=False)
+        imag = state.psi.imag.astype(self.xp.float64, copy=False)
         density = real * real + imag * imag
         self.sum_density += density
         self.sum_density_squared += density * density
@@ -348,6 +354,9 @@ class G2Accumulator(Accumulator):
         -------
         list[AccumulatedResult]
             finalized arrays and their axis and unit metadata."""
+        if not self.samples:
+            warnings.warn(f"{self.name} has no samples; no results emitted", UserWarning, stacklevel=2)
+            return []
         mean = self.sum_density / self.samples
         squared = self.sum_density_squared / self.samples
         if self.wigner_corrected:
@@ -369,10 +378,10 @@ class Spectrum(Accumulator):
     ----------
     segment : int
         Number of time samples per Hann-window FFT segment.
-    y : float or ndarray or None
-        Selected y-cut in µm, or y-grid coordinates for loaded results.
+    y : float
+        Scalar cut position in µm for two-dimensional spectrum-x.
     position : int
-        Next circular-buffer position or selected batch member position.
+        Next circular-buffer write index.
     since_segment : int
         Samples collected since the latest completed segment.
     segments : int
@@ -384,7 +393,9 @@ class Spectrum(Accumulator):
     psd_sum : array
         Sum of windowed temporal FFT power with the energy axis before x or kx.
     window : array
-        Broadcast periodic Hann weights along the segment time axis."""
+        Broadcast periodic Hann weights along the segment time axis.
+    window_power : float
+        Sum of squared Hann weights over one segment."""
     parameter_keys = frozenset({"segment", "y"})
     axis = ""
 
@@ -397,8 +408,8 @@ class Spectrum(Accumulator):
             simulation and grid configuration, state, and model.
         segment : int
             samples per Hann-window FFT segment; default 1024.
-        y : array or None
-            y-grid coordinates in µm for two-dimensional runs.
+        y : float
+            Scalar y-cut position in µm for two-dimensional spectrum-x.
         params : mapping
             additional accumulator options, rejected by the base class."""
         super().__init__(controller, **params)
@@ -415,10 +426,11 @@ class Spectrum(Accumulator):
         self.psd_sum = self.xp.zeros((*cut_shape[:-1], segment, cut_shape[-1]), dtype=self.xp.float64)
         indices = self.xp.arange(segment, dtype=self.xp.float64)
         self.window = 0.5 - 0.5 * self.xp.cos(2 * self.xp.pi * indices / segment)
+        self.window_power = self.xp.sum(self.window * self.window)
         self.window = self.window.reshape((segment,) + (1,) * len(cut_shape))
 
     def update(self, state, t) -> None:
-        """Add a scheduled field sample or refresh the live display.
+        """Add a scheduled field sample.
 
         Parameters
         ----------
@@ -443,8 +455,8 @@ class Spectrum(Accumulator):
         if self.samples >= self.segment and (self.segments == 0 or self.since_segment >= self.segment // 2):
             block = self.xp.concatenate((self.ring[self.position:], self.ring[:self.position]), axis=0)
             transformed = self.xp.fft.fft(block * self.window, axis=0)
-            real = transformed.real.astype(self.xp.float64)
-            imag = transformed.imag.astype(self.xp.float64)
+            real = transformed.real.astype(self.xp.float64, copy=False)
+            imag = transformed.imag.astype(self.xp.float64, copy=False)
             power = self.xp.moveaxis(real * real + imag * imag, 0, -2)
             self.psd_sum += power
             self.segments += 1
@@ -486,21 +498,22 @@ class Spectrum(Accumulator):
         if not self.segments:
             warnings.warn(f"{self.name} has no completed segments; no spectrum emitted", UserWarning, stacklevel=2)
             return []
-        hbar = self.controller.cfg.physics.hbar
+        members = self.controller._member_configs or [self.controller.cfg]
+        hbar = self.xp.asarray([member.physics.hbar for member in members], dtype=self.xp.float64)
         spacing = self.every or self.controller.cfg.result.save_every or self.controller.cfg.solver.dt
         frequencies = self.xp.fft.fftfreq(self.segment, d=spacing)
         order = self.xp.argsort(-frequencies)
         delta_energy = 2 * self.xp.pi * hbar / (self.segment * spacing)
-        energy = -2 * self.xp.pi * hbar * frequencies[order]
-        members = self.controller._member_configs or [self.controller.cfg]
         shifts = [member.drive.energy if member.drive.enabled else 0.0 for member in members]
         if self.controller.state.batched:
-            energy = energy[None, :] + self.xp.asarray(shifts)[:, None]
+            energy = -2 * self.xp.pi * hbar[:, None] * frequencies[order][None, :]
+            energy = energy + self.xp.asarray(shifts)[:, None]
+            delta_energy = delta_energy.reshape((len(members),) + (1,) * (self.psd_sum.ndim - 1))
         else:
-            energy = energy + shifts[0]
-        window_power = self.xp.sum(self.window[:, 0] ** 2) if self.window.ndim > 1 else self.xp.sum(self.window ** 2)
+            energy = -2 * self.xp.pi * hbar[0] * frequencies[order] + shifts[0]
+            delta_energy = delta_energy[0]
         value = self.xp.take(self.psd_sum, order, axis=-2)
-        value = value / (self.segments * self.segment * window_power * delta_energy)
+        value = value / (self.segments * self.segment * self.window_power * delta_energy)
         prefix = (("member",) if self.controller.state.batched else ()) + (("component",) if self.controller.state.components == 2 else ())
         name = f"spectrum_{self.axis}"
         units = "particles/mode/meV" if self.axis == "k" else f"µm^-{self.ndim} meV^-1"

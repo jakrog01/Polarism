@@ -87,7 +87,7 @@ def _replace_json(path: Path, data: dict) -> None:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                          prefix=f".{path.stem}.", suffix=".json", delete=False) as stream:
             temporary = Path(stream.name)
-            json.dump(data, stream, indent=2)
+            json.dump(data, stream)
         os.replace(temporary, path)
     finally:
         if temporary is not None:
