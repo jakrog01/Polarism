@@ -95,11 +95,11 @@ def test_batch_physics_broadcasts_on_member_axis():
         physics.check(np.ones((1, 1, 6, 8)))
 
 
-def test_initial_state_can_add_public_batch_axis():
+def test_initial_state_requires_configured_batch_axis():
     cfg = _config()
     cfg.reservoir.reservoir_type = "single"
-    controller = SimulationController(cfg)
-    psi = np.ones((2, 6, 8), dtype=np.complex128)
+    controller = SimulationController(cfg, members=[{}, {}])
+    psi = np.ones((2, 1, 6, 8), dtype=np.complex128)
     density = np.ones((2, 6, 8), dtype=np.float64)
     controller.set_initial_state(psi, (density,))
     assert controller.state.batched
@@ -114,13 +114,13 @@ def test_public_initial_state_and_v1_checkpoint(tmp_path, batched):
     cfg.reservoir.reservoir_type = "single"
     members = [{}, {}] if batched else None
     first = SimulationController(cfg, members=members)
-    public_shape = (2, 6, 8) if batched else (6, 8)
+    public_shape = (2, 1, 6, 8) if batched else (6, 8)
     psi = np.arange(np.prod(public_shape), dtype=np.float64).reshape(public_shape).astype(np.complex128)
-    density = np.ones(public_shape, dtype=np.float64)
+    density = np.ones((2, 6, 8) if batched else public_shape, dtype=np.float64)
     first.set_initial_state(psi, (density,))
     assert first.state.field.shape == ((2 if batched else 1), 1, 6, 8)
     assert first.reservoir.get_state()[0].shape == first.state.field.shape
-    np.testing.assert_array_equal(first.state.psi, psi)
+    np.testing.assert_array_equal(first.state.psi, psi[:, 0] if batched else psi)
     np.testing.assert_array_equal(first.reservoir.get_reservoir_density(), density)
     first.state.psi_k = np.fft.fft2(first.state.psi, axes=(-2, -1))
     path = tmp_path / "checkpoint.h5"
@@ -132,6 +132,6 @@ def test_public_initial_state_and_v1_checkpoint(tmp_path, batched):
         assert saved["reservoir"]["nR"].shape == first.state.field.shape
     second = SimulationController(cfg, members=members)
     second.load_checkpoint(path)
-    np.testing.assert_array_equal(second.state.psi, psi)
+    np.testing.assert_array_equal(second.state.psi, psi[:, 0] if batched else psi)
     np.testing.assert_array_equal(second.state.psi_k, first.state.psi_k)
     np.testing.assert_array_equal(second.reservoir.get_reservoir_density(), density)

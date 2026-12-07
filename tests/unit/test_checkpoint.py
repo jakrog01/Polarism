@@ -144,7 +144,7 @@ def test_resume_from_step_zero_does_not_repeat_initial_frame(tmp_path):
         assert np.array_equal(np.concatenate((before[name], after[name])), wanted)
 
 
-def test_checkpoint_validation_and_precision_cast(tmp_path):
+def test_checkpoint_validation_rejects_precision_change(tmp_path):
     cfg = configuration(tmp_path / "source")
     cfg.result.save_results = False
     cfg.checkpoint.every = 1 * cfg.solver.dt
@@ -153,33 +153,30 @@ def test_checkpoint_validation_and_precision_cast(tmp_path):
     path = source.run_directory / "checkpoint.h5"
 
     bad_grid = replace(cfg, grid=replace(cfg.grid, nx=8))
-    with pytest.raises(ValueError, match="grid shape"):
+    with pytest.raises(ValueError, match="grid.nx"):
         SimulationController(bad_grid).load_checkpoint(path)
     bad_reservoir = replace(cfg, reservoir=replace(cfg.reservoir, reservoir_type="double"))
-    with pytest.raises(ValueError, match="reservoir type"):
+    with pytest.raises(ValueError, match="reservoir.reservoir_type"):
         SimulationController(bad_reservoir).load_checkpoint(path)
-    batch = SimulationController(cfg)
-    batch.set_initial_state(np.zeros((2, 16, 16), dtype=np.complex128))
-    with pytest.raises(ValueError, match="batch shape"):
+    batch = SimulationController(cfg, members=[{}, {}])
+    batch.set_initial_state(np.zeros((2, 1, 16, 16), dtype=np.complex128))
+    with pytest.raises(ValueError, match="member"):
         batch.load_checkpoint(path)
 
     single = replace(cfg, solver=replace(cfg.solver, precision="single"))
-    with pytest.warns(UserWarning, match="precision"):
-        cast = SimulationController(single)
-        cast.load_checkpoint(path)
-    assert cast.state.psi.dtype == np.complex64
-    assert cast.reservoir.get_state()[0].dtype == np.float32
+    with pytest.raises(ValueError, match="solver.precision"):
+        SimulationController(single).load_checkpoint(path)
 
 
 def test_batched_checkpoint_roundtrip(tmp_path):
     cfg = configuration(tmp_path)
     cfg.result.save_results = False
     cfg.checkpoint.every = 2 * cfg.solver.dt
-    first = SimulationController(cfg)
-    first.set_initial_state(np.ones((2, 16, 16), dtype=np.complex128))
+    first = SimulationController(cfg, members=[{}, {}])
+    first.set_initial_state(np.ones((2, 1, 16, 16), dtype=np.complex128))
     first.run()
     path = first.run_directory / "checkpoint.h5"
-    restored = SimulationController(cfg)
+    restored = SimulationController(cfg, members=[{}, {}])
     restored.load_checkpoint(path)
     assert np.array_equal(restored.state.psi, first.state.psi)
     assert np.array_equal(restored.reservoir.get_state()[0], first.reservoir.get_state()[0])
@@ -188,8 +185,8 @@ def test_batched_checkpoint_roundtrip(tmp_path):
 def test_batched_spectral_restart_is_bit_exact(tmp_path):
     cfg = configuration(tmp_path / "full", "ifrk-fft-cuda", "double")
     cfg.result.save_results = False
-    initial = np.ones((2, 16, 16), dtype=np.complex128)
-    full = SimulationController(cfg)
+    initial = np.ones((2, 1, 16, 16), dtype=np.complex128)
+    full = SimulationController(cfg, members=[{}, {}])
     full.set_initial_state(initial)
     full.run()
 
@@ -197,13 +194,13 @@ def test_batched_spectral_restart_is_bit_exact(tmp_path):
     first_cfg.result.save_results = False
     first_cfg.solver.total_time = 0.04
     first_cfg.checkpoint.every = 4 * first_cfg.solver.dt
-    first = SimulationController(first_cfg)
+    first = SimulationController(first_cfg, members=[{}, {}])
     first.set_initial_state(initial)
     first.run()
     second_cfg = configuration(tmp_path / "split", "ifrk-fft-cuda", "double")
     second_cfg.result.save_results = False
     second_cfg.checkpoint.resume_from = str(first.run_directory / "checkpoint.h5")
-    second = SimulationController(second_cfg)
+    second = SimulationController(second_cfg, members=[{}, {}])
     second.run()
     assert np.array_equal(second.state.psi_k, full.state.psi_k)
     for actual, wanted in zip(second.reservoir.get_state(), full.reservoir.get_state()):
@@ -235,16 +232,12 @@ def test_cli_resume_from_file(tmp_path):
     first = SimulationController(cfg)
     first.run()
     destination = tmp_path / "resumed"
+    config_path = cfg.to_yaml(tmp_path / "run.yaml")
     command = [
         str(Path(sys.executable).with_name("polarism")),
+        "--config", str(config_path),
         "--checkpoint.resume-from", str(first.run_directory / "checkpoint.h5"),
         "--solver.total-time", "0.08",
-        "--solver.dt", "0.01",
-        "--grid.nx", "16",
-        "--grid.ny", "16",
-        "--grid.lx", "20",
-        "--grid.ly", "20",
-        "--reservoir.reservoir-type", "single",
         "--result.output-directory", str(destination),
     ]
     subprocess.run(command, check=True, capture_output=True, text=True)

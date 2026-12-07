@@ -84,8 +84,7 @@ class ComputeEngine:
         ValueError
             If a CUDA device is available but the requested index is invalid.
         """
-        self.config = config
-        if self.config.use_gpu:
+        if config.use_gpu:
             if CUPY_AVAILABLE:
                 if has_cuda_device():
                     count = cp.cuda.runtime.getDeviceCount()
@@ -114,6 +113,7 @@ class ComputeEngine:
         else:
             self.xp = np
             self.use_gpu = False
+        self.config = config
 
     def to_gpu(self, array: Union[np.ndarray, Any]) -> Union[np.ndarray, Any]:
         """Convert input to an array on the active backend.
@@ -143,7 +143,7 @@ class ComputeEngine:
         numpy.ndarray
             Host array with the same shape and physical units as ``value``.
         """
-        if self.use_gpu and CUPY_AVAILABLE:
+        if CUPY_AVAILABLE:
             if isinstance(value, cp.ndarray):
                 return value.get()
             if hasattr(value, "get"):

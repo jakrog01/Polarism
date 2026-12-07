@@ -92,8 +92,9 @@ class Term(ABC):
         ValueError
             If category is neither "energy" nor "rate".
         """
-        if self.category not in ("energy", "rate"):
-            raise ValueError(f"Term category must be 'energy' or 'rate', got {self.category!r}")
+        category = getattr(type(self), "category", None)
+        if category not in ("energy", "rate"):
+            raise ValueError(f"Term category must be 'energy' or 'rate', got {category!r}")
         self.params = params
         self.grid = grid
         self.physics = physics

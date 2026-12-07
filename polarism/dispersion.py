@@ -99,13 +99,18 @@ class Dispersion(ABC):
         xp = compute_engine.xp
         energy = self.energy(grid, physics)
         energy = xp.asarray(energy)
-        if energy.ndim == 0:
-            energy = xp.broadcast_to(energy, grid.shape)[None]
-        elif energy.ndim == grid.ndim + 2:
+        if energy.ndim == grid.ndim + 2:
+            if energy.shape[1] != 1:
+                raise ValueError("dispersion energy must have one component axis")
             energy = energy[:, 0]
-        elif energy.ndim == grid.ndim:
+        while energy.ndim < grid.ndim + 1:
             energy = energy[None]
-        energy = xp.broadcast_to(energy, (energy.shape[0], *grid.shape))
+        if energy.ndim != grid.ndim + 1:
+            raise ValueError("dispersion energy has too many axes")
+        members = getattr(physics, "members", energy.shape[0])
+        if energy.shape[0] not in (1, members):
+            raise ValueError("dispersion energy batch axis does not match physics members")
+        energy = xp.broadcast_to(energy, (members, *grid.shape))
         if components == 1:
             return energy[:, None, None]
 

@@ -18,7 +18,8 @@ class CoherentDrive:
     ----------
     spatial : array_like
         Spatial source amplitude F(r, 0), in meV times field amplitude;
-        spatial axes are ``(nx,)`` or ``(ny, nx)``.
+        spatial axes are ``(nx,)`` or ``(ny, nx)``. Spin and batch axes
+        may precede them, with one or two components.
     envelope : callable
         Scalar time envelope evaluated at time in ps.
     energy : float or array_like
@@ -158,7 +159,9 @@ class Model:
         """
         if not self.time_dependent_potential:
             return self.potential
-        return self.potential_static * self.potential_envelope(t) + self.cap
+        if self.potential_static is None:
+            raise ValueError("potential_static is required with potential_envelope")
+        return self.potential_static * self.potential_envelope(t) + (0 if self.cap is None else self.cap)
 
     def drive_rhs(self, t):
         """Evaluate the source ``-i F(r, t)/ħ`` in field units per ps.
@@ -314,13 +317,14 @@ class Model:
         n_inactive = reservoir.get_inactive_density(reservoir_fields)
         lap = out
         if lap is None:
-            if self._laplacian_buf is None or self._laplacian_buf.shape != field.shape:
+            if (self._laplacian_buf is None or self._laplacian_buf.shape != field.shape
+                    or self._laplacian_buf.dtype != field.dtype):
                 self._laplacian_buf = xp.zeros_like(field)
             lap = self._laplacian_buf
         self._laplacian(field, lap)
         kinetic = -(physics.get("hbar")**2) / (2 * physics.get("m_eff")) * lap
         eff_energy = (
-            (self.potential_at(t) if self.time_dependent_potential else self.potential)
+            self.potential_at(t)
             + physics.get("g_C") * xp.abs(field) ** 2
             + physics.get("g_R") * n_active
             + physics.get("g_I") * n_inactive
@@ -359,7 +363,8 @@ class Model:
         n_inactive = self.reservoir.get_inactive_density(reservoir_fields)
         lap = out
         if lap is None:
-            if self._laplacian_buf is None or self._laplacian_buf.shape != field.shape:
+            if (self._laplacian_buf is None or self._laplacian_buf.shape != field.shape
+                    or self._laplacian_buf.dtype != field.dtype):
                 self._laplacian_buf = xp.zeros_like(field)
             lap = self._laplacian_buf
         self._laplacian(field, lap)

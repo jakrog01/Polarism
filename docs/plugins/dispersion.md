@@ -22,7 +22,10 @@ class Quartic(Dispersion):
 The quartic coefficient in this example is `1e-4` meV·µm⁴. `energy(grid, physics)` returns the real energy E(k) in meV on the FFT grid:
 an array with the shape of `grid.k_squared` (`(nx,)` or `(ny, nx)`), or one
 that broadcasts against `(B, 1, *S)` when a parameter varies between sweep
-members. `physics` is `BatchPhysics`; use `physics.get(name)`. The registered
+members. The default spinor `matrix()` also accepts a scalar or an array
+covering only the trailing spatial axes, such as `(nx,)` on a 2D grid. An
+explicit batch axis must have length 1 or B; an explicit component axis must
+have length 1. `physics` is `BatchPhysics`; use `physics.get(name)`. The registered
 name is available as `kind`. The class is created without arguments and held
 by `model.dispersion`.
 

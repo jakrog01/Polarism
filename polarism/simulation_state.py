@@ -74,7 +74,8 @@ class SimulationState:
         k_cutoff_um : float or None, default None
             Wave-number cutoff in 1/um for filtered noise.
         seed : int or None, default None
-            Random generator seed.
+            Random generator seed. Batch members and spin components use
+            independent streams derived from this seed.
         batch_size : int or None, default None
             Explicit positive batch length; None exposes an unbatched view.
         initial_condition : InitialConditionParameters or None, default None
@@ -102,34 +103,34 @@ class SimulationState:
         xp = compute_engine.xp
         rdtype = real_dtype(xp, precision)
         cdtype = complex_dtype(xp, precision)
-        psi = make_initial_psi(
-            xp, grid.shape, grid.spacing, eps,
-            mode=mode,
-            k_cutoff_um=k_cutoff_um,
-            seed=seed,
-            cdtype=cdtype,
-            rdtype=rdtype,
-        )
-        if components == 2:
-            other = make_initial_psi(
-                xp, grid.shape, grid.spacing, eps,
-                mode=mode, k_cutoff_um=k_cutoff_um,
-                seed=None if seed is None else seed + 1,
-                cdtype=cdtype, rdtype=rdtype,
-            )
-            psi = xp.stack((psi, other))
+        self._complex_dtype = cdtype
         if initial_condition is not None:
             deterministic = create_initial_condition(grid, initial_condition, xp, cdtype)
-            if deterministic is not None:
-                if components == 1 and deterministic.shape != grid.shape:
-                    raise ValueError("scalar state requires a scalar initial condition")
-                if components == 2 and deterministic.shape == grid.shape:
-                    psi[0] = psi[0] + deterministic
-                else:
-                    psi = psi + deterministic
-        if self.batched:
-            psi = xp.broadcast_to(psi, (self.batch_size, *((components,) if components == 2 else ()), *grid.shape)).copy()
-        self._field = psi.reshape(self.batch_size, self.components, *grid.shape)
+            if deterministic is not None and components == 1 and deterministic.shape != grid.shape:
+                raise ValueError("scalar state requires a scalar initial condition")
+        else:
+            deterministic = None
+        members = []
+        for member in range(self.batch_size):
+            fields = []
+            for component in range(components):
+                field = make_initial_psi(
+                    xp, grid.shape, grid.spacing, eps,
+                    mode=mode, k_cutoff_um=k_cutoff_um,
+                    seed=seed, stream=member * components + component,
+                    cdtype=cdtype, rdtype=rdtype,
+                )
+                if deterministic is not None:
+                    if components == 1:
+                        field = field + deterministic
+                    elif deterministic.shape == grid.shape:
+                        if component == 0:
+                            field = field + deterministic
+                    else:
+                        field = field + deterministic[component]
+                fields.append(field)
+            members.append(xp.stack(fields))
+        self._field = xp.stack(members)
         self._field_k = None
         self.t = 0.0
         self.t0 = 0.0
@@ -158,7 +159,9 @@ class SimulationState:
 
     @field.setter
     def field(self, value: Union[np.ndarray, cp.ndarray] | None) -> None:
-        """Replace the canonical real-space field and clear spectral cache.
+        """Replace real-space data, invalidating the cache for a new array.
+
+        Setting None retains the spectral cache for later reconstruction.
 
         Parameters
         ----------
@@ -172,8 +175,9 @@ class SimulationState:
         """
         if value is not None and value.shape != self._canonical_shape:
             raise ValueError(f"field shape must be {self._canonical_shape}, got {value.shape}")
-        self._field = value
-        self._field_k = None
+        self._field = None if value is None else value.astype(self._complex_dtype, copy=False)
+        if value is not None:
+            self._field_k = None
 
     @property
     def field_k(self) -> Union[np.ndarray, cp.ndarray] | None:
@@ -189,7 +193,7 @@ class SimulationState:
 
     @field_k.setter
     def field_k(self, value: Union[np.ndarray, cp.ndarray] | None) -> None:
-        """Set the canonical Fourier-space cache.
+        """Set the canonical Fourier-space cache without changing real-space data.
 
         Parameters
         ----------
@@ -203,7 +207,7 @@ class SimulationState:
         """
         if value is not None and value.shape != self._canonical_shape:
             raise ValueError(f"field_k shape must be {self._canonical_shape}, got {value.shape}")
-        self._field_k = value
+        self._field_k = None if value is None else value.astype(self._complex_dtype, copy=False)
 
     @property
     def _canonical_shape(self) -> tuple[int, ...]:
@@ -278,7 +282,7 @@ class SimulationState:
         ----------
         value : ndarray or None
             Complex field in sqrt(1/um^2) with the public shape, or None
-            to clear the real-space field.
+            to clear the real-space field while retaining its spectral cache.
 
         Raises
         ------
@@ -311,7 +315,7 @@ class SimulationState:
 
     @psi_k.setter
     def psi_k(self, value: Union[np.ndarray, cp.ndarray] | None) -> None:
-        """Replace the public-shape Fourier cache.
+        """Replace the public-shape Fourier cache without changing real-space data.
 
         Parameters
         ----------
@@ -346,20 +350,12 @@ class SimulationState:
         if self._field is None:
             if self._field_k is None:
                 raise ValueError("Cannot materialize psi without psi_k")
-            self._field = (xp.fft.ifft2(self._field_k, axes=self._fft_axes)
-                           if len(self._spatial_shape) == 2
-                           else xp.fft.ifft(self._field_k, axis=-1))
+            field = (xp.fft.ifft2(self._field_k, axes=self._fft_axes)
+                     if len(self._spatial_shape) == 2
+                     else xp.fft.ifft(self._field_k, axis=-1))
+            self._field = field.astype(self._complex_dtype, copy=False)
 
     def invalidate_psi_k(self) -> None:
         """Clear the spectral cache after external real-space mutation."""
         self.field_k = None
 
-    def get_simulation_state(self) -> tuple[Union[np.ndarray, cp.ndarray], float]:
-        """Expose the current field and time to legacy callers.
-
-        Returns
-        -------
-        tuple[ndarray, float]
-            Public-shape complex field in sqrt(1/um^2) and time in ps.
-        """
-        return self.psi, self.t
