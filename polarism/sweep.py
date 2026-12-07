@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import time
 
@@ -101,21 +102,43 @@ def _write_manifest(path, manifest):
             temporary.unlink(missing_ok=True)
 
 
-def _array_bytes(obj):
-    seen = set()
-    total = 0
-    for value in vars(obj).values():
-        if (not isinstance(value, type) and hasattr(value, "nbytes")
-                and hasattr(value, "shape") and id(value) not in seen):
-            total += value.nbytes
-            seen.add(id(value))
-    return total
+def _probe_bytes(probe_cfg, members):
+    import cupy as cp
+
+    pool = cp.get_default_memory_pool()
+    plan_cache = cp.fft.config.get_plan_cache()
+    plan_cache.clear()
+    pool.free_all_blocks()
+    before = pool.total_bytes()
+    controller = None
+    try:
+        controller = SimulationController(probe_cfg, members=members)
+        controller.solver.advance(controller.model, controller.state, 2)
+        cp.cuda.Stream.null.synchronize()
+        return max(pool.total_bytes() - before, 0)
+    finally:
+        del controller
+        plan_cache.clear()
+        pool.free_all_blocks()
 
 
-def _estimated_member_bytes(probe, measured, precision):
-    arrays = sum(_array_bytes(item) for item in (probe.solver, probe.state, probe.reservoir))
-    spatial = math.prod(probe.grid.shape) * (32 if precision == "double" else 16)
-    return 4 * (max(measured, arrays) + spatial)
+def _manifest_layout(planned, count):
+    mapping = [None] * count
+    for batch_index, batch in enumerate(planned):
+        for position, index in enumerate(batch["indices"]):
+            mapping[index] = {"group": batch["group"], "batch": batch_index,
+                              "position": position}
+    return mapping, [batch["size"] for batch in planned]
+
+
+def _gpu_cache_key(cfg, overrides):
+    import cupy as cp
+
+    device = cp.cuda.runtime.getDeviceProperties(cp.cuda.runtime.getDevice())["name"]
+    if isinstance(device, bytes):
+        device = device.decode()
+    names = sorted({key for member in overrides for key in member})
+    return json.dumps([device, _config_signature(cfg), names], sort_keys=True)
 
 
 def _json_value(value):
@@ -206,6 +229,7 @@ class Sweep:
         if cfg.result.view_member >= len(self.members):
             raise ValueError("result.view_member is outside the sweep")
         self.groups = []
+        self._batch_cache_keys = {}
         grouped = {}
         for index, member in enumerate(self.members):
             apply_overrides(cfg, member, allow_groups=True)
@@ -217,7 +241,7 @@ class Sweep:
                 self.groups.append(grouped[signature])
             grouped[signature]["indices"].append(index)
 
-    def _gpu_batch_size(self, cfg, overrides):
+    def _gpu_batch_size(self, cfg, overrides, group_index=None):
         import cupy as cp
 
         probe_cfg = deepcopy(cfg)
@@ -230,30 +254,40 @@ class Sweep:
         probe_cfg.checkpoint.resume_from = None
         count = len(overrides)
         settings = cfg.sweep
-        if settings.batch_size is not None:
-            return min(count, settings.batch_size)
-        free, _ = cp.cuda.runtime.memGetInfo()
-        pool = cp.get_default_memory_pool()
-        used_before = pool.used_bytes()
-        probe = SimulationController(probe_cfg, members=[overrides[0]])
-        measured = max(0, pool.used_bytes() - used_before)
-        bytes_per_member = _estimated_member_bytes(probe, measured, cfg.solver.precision)
-        del probe
-        limit = min(count, max(1, int(free * settings.memory_fraction // max(1, bytes_per_member))))
-        if settings.max_batch is not None:
-            limit = min(limit, settings.max_batch)
-        device = cp.cuda.runtime.getDeviceProperties(cp.cuda.runtime.getDevice())["name"]
-        if isinstance(device, bytes):
-            device = device.decode()
-        names = sorted({key for member in overrides for key in member})
-        cache_key = json.dumps([device, _config_signature(cfg), names], sort_keys=True)
+        cache_key = _gpu_cache_key(cfg, overrides)
+        if group_index is not None:
+            self._batch_cache_keys[group_index] = cache_key
         cache_file = _cache_file()
         try:
             cache = json.loads(cache_file.read_text())
         except (OSError, ValueError):
             cache = {}
         cached = cache.get(cache_key)
-        if (isinstance(cached, dict) and cached.get("version") == 3
+        if settings.batch_size is not None:
+            limit = min(count, settings.batch_size)
+            if isinstance(cached, dict) and cached.get("version") == 4:
+                limit = min(limit, cached["choice"])
+            return limit
+        try:
+            b1 = _probe_bytes(probe_cfg, overrides[:1])
+        except cp.cuda.memory.OutOfMemoryError as exc:
+            raise RuntimeError("one GPU sweep member exceeds available device memory") from exc
+        if count == 1:
+            limit = 1
+        else:
+            try:
+                b2 = _probe_bytes(probe_cfg, overrides[:2])
+            except cp.cuda.memory.OutOfMemoryError:
+                limit = 1
+            else:
+                per_member = max(b2 - b1, 1)
+                fixed = max(b1 - per_member, 0)
+                free, _ = cp.cuda.runtime.memGetInfo()
+                limit = max(1, int((free * settings.memory_fraction - fixed) // per_member))
+                limit = min(count, limit)
+        if settings.max_batch is not None:
+            limit = min(limit, settings.max_batch)
+        if (isinstance(cached, dict) and cached.get("version") == 4
                 and cached.get("limit", 0) >= limit):
             return min(limit, cached["choice"])
 
@@ -278,11 +312,36 @@ class Sweep:
 
         choice = autotune_batch_size(limit, timer, max_steps=max_steps)
         try:
-            cache[cache_key] = {"choice": choice, "limit": limit, "version": 3}
+            cache[cache_key] = {"choice": choice, "limit": limit, "version": 4}
             _write_cache(cache_file, cache)
         except OSError:
             pass
         return choice
+
+    def _cap_batch_cache(self, group_index, size):
+        cache_key = self._batch_cache_keys.get(group_index)
+        if cache_key is None:
+            group = self.groups[group_index]
+            cfg = apply_overrides(self.cfg, group["overrides"], allow_groups=True)
+            overrides = [{key: value for key, value in self.members[index].items()
+                          if override_kind(key) == "batch"} for index in group["indices"]]
+            cache_key = _gpu_cache_key(cfg, overrides)
+            self._batch_cache_keys[group_index] = cache_key
+        cache_file = _cache_file()
+        try:
+            cache = json.loads(cache_file.read_text())
+        except (OSError, ValueError):
+            cache = {}
+        existing = cache.get(cache_key)
+        valid = isinstance(existing, dict) and existing.get("version") == 4
+        choice = min(size, existing["choice"]) if valid else size
+        group_count = len(self.groups[group_index]["indices"])
+        limit = max(group_count, existing.get("limit", 0)) if valid else group_count
+        cache[cache_key] = {"choice": choice, "limit": limit, "version": 4}
+        try:
+            _write_cache(cache_file, cache)
+        except OSError:
+            pass
 
     def run(self, resume: str | Path | None = None):
         """Execute batches, optionally resuming a sweep directory.
@@ -309,6 +368,7 @@ class Sweep:
         from polarism import __version__
 
         checkpoint = self.cfg.checkpoint
+        self._batch_cache_keys = {}
         source = resume or checkpoint.resume_from
         self.cfg = copy(self._requested_cfg)
         self.cfg.noise = replace(self.cfg.noise)
@@ -347,7 +407,7 @@ class Sweep:
                 overrides = [{key: value for key, value in self.members[index].items()
                               if override_kind(key) == "batch"} for index in indices]
                 compute_engine.configure(cfg.compute_engine)
-                size = (self._gpu_batch_size(cfg, overrides) if compute_engine.use_gpu
+                size = (self._gpu_batch_size(cfg, overrides, group_index) if compute_engine.use_gpu
                         else cfg.sweep.batch_size or len(indices))
                 if cfg.sweep.max_batch is not None:
                     size = min(size, cfg.sweep.max_batch)
@@ -355,24 +415,23 @@ class Sweep:
                     planned.append({"group": group_index, "indices": indices[offset:offset + size],
                                     "size": len(indices[offset:offset + size])})
             if manifest_path is not None:
-                mapping = [None] * len(self.members)
-                for batch_index, batch in enumerate(planned):
-                    for position, index in enumerate(batch["indices"]):
-                        mapping[index] = {"group": batch["group"], "batch": batch_index,
-                                          "position": position}
+                mapping, batch_sizes = _manifest_layout(planned, len(self.members))
                 manifest = {"format_version": 1, "polarism_version": __version__,
                             "mode": self.mode, "parameter_keys": list(self.members[0]),
                             "parameters": self.members, "members": mapping,
-                            "batches": planned, "batch_sizes": [batch["size"] for batch in planned],
+                            "batches": planned, "batch_sizes": batch_sizes,
                             "config_signature": _config_signature(self.cfg),
                             "seed": self.cfg.noise.seed,
                             "member_seeds": member_seeds}
                 _write_manifest(manifest_path, manifest)
 
         results = [None] * len(self.members)
-        for batch_index, batch in enumerate(planned):
+        batch_index = 0
+        while batch_index < len(planned):
+            batch = planned[batch_index]
             group = self.groups[batch["group"]]
             cfg = apply_overrides(self.cfg, group["overrides"], allow_groups=True)
+            compute_engine.configure(cfg.compute_engine)
             indices = batch["indices"]
             local = [{key: value for key, value in self.members[index].items()
                       if override_kind(key) == "batch"} for index in indices]
@@ -389,6 +448,7 @@ class Sweep:
             if batch_dir is not None:
                 batch_dir.mkdir(parents=True, exist_ok=True)
                 if output and (batch_dir / "complete").exists():
+                    batch_index += 1
                     continue
             if checkpoint_enabled and batch_dir is not None:
                 cfg.checkpoint.path = str(batch_dir / "checkpoint.h5")
@@ -396,9 +456,38 @@ class Sweep:
                                                (batch_dir / "checkpoint.h5").exists() else None)
             else:
                 cfg.checkpoint.resume_from = None
-            controller = SimulationController(cfg, members=local, output_dir=batch_dir if output else None,
-                                              member_indices=indices)
-            controller.run()
+            if compute_engine.use_gpu:
+                import cupy as cp
+
+                controller = None
+                try:
+                    controller = SimulationController(cfg, members=local, output_dir=batch_dir if output else None,
+                                                      member_indices=indices)
+                    controller.run()
+                except cp.cuda.memory.OutOfMemoryError as exc:
+                    del controller
+                    cp.fft.config.get_plan_cache().clear()
+                    cp.get_default_memory_pool().free_all_blocks()
+                    if len(indices) == 1:
+                        raise RuntimeError("one GPU sweep member exceeds available device memory") from exc
+                    midpoint = (len(indices) + 1) // 2
+                    halves = [indices[:midpoint], indices[midpoint:]]
+                    planned[batch_index:batch_index + 1] = [
+                        {"group": batch["group"], "indices": half, "size": len(half)}
+                        for half in halves
+                    ]
+                    if batch_dir is not None and batch_dir.exists():
+                        shutil.rmtree(batch_dir, ignore_errors=False)
+                    if manifest_path is not None:
+                        manifest["members"], manifest["batch_sizes"] = _manifest_layout(planned, len(self.members))
+                        manifest["batches"] = planned
+                        _write_manifest(manifest_path, manifest)
+                    self._cap_batch_cache(batch["group"], max(len(half) for half in halves))
+                    continue
+            else:
+                controller = SimulationController(cfg, members=local, output_dir=batch_dir if output else None,
+                                                  member_indices=indices)
+                controller.run()
             if controller._stop_requested:
                 return None
             if batch_dir is not None:
@@ -413,4 +502,5 @@ class Sweep:
                                           for field in fields)
                     results[index] = {"psi": compute_engine.to_cpu(member_psi).copy(),
                                       "reservoir": tuple(compute_engine.to_cpu(field).copy() for field in member_fields)}
+            batch_index += 1
         return load_results(run_dir) if output else results

@@ -1,10 +1,12 @@
 """Sweep construction and CPU execution tests."""
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 
-from polarism import Config, SimulationController, Sweep
+from polarism import Config, SimulationController, Sweep, load_results
 from polarism.sweep import _cache_file, _write_cache, autotune_batch_size
 
 
@@ -349,3 +351,118 @@ def test_gpu_member_physics_with_features_matches_separate(method, feature, grap
     finally:
         available_terms.clear()
         available_terms.update(saved)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("save_results", [False, True])
+def test_gpu_sweep_splits_oom_batches(tmp_path, monkeypatch, save_results):
+    from polarism.compute_engine import has_cuda_device
+    import polarism.sweep as sweep_module
+
+    if not has_cuda_device():
+        pytest.skip("CUDA device unavailable")
+    import cupy as cp
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    parameters = {"laser.P0": [0.2, 0.3, 0.4, 0.5, 0.6]}
+
+    def config(directory, batch_size):
+        cfg = small_config("rk4-cuda")
+        cfg.compute_engine.use_gpu = True
+        cfg.solver.precision = "single"
+        cfg.sweep.batch_size = batch_size
+        cfg.result.save_results = save_results
+        cfg.result.output_directory = str(directory)
+        if save_results:
+            cfg.result.save_hdf5 = True
+            cfg.result.save_psi = True
+            cfg.result.save_every = cfg.solver.dt
+        else:
+            cfg.checkpoint.every = cfg.solver.dt
+        return cfg
+
+    baseline = Sweep(config(tmp_path / "baseline", 2), parameters)
+    baseline_result = baseline.run()
+    if save_results:
+        with baseline_result:
+            expected = [baseline_result.member(i).fields["psi"][:].copy() for i in range(5)]
+    else:
+        expected = baseline_result
+
+    original_run = sweep_module.SimulationController.run
+
+    def oom_above_two(self):
+        if len(self._member_indices) > 2:
+            raise cp.cuda.memory.OutOfMemoryError(0, 0)
+        return original_run(self)
+
+    monkeypatch.setattr(sweep_module.SimulationController, "run", oom_above_two)
+    sweep = Sweep(config(tmp_path / "split", 4), parameters)
+    actual = sweep.run()
+    manifest = json.loads((sweep.run_directory / "sweep.json").read_text())
+    assert manifest["batch_sizes"] == [2, 2, 1]
+    assert [batch["indices"] for batch in manifest["batches"]] == [[0, 1], [2, 3], [4]]
+    for batch_index, batch in enumerate(manifest["batches"]):
+        assert (sweep.run_directory / f"batch_{batch_index:03d}" / "complete").exists()
+        for position, index in enumerate(batch["indices"]):
+            assert manifest["members"][index] == {"group": 0, "batch": batch_index,
+                                                   "position": position}
+    cache = json.loads(_cache_file().read_text())
+    assert cache[sweep._batch_cache_keys[0]]["choice"] == 2
+    next_cfg = config(tmp_path / "next", 4)
+    next_sweep = Sweep(next_cfg, parameters)
+    assert next_sweep._gpu_batch_size(next_cfg, next_sweep.members) == 2
+    if save_results:
+        with actual:
+            assert len(actual) == 5
+            for index in range(5):
+                np.testing.assert_array_equal(actual.member(index).fields["psi"][:], expected[index])
+        with load_results(sweep.run_directory) as reopened:
+            assert len(reopened) == 5
+            for index in range(5):
+                np.testing.assert_array_equal(reopened.member(index).fields["psi"][:], expected[index])
+    else:
+        assert len(actual) == 5
+        for member, reference in zip(actual, expected):
+            np.testing.assert_array_equal(member["psi"], reference["psi"])
+            for field, reference_field in zip(member["reservoir"], reference["reservoir"]):
+                np.testing.assert_array_equal(field, reference_field)
+
+
+@pytest.mark.gpu
+def test_gpu_sweep_one_member_oom_raises(tmp_path, monkeypatch):
+    from polarism.compute_engine import has_cuda_device
+    import polarism.sweep as sweep_module
+
+    if not has_cuda_device():
+        pytest.skip("CUDA device unavailable")
+    import cupy as cp
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    cfg = small_config("rk4-cuda")
+    cfg.compute_engine.use_gpu = True
+    cfg.sweep.batch_size = 1
+
+    def oom(self):
+        raise cp.cuda.memory.OutOfMemoryError(0, 0)
+
+    monkeypatch.setattr(sweep_module.SimulationController, "run", oom)
+    with pytest.raises(RuntimeError, match="one GPU sweep member exceeds available device memory") as error:
+        Sweep(cfg, {"laser.P0": [0.2]}).run()
+    assert isinstance(error.value.__cause__, cp.cuda.memory.OutOfMemoryError)
+
+
+@pytest.mark.gpu
+def test_gpu_sweep_measured_batch_limit(tmp_path, monkeypatch):
+    from polarism.compute_engine import has_cuda_device
+
+    if not has_cuda_device():
+        pytest.skip("CUDA device unavailable")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    cfg = small_config("rk4-cuda")
+    cfg.compute_engine.use_gpu = True
+    cfg.solver.precision = "single"
+    cfg.sweep.batch_size = None
+    sweep = Sweep(cfg, {"laser.P0": [0.2, 0.3, 0.4]})
+    limit = sweep._gpu_batch_size(cfg, sweep.members)
+    assert 1 <= limit <= len(sweep.members)
