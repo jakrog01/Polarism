@@ -1,10 +1,9 @@
 """Fused finite-difference RK4 solver."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Union
+from typing import TYPE_CHECKING
 
 from polarism.laser.pump_field import evaluate_pump
-from polarism.simulation_state import SimulationState
 from polarism.solver.abstract_solver import AbstractSolver, ACCEPTED, SolverCapabilities
 from polarism.solver.solver_registry import register_solver
 
@@ -47,7 +46,6 @@ class RK4FDMFusedSolver(AbstractSolver):
         description='Optimized FDM RK4 with pre-allocated buffers. Stage-coupled reservoir; numerically equivalent to rk4-fdm.',
     )
 
-    """Solve the model with fused finite-difference RK4."""
     def __init__(self, config: Config, grid: SimulationGrid, model):
         """Cache grid geometry, batched physics and reusable RK4 work arrays.
 

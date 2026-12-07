@@ -148,15 +148,17 @@ extern "C" __global__ void add_wigner_{suffix}(
     {real} angle = ({real})6.283185307179586476925286766559 * u2;
     {real} sn, cs;
     {sincos_fn}(angle, &sn, &cs);
-    {real} sigma = {sqrt_fn}(strength[member] *
-        (gamma[member] + scattering[member] * active[j]) * dt_over_4v);
+    {real} variance = strength[member] *
+        (gamma[member] + scattering[member] * active[j]) * dt_over_4v;
+    {real} sigma = {sqrt_fn}(variance > ({real})0 ? variance : ({real})0);
     psi[2*j] += sigma * radius * cs;
     psi[2*j+1] += sigma * radius * sn;
 }}
 """
 
 
-def cuda_source(precision: str, absorption: bool = False):
+def cuda_source(precision: str, absorption: bool = False, *, spinor: bool = False,
+                graph: bool = False, reservoir_components: int | None = None):
     """Substitute precision-specific arithmetic into the Philox CUDA kernel.
 
     Parameters
@@ -165,6 +167,13 @@ def cuda_source(precision: str, absorption: bool = False):
         ``'single'`` for float32 or ``'double'`` for float64.
     absorption : bool
         Include a spatial absorber density loss rate in 1/ps.
+    spinor : bool
+        Generate separate component streams and reservoir indexing.
+    graph : bool
+        Read the step from a CUDA graph base and offset.
+    reservoir_components : int or None
+        One shared or two component reservoir densities for a fused spinor
+        solver. None reads a density value for every field cell.
 
     Returns
     -------
@@ -201,6 +210,23 @@ def cuda_source(precision: str, absorption: bool = False):
             "gamma[member] + scattering[member] * active[j]",
             "gamma[member] + absorption_rate[j % spatial_n] + scattering[member] * active[j]",
         )
+    if spinor:
+        source = source.replace("int member = j / spatial_n;",
+            "int member = j / (2*spatial_n); int component = (j / spatial_n) % 2;")
+        source = source.replace("unsigned int d = 1U;",
+                                "unsigned int d = 1U + (unsigned int)component;")
+        source = source.replace("0x1p-24f", "5.960464477539063e-8f")
+        source = source.replace("0x1p-53", "1.1102230246251565e-16")
+        if reservoir_components is not None:
+            source = source.replace("active[j]",
+                f"active[(member*{reservoir_components}+(component*({reservoir_components}==2)))*spatial_n+j%spatial_n]")
+    if graph:
+        source = source.replace(
+            "unsigned long long step, int spatial_n, int total_n,",
+            "const unsigned long long* step_base, unsigned int step_offset, int spatial_n, int total_n,")
+        source = source.replace("    unsigned int b = (unsigned int)step;",
+            "    unsigned long long step = step_base[0] + step_offset;\n"
+            "    unsigned int b = (unsigned int)step;")
     return source
 
 
@@ -263,14 +289,15 @@ __device__ __forceinline__ void wigner_add(
     {real} angle = ({real})6.283185307179586476925286766559 * u2;
     {real} sn, cs;
     {sincos_fn}(angle, &sn, &cs);
-    {real} sigma = {sqrt_fn}(strength * (gamma + scattering * active) * dt_over_4v);
+    {real} variance = strength * (gamma + scattering * active) * dt_over_4v;
+    {real} sigma = {sqrt_fn}(variance > ({real})0 ? variance : ({real})0);
     *re += sigma * radius * cs;
     *im += sigma * radius * sn;
 }}
 """
 
 
-def device_source(precision: str, absorption: bool = False):
+def device_source(precision: str, absorption: bool = False, *, spinor: bool = False):
     """Render Philox and Wigner device functions for a fused CUDA kernel.
 
     Parameters
@@ -280,6 +307,8 @@ def device_source(precision: str, absorption: bool = False):
         ``cuda_source``, which raises ``ValueError`` for other values.
     absorption : bool
         Include a spatial absorber density loss rate in 1/ps.
+    spinor : bool
+        Select independent spinor component streams in the device function.
 
     Returns
     -------
@@ -309,30 +338,9 @@ def device_source(precision: str, absorption: bool = False):
             "gamma + scattering * active",
             "gamma + absorption_rate + scattering * active",
         )
+    if spinor:
+        source = source.replace("unsigned int cell,", "unsigned int cell, unsigned int component,")
+        source = source.replace("unsigned int d = 1U;", "unsigned int d = 1U + component;")
     return philox + source
 
 
-def gpu_philox4x32(counters, key: int):
-    """Evaluate the Philox word mapping on a CUDA device.
-
-    Parameters
-    ----------
-    counters : array_like
-        Counter words with trailing axis of length four.
-    key : int
-        Unsigned 64-bit Philox key.
-
-    Returns
-    -------
-    cupy.ndarray
-        Four uint32 output words per counter, matching input shape.
-    """
-    import cupy as cp
-
-    source = cuda_source("single")
-    kernel = cp.RawKernel(source, "philox_words")
-    words = cp.ascontiguousarray(counters, dtype=cp.uint32)
-    output = cp.empty_like(words)
-    n = words.size // 4
-    kernel(((n + 255) // 256,), (256,), (words, output, np.uint64(key), n))
-    return output

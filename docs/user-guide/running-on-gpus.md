@@ -13,7 +13,7 @@ compute_engine:
   gpu_device: 0
 ```
 
-Install `polarism[cuda12]` for CUDA 12 or `polarism[cuda13]` for CUDA 13, with a compatible driver. `gpu_device` is a zero-based index among devices visible to the process. With `CUDA_VISIBLE_DEVICES=2,3`, index `1` selects physical GPU 3. If CuPy or a device is unavailable, the compute engine falls back to NumPy and CUDA-only solvers cannot run.
+Install `polarism[cuda12]` for CUDA 12 or `polarism[cuda13]` for CUDA 13, with a compatible driver. `gpu_device` is a zero-based index among devices visible to the process. With `CUDA_VISIBLE_DEVICES=2,3`, index `1` selects physical GPU 3. If CuPy or a device is unavailable, the compute engine falls back to NumPy. `split-step-fft-cuda` requires an active CUDA GPU; `rk4-cuda`, `ifrk-fft-cuda`, and its `ifrk4-fft-cuda` alias warn and use CPU implementations.
 
 `rk4-cuda` supports periodic and closed-interval grids. `split-step-fft-cuda` and `ifrk-fft-cuda` require a periodic grid. `ifrk4-fft-cuda` is the fourth-order alias. See [Solver reference](../reference/solvers.md) for supported model features. `solver.precision` defaults to `double`; consumer GPUs can have much lower double-precision throughput. Compare accuracy and measured speed before choosing `single`.
 

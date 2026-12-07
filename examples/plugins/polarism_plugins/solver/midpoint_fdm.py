@@ -29,8 +29,8 @@ class MidpointFDMSolver(AbstractSolver):
 
         Returns
         -------
-        str
-            ACCEPTED step status after updating state.
+        StepReport
+            Accepted report after updating state.
         """
         dt = self.fixed_step_dt(dt)
         psi = state.field

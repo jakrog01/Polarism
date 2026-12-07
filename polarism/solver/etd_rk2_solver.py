@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Callable, Union
+from typing import TYPE_CHECKING, Union
 
 from polarism.config.dtype_utils import complex_dtype
 from polarism.dispersion import apply_spinor_matrix, spinor_matrix_exponential
 from polarism.laser.pump_field import evaluate_pump
-from polarism.simulation_state import SimulationState
 from polarism.solver.abstract_solver import AbstractSolver, ACCEPTED, SolverCapabilities
 from polarism.solver.solver_registry import register_solver
 
@@ -71,16 +70,6 @@ class ETDRK2Solver(AbstractSolver):
         hbar = self.batch_physics.get("hbar")
         m_eff = self.batch_physics.get("m_eff")
 
-        grid_type = grid.boundary
-        if grid_type != "periodic":
-            import warnings
-
-            warnings.warn(
-                f"ETD-RK2 solver uses FFT-based spectral method which assumes periodic "
-                f"boundaries, but grid_type='{grid_type}'. Results may be inaccurate. "
-                f"Consider using 'rk4-fdm' solver for non-periodic grids.",
-                UserWarning,
-            )
         self._spinor = model.components == 2
         if self._spinor:
             matrix = model.dispersion.matrix(grid, self.batch_physics, 2)

@@ -1,12 +1,11 @@
 """Split-step FFT solver."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Union
+from typing import TYPE_CHECKING, Union
 
 from polarism.config.dtype_utils import complex_dtype
 from polarism.laser.pump_field import evaluate_pump
 from polarism.dispersion import apply_spinor_matrix, spinor_matrix_exponential
-from polarism.simulation_state import SimulationState
 from polarism.solver.abstract_solver import AbstractSolver, ACCEPTED, SolverCapabilities
 from polarism.solver.solver_registry import register_solver
 
@@ -87,6 +86,9 @@ class SplitStepFFTSolver(AbstractSolver):
                 * (self.config.solver.dt / 2)
                 / self.batch_physics.get("hbar")
             )
+        self._kinetic_propagator_half = self._kinetic_propagator_half.astype(
+            complex_dtype(self.xp, getattr(config.solver, "precision", "double"))
+        )
 
     def _kinetic_half_step_fft(
         self, psi: Union[np.ndarray, cp.ndarray]
@@ -162,23 +164,24 @@ class SplitStepFFTSolver(AbstractSolver):
 
         state.field = self._kinetic_half_step_fft(state.field)
 
+        local_dt = dt / 2 if model.terms else dt
         rho = self.xp.abs(state.field) ** 2
         gain_loss = (R * nR - gamma_C) / 2.0 + self.xp.imag(potential) / hbar
-        x = 2 * gain_loss * dt
+        x = 2 * gain_loss * local_dt
         small = self.xp.abs(x) < 1e-6
-        phase_time = dt * self.xp.where(
+        phase_time = local_dt * self.xp.where(
             small,
             1 + x / 2 + x * x / 6,
             self.xp.expm1(x) / self.xp.where(small, 1, x),
         )
         phase = (
-            (self.xp.real(potential) + g_R * nR + g_I * nI) * dt
+            (self.xp.real(potential) + g_R * nR + g_I * nI) * local_dt
             + g_C * rho * phase_time
         ) / hbar
         if self._spinor:
             other_phase_time = self.xp.broadcast_to(phase_time, rho.shape)[:, ::-1]
             phase = phase + self.batch_physics.get("alpha_2") * rho[:, ::-1] * other_phase_time / hbar
-        state.field = state.field * self.xp.exp(gain_loss * dt - 1j * phase)
+        state.field = state.field * self.xp.exp(gain_loss * local_dt - 1j * phase)
         if model.terms:
             extra_energy, extra_rate = model.extra_coefficients(
                 state.field, res_state, state.t + dt / 2
@@ -190,6 +193,14 @@ class SplitStepFFTSolver(AbstractSolver):
                 half_field, res_state, state.t + dt / 2
             )
             state.field = state.field * self.xp.exp((extra_rate - 1j * extra_energy / hbar) * dt)
+            rho = self.xp.abs(state.field) ** 2
+            phase = (
+                (self.xp.real(potential) + g_R * nR + g_I * nI) * local_dt
+                + g_C * rho * phase_time
+            ) / hbar
+            if self._spinor:
+                phase = phase + self.batch_physics.get("alpha_2") * rho[:, ::-1] * other_phase_time / hbar
+            state.field = state.field * self.xp.exp(gain_loss * local_dt - 1j * phase)
 
         if model.noise is not None:
             model.noise.apply_arrays(state.field, nR, state.step)

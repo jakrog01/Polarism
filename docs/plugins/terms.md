@@ -62,13 +62,16 @@ Several terms are summed in configuration order.
 
 ### CUDA expression
 
-`rk4-cuda` requires `Term.cuda` for every configured extra term. The optional
+`rk4-cuda` and `split-step-fft-cuda` require `Term.cuda` for every configured
+extra term. `ifrk-fft-cuda` and `ifrk4-fft-cuda` require it only when a GPU
+fixed-step fused path can run. CPU IFRK and adaptive IFRK use the generic
+term interface and accept terms without a snippet. The optional
 `CudaSnippet(expression, arguments)` supplies a C expression for the real
 coefficient. `arguments` is a tuple of `(C type, name)` pairs; `{REAL}` in a
 type becomes `float` or `double`. A pointer argument can also specify
-`"shared"` or `"batched"` as a third item. The generator then loads the
-cell's value and makes it available under `name` in the expression. A pair
-with a pointer type leaves the full array available for explicit indexing.
+`"shared"`, `"batched"`, or `"raw"` as a third item. The generator loads a
+cell value for `"shared"` and `"batched"`; `"raw"` leaves the full pointer
+available for explicit indexing and is the default for a pointer pair.
 For `split-step-fft-cuda`, a `"shared"` pointer contains one value per spatial
 cell (`S`), while a `"batched"` pointer contains `(B, C, *S)` values in
 contiguous order. Spinor terms therefore require `(B, 2, *S)` for `"batched"`.
@@ -83,8 +86,7 @@ spatial index within a member, and `member` is its batch index. The solver
 evaluates the expression at every RK stage for RK solvers. `split-step-fft-cuda`
 evaluates CUDA terms at the local step midpoint, first on the local field and
 then on its midpoint predictor. Each solver adds the result according to the
-term's `category`. A term without a snippet remains usable with the NumPy
-solvers but is rejected for `rk4-cuda` and `split-step-fft-cuda` during validation.
+term's `category`.
 
 ## Configure
 
@@ -117,10 +119,10 @@ solver's own accuracy.
 | `rk4-fdm` | yes | added to `model.rhs` at every RK4 stage |
 | `ip-rk4` | yes | added to the nonlinear right-hand side at every stage |
 | `etd-rk2` | yes | added to the nonlinear right-hand side of predictor and corrector |
-| `split-step-fft` | yes | local factor `exp((G - iE/hbar) dt)` with a midpoint-evaluated coefficient; density-dependent extra terms keep second order in `dt` |
+| `split-step-fft` | yes | built-in local half-step, extra factor `exp((G - iE/hbar) dt)` with a midpoint-evaluated coefficient, then another built-in half-step; second order in `dt` for density-dependent coefficients |
 | `rk4-cuda` | with a `cuda` snippet | coefficient expression fused into each CUDA RK stage |
-| `split-step-fft-cuda` | with a CUDA snippet | local factor with a midpoint-evaluated coefficient; density-dependent extra terms keep second order in `dt` |
-| `ifrk-fft-cuda`, `ifrk4-fft-cuda` | with a CUDA snippet | evaluated at each RK stage |
+| `split-step-fft-cuda` | with a CUDA snippet | symmetric built-in half-steps around the midpoint-evaluated extra factor; second order in `dt` for density-dependent coefficients |
+| `ifrk-fft-cuda`, `ifrk4-fft-cuda` | yes; CUDA snippet required for GPU fixed steps | evaluated at each RK stage |
 | `rk4-fdm-fused` | no | rejected at validation |
 
 A plugin solver that integrates with `model.rhs` supports terms automatically.

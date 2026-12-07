@@ -1,4 +1,4 @@
-"""Matched truncated-Wigner noise for local rates and kinetic relaxation.
+"""Truncated-Wigner noise for local rates and kinetic relaxation.
 
 Rate channels use Philox stream ``8 + component``. Kinetic streams use
 ``16 + 8*component + edge_index``: x, y, and the two diagonals for finite
@@ -14,7 +14,7 @@ from polarism.noise.philox import counter_words, normal_pair, philox4x32, unit_c
 
 
 class ExtraVacuumNoise:
-    """Apply matched local-rate and periodic Laplacian vacuum increments.
+    """Apply local-rate and periodic Laplacian vacuum increments.
 
     The Laplacian map follows the actual eta operator: ``rk4-fdm``,
     ``rk4-fdm-fused`` and ``rk4-cuda`` use five-point differences unless
@@ -59,9 +59,14 @@ class ExtraVacuumNoise:
         method = config.solver.method
         self.stencil = ("spectral" if method in {"ip-rk4", "ifrk-fft-cuda", "ifrk4-fft-cuda"}
                         else config.solver.laplacian if method == "rk4-cuda" else "five-point")
-        self.k_squared = self.xp.asarray(grid.k_squared) if self.stencil == "spectral" else None
+        real_dtype = self.xp.float32 if self.precision == "single" else self.xp.float64
+        self.k_sqrt = (self.xp.sqrt(self.xp.asarray(grid.k_squared, dtype=real_dtype))
+                       if self.stencil == "spectral" else None)
         if compute_engine.use_gpu:
             self._kernel = self.xp.RawKernel(unit_complex_cuda_source(self.precision), "unit_complex_noise")
+            dtype = self.xp.complex64 if self.precision == "single" else self.xp.complex128
+            self._draw_buffer = self.xp.empty(self.shape, dtype=dtype)
+            self._laplacian_buffers = {}
 
     def _draw(self, member, step, stream):
         """Return unit complex white noise for one member and stream.
@@ -82,7 +87,7 @@ class ExtraVacuumNoise:
         """
         dtype = self.xp.complex64 if self.precision == "single" else self.xp.complex128
         if compute_engine.use_gpu:
-            result = self.xp.empty(self.shape, dtype=dtype)
+            result = self._draw_buffer
             args = (result.view(self.xp.float32 if self.precision == "single" else self.xp.float64).ravel(),
                     np.uint64(self.seeds[member]), np.uint64(step), np.uint32(stream), np.int32(self.spatial_n))
             self._kernel(((self.spatial_n + 255) // 256,), (256,), args)
@@ -109,8 +114,16 @@ class ExtraVacuumNoise:
         if self.stencil == "spectral":
             z = self._draw(member, step, stream)
             axes = tuple(range(-len(self.shape), 0))
-            return xp.fft.ifftn(xp.sqrt(self.k_squared) * xp.fft.fftn(z, axes=axes), axes=axes)
-        result = xp.zeros(self.shape, dtype=xp.complex64 if self.precision == "single" else xp.complex128)
+            return xp.fft.ifftn(self.k_sqrt * xp.fft.fftn(z, axes=axes), axes=axes)
+        if compute_engine.use_gpu:
+            key = (member, component)
+            if key not in self._laplacian_buffers:
+                dtype = xp.complex64 if self.precision == "single" else xp.complex128
+                self._laplacian_buffers[key] = xp.empty(self.shape, dtype=dtype)
+            result = self._laplacian_buffers[key]
+            result.fill(0)
+        else:
+            result = xp.zeros(self.shape, dtype=xp.complex64 if self.precision == "single" else xp.complex128)
         edges = [((-1,), self.spacing[-1], 0)]
         if len(self.shape) == 2:
             edges.append(((-2,), self.spacing[-2], 1))
@@ -128,7 +141,7 @@ class ExtraVacuumNoise:
         return result
 
     def apply(self, model, state, step):
-        """Add matched noise after one accepted solver step and clear FFT cache.
+        """Add rate and kinetic noise after one accepted step and clear FFT cache.
 
         Parameters
         ----------
@@ -148,14 +161,19 @@ class ExtraVacuumNoise:
         for member in range(field.shape[0]):
             if self.strength[member] == 0:
                 continue
-            prefactor = self.strength[member] * self.dt_over_4v
+            real_dtype = xp.float32 if self.precision == "single" else xp.float64
+            prefactor = real_dtype(self.strength[member] * self.dt_over_4v)
             for component in range(field.shape[1]):
                 if rate is not None:
                     z = self._draw(member, step, 8 + component)
-                    field[member, component] += xp.sqrt(prefactor * rate[member, component]) * z
+                    local_rate = xp.asarray(rate[member, component], dtype=real_dtype)
+                    field[member, component] += xp.sqrt(
+                        xp.maximum(real_dtype(0), prefactor * local_rate)) * z
                 if self.eta_hbar_over_m[member] != 0:
                     density = active if xp.ndim(active) == 0 else xp.broadcast_to(active, field.shape)[member, component]
+                    density = xp.asarray(density, dtype=real_dtype)
                     z = self._laplacian_noise(member, component, step)
-                    field[member, component] += xp.sqrt(
-                        prefactor * self.eta_hbar_over_m[member] * density) * z
+                    field[member, component] += xp.sqrt(xp.maximum(
+                        real_dtype(0),
+                        real_dtype(prefactor * self.eta_hbar_over_m[member]) * density)) * z
         state.invalidate_psi_k()

@@ -162,6 +162,36 @@ def test_rate_variance_and_stream_independence(gain):
     assert not np.array_equal(extra._draw(0, 4, 8), re + 1j * im)
 
 
+def test_rate_and_eta_component_streams_are_distinct_at_large_step():
+    compute_engine.xp = np
+    compute_engine.use_gpu = False
+    cfg = _config()
+    grid = _grid(cfg, (4096,))
+    extra = ExtraVacuumNoise(cfg, grid, [cfg], ())
+    step = (1 << 33) + 7
+    streams = (8, 9, 16, 17, 24, 25)
+    draws = [extra._draw(0, step, stream) for stream in streams]
+    for left in range(len(draws)):
+        for right in range(left + 1, len(draws)):
+            assert not np.array_equal(draws[left], draws[right])
+            assert abs(float(np.vdot(draws[left], draws[right]).real / grid.nx)) < 0.06
+
+
+def test_negative_extra_rate_and_density_are_clamped():
+    compute_engine.xp = np
+    compute_engine.use_gpu = False
+    cfg = _config()
+    grid = _grid(cfg, (8,))
+    extra = ExtraVacuumNoise(cfg, grid, [cfg], (ConstantRate({"rate": 0.1}, grid, None),))
+    field = np.zeros((1, 1, 8), dtype=np.complex128)
+    reservoir = SimpleNamespace(get_state=lambda: (), get_active_density=lambda _: -np.ones(field.shape))
+    model = SimpleNamespace(reservoir=reservoir,
+                            extra_population_noise_rate=lambda *_: -np.ones(field.shape))
+    state = SimpleNamespace(field=field, t=0.0, invalidate_psi_k=lambda: None)
+    extra.apply(model, state, 3)
+    np.testing.assert_array_equal(field, 0)
+
+
 def test_rate_channels_add_without_cancellation():
     compute_engine.xp = np
     field = np.zeros((2, 2, 8), dtype=np.complex128)
@@ -281,8 +311,8 @@ def test_stationary_vacuum_density(channel, monkeypatch):
     controller = SimulationController(cfg, members=members)
     vacuum = cfg.noise.stochastic_strength / (2 * controller.grid.dx)
     rng = np.random.default_rng(42)
-    initial = np.sqrt(vacuum / 2) * (rng.normal(size=(16, 64)) + 1j * rng.normal(size=(16, 64)))
-    controller.set_initial_state(initial, reservoir_state=(np.ones((16, 64)),))
+    initial = np.sqrt(vacuum / 2) * (rng.normal(size=(16, 1, 64)) + 1j * rng.normal(size=(16, 1, 64)))
+    controller.set_initial_state(initial, reservoir_state=(np.ones((16, 1, 64)),))
     controller.solver.advance(controller.model, controller.state, 600)
     density = np.mean(np.abs(controller.state.field) ** 2)
     assert density == pytest.approx(vacuum, rel=0.10)

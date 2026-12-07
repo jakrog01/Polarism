@@ -104,16 +104,16 @@ class CudaPumpCombiner:
         samples : int
             Number of time samples held in the coefficient buffer.
         shape : tuple[int, ...] or None
-            Optional canonical ``(batch, component, ny, nx)`` output shape;
-            selects shared or batched envelopes.
+            Optional canonical ``(batch, component, *spatial)`` output shape;
+            selects shared or batched envelopes in one or two dimensions.
 
         Raises
         ------
         ValueError
-            If a batched envelope has neither shared 2D nor full output size.
+            If a batched envelope has neither shared spatial nor full output size.
         """
         envelopes = tuple(term[0] for term in terms)
-        batched = shape is not None and len(shape) == 4
+        batched = shape is not None
         member_coefficients = batched and any(np.ndim(term[1](0.0)) != 0 for term in terms)
         changed = (self._envelopes is None or len(envelopes) != len(self._envelopes)
                    or any(a is not b for a, b in zip(envelopes, self._envelopes))
@@ -127,9 +127,9 @@ class CudaPumpCombiner:
                 arrays = [self.xp.ascontiguousarray(
                     self.xp.asarray(e, dtype=self.dtype)).ravel() for e in envelopes]
                 sizes = np.asarray([a.size for a in arrays], dtype=np.int32)
-                spatial_n = shape[-2] * shape[-1]
+                spatial_n = int(np.prod(shape[2:]))
                 if any(size not in (spatial_n, self.n) for size in sizes):
-                    raise ValueError("pump envelope must be shared 2-D or batched 4-D")
+                    raise ValueError("pump envelope must be shared spatial or full batched size")
                 offsets = np.zeros(len(arrays), dtype=np.int32)
                 offsets[1:] = np.cumsum(sizes[:-1])
                 self.env = self.xp.concatenate(arrays)
@@ -158,7 +158,7 @@ class CudaPumpCombiner:
             self._member_kernel = kernel
         self._member_coefficients = member_coefficients
         self._members = shape[0] if batched else 1
-        self._spatial_n = shape[-2] * shape[-1] if batched else self.n
+        self._spatial_n = int(np.prod(shape[2:])) if batched else self.n
         if not hasattr(self, "out") or len(self.out) != outputs:
             self.out = tuple(self.xp.empty(self.n, self.dtype) for _ in range(outputs))
         size = samples * len(terms) * (self._members if member_coefficients else 1)

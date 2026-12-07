@@ -39,7 +39,9 @@ class StepController:
 
         self.dt_max = solver.config.solver.dt_max
         self.h_next = min(solver.config.solver.dt, self.dt_max or math.inf)
-        tableau = getattr(solver, "tableau", TABLEAUS[solver.config.solver.tableau])
+        tableau = getattr(solver, "tableau", None)
+        if tableau is None:
+            tableau = TABLEAUS[solver.config.solver.tableau]
         self.k = min(tableau.order, tableau.embedded_order) + 1
         self.err_prev = 1.0
         self.no_growth = False
@@ -67,9 +69,11 @@ class StepController:
         Returns
         -------
         dict[str, int or float]
-            Proposed step in ps, previous normalized error and statistics.
+            Proposed step in ps, previous normalized error, growth inhibition,
+            and statistics.
         """
         return dict(h_next=self.h_next, err_prev=self.err_prev,
+                    no_growth=self.no_growth,
                     **self.statistics)
 
     def load_state_dict(self, values):
@@ -82,7 +86,7 @@ class StepController:
         """
         self.h_next = float(values["h_next"])
         self.err_prev = float(values["err_prev"])
-        self.no_growth = False
+        self.no_growth = bool(values["no_growth"])
         self.accepted = int(values["accepted"])
         self.rejected = int(values["rejected"])
         self.dt_min = float(values["dt_min"])
@@ -117,12 +121,13 @@ class StepController:
             If the remaining interval is below floating-point time resolution.
         """
         proposal = self.h_next
-        clamped = proposal >= target - state.t
+        clamped = proposal >= (target - state.t) * (1 - 1e-12)
         h = target - state.t if clamped else proposal
         if h < 16 * sys.float_info.epsilon * max(1, abs(state.t)):
             raise RuntimeError(f"adaptive step size underflow at t={state.t}")
         report = solver.step(model, state, h)
-        if report.accepted and clamped:
+        if report.accepted and (clamped or target - state.t <=
+                                16 * sys.float_info.epsilon * max(1, abs(target))):
             state.t = target
         error = report.error
         if error is None or not math.isfinite(error) or error < 0:

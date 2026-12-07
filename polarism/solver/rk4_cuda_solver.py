@@ -2538,6 +2538,7 @@ class RK4CudaSolver(AbstractSolver):
         grid_types=frozenset({"periodic", "closed-interval"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
         custom_reservoirs="unsupported", potential=True,
         kinetic_relaxation=True, dispersion=frozenset({"parabolic"}), terms=True,
+        cuda=True,
         coherent_drive=True, time_dependent_potential=True,
         noise=frozenset({"none", "wigner"}),
         quantitative_reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -2917,23 +2918,9 @@ class RK4CudaSolver(AbstractSolver):
             from polarism.noise.philox import cuda_source
 
             noise_source = cuda_source(config.solver.precision,
-                                       model.noise.absorption_rate is not None)
-            noise_source = noise_source.replace(
-                "int member = j / spatial_n;",
-                "int member = j / (2*spatial_n); int component = (j / spatial_n) % 2;")
-            noise_source = noise_source.replace(
-                "unsigned int d = 1U;", "unsigned int d = 1U + (unsigned int)component;")
-            noise_source = noise_source.replace("0x1p-24f", "5.960464477539063e-8f")
-            noise_source = noise_source.replace("0x1p-53", "1.1102230246251565e-16")
-            noise_source = noise_source.replace("active[j]",
-                f"active[(member*{model.reservoir_components}+(component*({model.reservoir_components}==2)))*spatial_n+j%spatial_n]")
-            noise_source = noise_source.replace(
-                "unsigned long long step, int spatial_n, int total_n,",
-                "const unsigned long long* step_base, unsigned int step_offset, int spatial_n, int total_n,")
-            noise_source = noise_source.replace(
-                "    unsigned int b = (unsigned int)step;",
-                "    unsigned long long step = step_base[0] + step_offset;\n"
-                "    unsigned int b = (unsigned int)step;")
+                                       model.noise.absorption_rate is not None,
+                                       spinor=True, graph=True,
+                                       reservoir_components=model.reservoir_components)
             self._spinor_noise_graph_kernel = self.xp.RawKernel(
                 noise_source, f"add_wigner_{config.solver.precision}")
             self._spinor_noise_base = self.xp.zeros(1, dtype=self.xp.uint64)

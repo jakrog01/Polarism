@@ -1,12 +1,11 @@
 """Interaction-picture RK4 solver."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Union
+from typing import TYPE_CHECKING
 
 from polarism.config.dtype_utils import complex_dtype, real_dtype
 from polarism.dispersion import apply_spinor_matrix, spinor_matrix_exponential
 from polarism.laser.pump_field import evaluate_pump
-from polarism.simulation_state import SimulationState
 from polarism.solver.abstract_solver import AbstractSolver, ACCEPTED, SolverCapabilities
 from polarism.solver.solver_registry import register_solver
 
@@ -246,7 +245,7 @@ class IPRK4Solver(AbstractSolver):
             r0 + (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
             for r0, k1, k2, k3, k4 in zip(res0, k1_res, k2_res, k3_res, k4_res)
         )
-        reservoir.set_state(tuple(self.xp.maximum(x, 0) for x in res_new))
+        reservoir.set_state(res_new)
         state.step += 1
         state.t = state.t0 + state.step * dt
         return ACCEPTED

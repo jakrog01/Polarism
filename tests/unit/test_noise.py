@@ -12,7 +12,7 @@ import pytest
 from polarism.compute_engine import compute_engine, has_cuda_device
 from polarism.config.simulation_parameters import ComputeEngineParameters
 from polarism.config.validation import ConfigValidationError, validate_config
-from polarism.noise.philox import counter_words, gpu_philox4x32, philox4x32
+from polarism.noise.philox import counter_words, cuda_source, normal_pair, philox4x32
 from polarism.noise.stochastic import NoiseApplier
 from polarism.simulation_controller import SimulationController
 from polarism.sweep import Sweep
@@ -25,6 +25,18 @@ CPU_SOLVERS = (
     "ip-rk4", "etd-rk2", "ifrk-fft-cuda", "ifrk4-fft-cuda",
 )
 GPU_SOLVERS = CPU_SOLVERS + ("split-step-fft-cuda",)
+
+
+def gpu_philox4x32(counters, key: int):
+    import cupy as cp
+
+    source = cuda_source("single")
+    kernel = cp.RawKernel(source, "philox_words")
+    words = cp.ascontiguousarray(counters, dtype=cp.uint32)
+    output = cp.empty_like(words)
+    n = words.size // 4
+    kernel(((n + 255) // 256,), (256,), (words, output, np.uint64(key), n))
+    return output
 
 
 def noise_config(**changes):
@@ -71,6 +83,113 @@ def test_philox_step_and_stream_change_words():
     another_stream = philox4x32(counter_words(cells, 0, 2), 42)
     assert not np.array_equal(first, second)
     assert not np.array_equal(first, another_stream)
+
+
+@pytest.mark.parametrize("precision", ("single", "double"))
+def test_normal_pair_independent_gaussian_components(precision):
+    words = philox4x32(counter_words(np.arange(1 << 17), 9), 42)
+    re, im = normal_pair(words, precision)
+    for component in (re, im):
+        assert abs(float(component.mean())) < 0.015
+        assert abs(float(component.var()) - 1) < 0.02
+        assert abs(float(np.mean(component.astype(np.float64) ** 4)) - 3) < 0.1
+    assert abs(float(np.corrcoef(re, im)[0, 1])) < 0.015
+    assert abs(float(np.corrcoef(re ** 2, im ** 2)[0, 1])) < 0.015
+    endpoint = np.full((1, 4), 0xFFFFFFFF, dtype=np.uint32)
+    end_re, end_im = normal_pair(endpoint, precision)
+    assert np.isfinite(end_re).all() and np.isfinite(end_im).all()
+
+
+def test_wigner_component_streams_are_independent():
+    compute_engine.xp = np
+    compute_engine.use_gpu = False
+    cfg = noise_config(physics__gamma_C=1.0)
+    grid = SimpleNamespace(shape=(1 << 15,), spacing=(1.0,))
+    field = np.zeros((1, 2, *grid.shape), dtype=np.complex128)
+    NoiseApplier(cfg, grid).apply_arrays(field, 0, (1 << 33) + 5)
+    assert not np.array_equal(field[0, 0], field[0, 1])
+    assert abs(float(np.vdot(field[0, 0], field[0, 1]).real /
+                     np.vdot(field[0, 0], field[0, 0]).real)) < 0.02
+
+
+def test_negative_wigner_variance_is_clamped():
+    compute_engine.xp = np
+    compute_engine.use_gpu = False
+    cfg = noise_config(physics__gamma_C=0.1, physics__R=0.5)
+    grid = SimpleNamespace(shape=(8,), spacing=(1.0,))
+    field = np.zeros((1, 1, 8), dtype=np.complex128)
+    NoiseApplier(cfg, grid).apply_arrays(field, np.full(field.shape, -1.0), 2)
+    np.testing.assert_array_equal(field, 0)
+
+
+@pytest.mark.parametrize("precision", ("single", "double"))
+@pytest.mark.parametrize("absorption", (False, True))
+@pytest.mark.parametrize("reservoir_components", (1, 2))
+def test_spinor_graph_source_matches_existing_specialization(
+        precision, absorption, reservoir_components):
+    expected = cuda_source(precision, absorption)
+    expected = expected.replace(
+        "int member = j / spatial_n;",
+        "int member = j / (2*spatial_n); int component = (j / spatial_n) % 2;")
+    expected = expected.replace("unsigned int d = 1U;",
+                                "unsigned int d = 1U + (unsigned int)component;")
+    expected = expected.replace("0x1p-24f", "5.960464477539063e-8f")
+    expected = expected.replace("0x1p-53", "1.1102230246251565e-16")
+    expected = expected.replace("active[j]",
+        f"active[(member*{reservoir_components}+(component*({reservoir_components}==2)))*spatial_n+j%spatial_n]")
+    expected = expected.replace(
+        "unsigned long long step, int spatial_n, int total_n,",
+        "const unsigned long long* step_base, unsigned int step_offset, int spatial_n, int total_n,")
+    expected = expected.replace("    unsigned int b = (unsigned int)step;",
+        "    unsigned long long step = step_base[0] + step_offset;\n"
+        "    unsigned int b = (unsigned int)step;")
+    assert cuda_source(precision, absorption, spinor=True, graph=True,
+                       reservoir_components=reservoir_components) == expected
+    assert "1U + (unsigned int)component" in expected
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("density_shape", ((2, 1, 1), (1, 1, 64)))
+def test_scalar_cuda_density_broadcast_and_dtype(density_shape, use_gpu):
+    if not use_gpu or not has_cuda_device():
+        pytest.skip("CUDA device unavailable")
+    import cupy as cp
+
+    cfg = noise_config(solver__precision="single", physics__R=0.5,
+                       physics__gamma_C=0.1)
+    grid = SimpleNamespace(shape=(64,), spacing=(1.0,))
+    density = np.arange(np.prod(density_shape), dtype=np.float64).reshape(density_shape) / 10
+    compute_engine.xp = np
+    compute_engine.use_gpu = False
+    cpu = np.zeros((2, 1, 64), dtype=np.complex64)
+    NoiseApplier(cfg, grid, members=[cfg, cfg]).apply_arrays(cpu, density, 3)
+    compute_engine.configure(ComputeEngineParameters(use_gpu=True))
+    gpu = cp.zeros_like(cp.asarray(cpu))
+    applier = NoiseApplier(cfg, grid, members=[cfg, cfg])
+    applier.apply_arrays(gpu, cp.asarray(density), 3)
+    np.testing.assert_allclose(cp.asnumpy(gpu), cpu, rtol=2e-6, atol=2e-6)
+    assert applier._active_buffer.shape == gpu.shape
+
+
+@pytest.mark.gpu
+def test_spinor_cuda_density_broadcast_and_negative_variance(use_gpu):
+    if not use_gpu or not has_cuda_device():
+        pytest.skip("CUDA device unavailable")
+    import cupy as cp
+
+    cfg = noise_config(solver__precision="single", physics__R=0.5,
+                       physics__gamma_C=0.1)
+    grid = SimpleNamespace(shape=(64,), spacing=(1.0,))
+    density = np.array([[[0.5]], [[-1.0]]], dtype=np.float64)
+    compute_engine.xp = np
+    compute_engine.use_gpu = False
+    cpu = np.zeros((2, 2, 64), dtype=np.complex64)
+    NoiseApplier(cfg, grid, members=[cfg, cfg]).apply_arrays(cpu, density, 3)
+    compute_engine.configure(ComputeEngineParameters(use_gpu=True))
+    gpu = cp.zeros_like(cp.asarray(cpu))
+    NoiseApplier(cfg, grid, members=[cfg, cfg]).apply_arrays(gpu, cp.asarray(density), 3)
+    np.testing.assert_allclose(cp.asnumpy(gpu), cpu, rtol=2e-6, atol=2e-6)
+    np.testing.assert_array_equal(cp.asnumpy(gpu)[1], 0)
 
 
 @pytest.mark.gpu

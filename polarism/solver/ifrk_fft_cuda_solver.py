@@ -1,4 +1,4 @@
-"""Fixed-step Lawson integrating-factor Runge-Kutta solver."""
+"""Lawson integrating-factor Runge-Kutta solver."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -30,6 +30,11 @@ class IFRKFFTCudaSolver(AbstractSolver):
     built-in or quantitative plugin reservoirs are supported. The generic
     path also supports CPU; a fused CuPy path handles eligible reservoirs.
     Accepted steps advance field, reservoir, time and tick.
+
+    The generic fixed-step spinor path caches up to one
+    ``(M, 2, 2, *S)`` complex array per distinct ``(fraction, h)`` tableau
+    pair, including up to 68 arrays for ``vern9``. Adaptive mode does not
+    retain these phases.
     """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),
@@ -39,6 +44,7 @@ class IFRKFFTCudaSolver(AbstractSolver):
         coherent_drive=True, time_dependent_potential=True,
         noise=frozenset({"none", "wigner"}),
         adaptive=True,
+        cuda=True,
         quantitative_reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
         description='FFT interaction-picture RK solver with selectable tableau. Stage-coupled reservoir and cuFFT fused stages for supported GPU cases. Evaluates kinetic_relaxation_eta in nonlinear RHS. Spectral production path for periodic grids; use a wide CAP absorber for open boundaries.',
     )
@@ -109,7 +115,7 @@ class IFRKFFTCudaSolver(AbstractSolver):
             return None
         if getattr(self.xp, "__name__", "") != "cupy":
             return None
-        if self._spinor and any(term.cuda is None for term in self._model_features.terms):
+        if any(term.cuda is None for term in self._model_features.terms):
             return None
         if self._fused is None:
             from polarism.solver.ifrk_cuda_fused import FusedIFRK
@@ -313,7 +319,8 @@ class IFRKFFTCudaSolver(AbstractSolver):
                                      error5 / xp.sqrt(xp.where(denominator > 0, denominator, 1) * count), 0)
         else:
             member_errors = xp.sqrt(error5 / count)
-        return float(xp.max(member_errors))
+        error = float(xp.max(member_errors))
+        return error if np.isfinite(error) else 1e300
 
     def step(self, model, state, dt=None):
         """Advance coupled field and reservoir through one Lawson RK step.
@@ -376,11 +383,8 @@ class IFRKFFTCudaSolver(AbstractSolver):
         """
         if self.config.solver.adaptive:
             return super().advance(model, state, n_steps)
-        potential = model.potential
-        pump = model.pump
         reservoir = model.reservoir
         boundary_condition = model.boundary
-        start_step = state.step
         self.batch_physics.check(state.field_k if state._field is None else state.field,
                                  getattr(state, "components", 1))
         if n_steps <= 0:

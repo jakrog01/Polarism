@@ -16,6 +16,7 @@ def make_initial_psi(
     seed: Optional[int] = None,
     cdtype=None,
     rdtype=None,
+    stream: int = 0,
 ):
     """Generate the initial wavefunction for a polariton GPE simulation.
 
@@ -53,6 +54,8 @@ def make_initial_psi(
         RNG seed.  ``None`` → non-deterministic.  Random draws always come
         from NumPy on the host and are then copied to *xp*, so the same seed
         gives the same noise on CPU and GPU.
+    stream : int
+        Independent initial-field stream. Zero preserves the scalar sequence.
     cdtype : dtype or None
         Target complex dtype.  Defaults to ``xp.complex128``.
     rdtype : dtype or None
@@ -78,7 +81,8 @@ def make_initial_psi(
     if mode == "none":
         return xp.zeros(shape, dtype=cdtype)
 
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(seed if stream == 0 or seed is None
+                                else np.random.SeedSequence([seed, stream]))
 
     if mode == "legacy_positive_uniform":
         psi = eps * (
@@ -88,6 +92,8 @@ def make_initial_psi(
         return psi.astype(cdtype)
 
     if mode == "complex_gaussian_zero_mean":
+        if np.prod(shape) < 2 and eps != 0:
+            raise ValueError("complex_gaussian_zero_mean requires at least two cells")
         re = xp.asarray(rng.standard_normal(shape).astype(rdtype))
         im = xp.asarray(rng.standard_normal(shape).astype(rdtype))
         psi = re + 1j * im

@@ -99,6 +99,7 @@ class NoiseApplier:
                 cuda_source(suffix, self.absorption_rate is not None), f"add_wigner_{suffix}")
             if self.absorption_rate is not None:
                 self._device_absorption_rate = self.absorption_rate
+            self._active_buffer = None
 
     def apply_arrays(self, field, active_density, step: int):
         """Add one in-place complex Gaussian increment to a real-space field.
@@ -111,7 +112,7 @@ class NoiseApplier:
         field : ndarray
             Mutable complex field, axes ``(batch, component, *space)``.
         active_density : ndarray or scalar
-            Active reservoir density broadcastable to ``field``; scalar zero
+            Active reservoir density broadcastable to ``field``; any scalar
             selects no reservoir contribution. Units match the model density.
         step : int
             Global accepted step index used in the Philox counter.
@@ -122,22 +123,28 @@ class NoiseApplier:
             total_n = int(field.size)
             dtype = self.xp.float32 if self.precision == "single" else self.xp.float64
             if self.xp.ndim(active_density) == 0:
-                active_density = self.xp.zeros(field.shape, dtype=dtype)
+                if self._active_buffer is None or self._active_buffer.shape != field.shape:
+                    self._active_buffer = self.xp.zeros(field.shape, dtype=dtype)
+                else:
+                    self._active_buffer.fill(0)
+                active_density = self._active_buffer
+            else:
+                density = self.xp.asarray(active_density)
+                if density.shape == field.shape and density.dtype == dtype and density.flags.c_contiguous:
+                    active_density = density
+                else:
+                    if self._active_buffer is None or self._active_buffer.shape != field.shape:
+                        self._active_buffer = self.xp.empty(field.shape, dtype=dtype)
+                    self.xp.copyto(self._active_buffer, self.xp.broadcast_to(density, field.shape))
+                    active_density = self._active_buffer
             kernel = self._kernel
             if field.shape[1] == 2:
                 if not hasattr(self, "_spinor_kernel"):
-                    source = cuda_source(self.precision, self.absorption_rate is not None).replace(
-                        "int member = j / spatial_n;",
-                        "int member = j / (2*spatial_n); int component = (j / spatial_n) % 2;")
-                    source = source.replace("unsigned int d = 1U;",
-                                            "unsigned int d = 1U + (unsigned int)component;")
-                    source = source.replace("0x1p-24f", "5.960464477539063e-8f")
-                    source = source.replace("0x1p-53", "1.1102230246251565e-16")
+                    source = cuda_source(self.precision, self.absorption_rate is not None,
+                                         spinor=True)
                     self._spinor_kernel = self.xp.RawKernel(source,
                                                              f"add_wigner_{self.precision}")
                 kernel = self._spinor_kernel
-                active_density = self.xp.ascontiguousarray(
-                    self.xp.broadcast_to(active_density, field.shape))
             args = (
                 field.view(dtype).ravel(), active_density.ravel(),
                 self._device_seeds, self._device_gamma, self._device_scattering,
@@ -151,6 +158,8 @@ class NoiseApplier:
         real_dtype = np.float32 if self.precision == "single" else np.float64
         absorption = (self.absorption_rate.reshape(-1)
                       if self.absorption_rate is not None else None)
+        density_field = (None if np.ndim(active_density) == 0 else
+                         np.broadcast_to(active_density, field.shape))
         for member in range(field.shape[0]):
             if self.strength[member] == 0.0:
                 continue
@@ -162,21 +171,21 @@ class NoiseApplier:
                     words = philox4x32(counter_words(np.arange(self.spatial_n), step, 1 + component),
                                        int(self.seeds[member]))
                     re, im = normal_pair(words, self.precision)
-                    density = (0 if np.ndim(active_density) == 0 else
-                               np.asarray(active_density[member, component if active_density.shape[1] == 2 else 0]).reshape(-1))
-                    sigma = np.sqrt(real_dtype(self.strength[member]) *
+                    density = (0 if density_field is None else
+                               density_field[member, component].reshape(-1))
+                    sigma = np.sqrt(np.maximum(real_dtype(0), real_dtype(self.strength[member]) *
                                     (loss + real_dtype(self.scattering[member]) * density)
-                                    * real_dtype(self.dt / (4.0 * self.volume)))
+                                    * real_dtype(self.dt / (4.0 * self.volume))))
                     field[member, component] += (sigma * (re + 1j * im)).reshape(field.shape[2:])
                 continue
             words = philox4x32(counter_words(np.arange(self.spatial_n), step),
                                int(self.seeds[member]))
             re, im = normal_pair(words, self.precision)
-            density = (0 if np.ndim(active_density) == 0 else
-                       np.asarray(active_density[member, 0]).reshape(-1))
-            sigma = np.sqrt(real_dtype(self.strength[member]) *
+            density = (0 if density_field is None else
+                       density_field[member, 0].reshape(-1))
+            sigma = np.sqrt(np.maximum(real_dtype(0), real_dtype(self.strength[member]) *
                             (loss + real_dtype(self.scattering[member]) * density)
-                            * real_dtype(self.dt / (4.0 * self.volume)))
+                            * real_dtype(self.dt / (4.0 * self.volume))))
             field[member, 0] += (sigma * (re + 1j * im)).reshape(field.shape[2:])
 
     def apply_to_state(self, state, reservoir, step: int):

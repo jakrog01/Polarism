@@ -68,6 +68,8 @@ class SolverCapabilities:
         Supported noise modes, including ``'none'`` and ``'wigner'``.
     adaptive : bool
         Whether embedded adaptive stepping is implemented.
+    cuda : bool
+        Whether the solver offers an optimized CUDA path.
     coherent_drive : bool
         Whether the rotating-frame coherent drive is supported.
     time_dependent_potential : bool
@@ -89,6 +91,7 @@ class SolverCapabilities:
     terms: bool = True
     noise: frozenset[str] = frozenset({"none", "wigner"})
     adaptive: bool = False
+    cuda: bool = False
     coherent_drive: bool = False
     time_dependent_potential: bool = False
     quantitative_reservoirs: frozenset[str] = _BUILTIN_RESERVOIRS
@@ -97,7 +100,10 @@ class SolverCapabilities:
     def __post_init__(self):
         for name in ("components", "ndim", "grid_types", "reservoirs",
                      "dispersion", "noise", "quantitative_reservoirs"):
-            object.__setattr__(self, name, frozenset(getattr(self, name)))
+            value = getattr(self, name)
+            if isinstance(value, str):
+                raise TypeError(f"SolverCapabilities.{name} must be a set, not str")
+            object.__setattr__(self, name, frozenset(value))
 
 
 DEFAULT_CAPABILITIES = SolverCapabilities(description="Plugin solver with undeclared capabilities.")
@@ -272,5 +278,7 @@ class AbstractSolver(ABC):
         for _ in range(n_steps):
             completed = state.step
             report = self.step(model, state)
-            if report.accepted and model.noise is not None and not self.injects_noise:
+            if not report.accepted:
+                raise RuntimeError(f"{type(self).__name__} rejected a fixed step")
+            if model.noise is not None and not self.injects_noise:
                 model.noise.apply_to_state(state, model.reservoir, completed)

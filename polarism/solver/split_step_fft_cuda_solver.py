@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import re
+import warnings
 
 from polarism.compute_engine import compute_engine
 from polarism.config.dtype_utils import complex_dtype, real_dtype
@@ -371,9 +372,7 @@ def spinor_local_source(precision: str, model: str, graph: bool = False,
 """) if noise else ""
     if noise:
         from polarism.noise.philox import device_source
-        prefix += device_source(precision, absorption).replace(
-            "unsigned int cell,", "unsigned int cell, unsigned int component,").replace(
-            "unsigned int d = 1U;", "unsigned int d = 1U + component;")
+        prefix += device_source(precision, absorption, spinor=True)
     body = r'''
 extern "C" __global__ void local_step(
     const real* psi, const real* a0, const real* b0,
@@ -515,6 +514,13 @@ extern "C" __global__ void local_step(
                 "        im[c]-=(real)0.5*dt*inv_hbar*drive_scale*drive_re[k];\n"
                 "        rho[c]=re[c]*re[c]+im[c]*im[c];")
         if terms:
+            local_start = body.index("        real x=(real)2*gain[c]*dt;")
+            local_end = body.index("    MIDDLE", local_start)
+            body = (body[:local_start] +
+                    re.sub(r"\bdt\b", "(dt*(real)0.5)", body[local_start:local_end]) +
+                    body[local_end:])
+            phase_start = body.index("    for (int c=0; c<2; ++c) {", local_start)
+            phase_loop = body[phase_start:body.index("    MIDDLE", phase_start)]
             middle = ("    for (int c=0; c<2; ++c) {\n"
                       "        int k=(member*2+c)*spatial_n+cell;\n"
                       "        real pre=re[c], pim=im[c], rho=pre*pre+pim*pim;\n"
@@ -543,6 +549,9 @@ extern "C" __global__ void local_step(
                        "        re[c]=amp*(pre*cs+pim*sn);\n"
                        "        im[c]=amp*(pim*cs-pre*sn);\n"
                        "    }\n")
+            middle += ("    for (int c=0; c<2; ++c) {\n"
+                       "        rho[c]=re[c]*re[c]+im[c]*im[c];\n"
+                       "    }\n" + phase_loop)
         if drive:
             middle += ("    for (int c=0; c<2; ++c) {\n"
                        "        int k=(member*2+c)*spatial_n+cell;\n"
@@ -612,6 +621,8 @@ def _feature_source(source, real, batched, terms, varying_potential, drive):
                           source[start:end])
     if count != 1:
         raise ValueError("Expected one nonlinear potential pair")
+    if terms:
+        call = call.replace("vi_scale, dt,", "vi_scale, dt*(real)0.5,")
     source = source[:start] + local + call + source[end:]
     insert = ""
     if terms:
@@ -651,6 +662,7 @@ def _feature_source(source, real, batched, terms, varying_potential, drive):
                    "    sincos(extra_phase, &extra_s, &extra_c);\n"
                    "    re = extra_amp*(pre*extra_c+pim*extra_s);\n"
                    "    im = extra_amp*(pim*extra_c-pre*extra_s);\n")
+        insert += call + "\n"
     if drive:
         insert += (f"    re += (real)0.5*dt*{inv_hbar}*drive_scale*drive_im[j];\n"
                    f"    im -= (real)0.5*dt*{inv_hbar}*drive_scale*drive_re[j];\n")
@@ -686,6 +698,7 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         grid_types=frozenset({"periodic"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
         custom_reservoirs="quantitative", potential=True,
         kinetic_relaxation=False, dispersion=frozenset({"parabolic"}), terms=True,
+        cuda=True,
         coherent_drive=True, time_dependent_potential=True,
         noise=frozenset({"none", "wigner"}),
         quantitative_reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -890,24 +903,31 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         active = reservoir.get_active_density(res_state)
         inactive = reservoir.get_inactive_density(res_state)
         potential = model.potential_at(midpoint) - (0 if model.drive is None else model.drive.energy)
+        local_dt = dt / 2 if model.terms else dt
         rho = xp.abs(field) ** 2
         gain = (self.batch_physics.get("R") * active - self.batch_physics.get("gamma_C")) / 2
         gain = gain + xp.imag(potential) / hbar
-        x = 2 * gain * dt
+        x = 2 * gain * local_dt
         small = xp.abs(x) < 1e-6
-        phase_time = dt * xp.where(small, 1 + x / 2 + x * x / 6,
+        phase_time = local_dt * xp.where(small, 1 + x / 2 + x * x / 6,
                                    xp.expm1(x) / xp.where(small, 1, x))
         phase = ((xp.real(potential) + self.batch_physics.get("g_R") * active
-                  + self.batch_physics.get("g_I") * inactive) * dt
+                  + self.batch_physics.get("g_I") * inactive) * local_dt
                  + self.batch_physics.get("g_C") * rho * phase_time) / hbar
         other_phase_time = xp.broadcast_to(phase_time, rho.shape)[:, ::-1]
         phase = phase + self.batch_physics.get("alpha_2") * rho[:, ::-1] * other_phase_time / hbar
-        field = field * xp.exp(gain * dt - 1j * phase)
+        field = field * xp.exp(gain * local_dt - 1j * phase)
         if model.terms:
             energy, rate = model.extra_coefficients(field, res_state, midpoint)
             half_field = field * xp.exp((rate - 1j * energy / hbar) * (dt / 2))
             energy, rate = model.extra_coefficients(half_field, res_state, midpoint)
             field = field * xp.exp((rate - 1j * energy / hbar) * dt)
+            rho = xp.abs(field) ** 2
+            phase = ((xp.real(potential) + self.batch_physics.get("g_R") * active
+                      + self.batch_physics.get("g_I") * inactive) * local_dt
+                     + self.batch_physics.get("g_C") * rho * phase_time) / hbar
+            phase = phase + self.batch_physics.get("alpha_2") * rho[:, ::-1] * other_phase_time / hbar
+            field = field * xp.exp(gain * local_dt - 1j * phase)
         field = (field + source_half).astype(delegate._kinetic_propagator_half.dtype,
                                             copy=False)
         delegate._reservoir_half_step(model, dt / 2, field,
@@ -1461,19 +1481,24 @@ class SplitStepFFTCudaSolver(AbstractSolver):
                             stream.synchronize()
                             pending_hosts.clear()
                 except Exception as exc:
-                    import sys
-                    self._graphs_failed = True
-                    self._graph_cache.clear()
-                    self._graph_signature = None
-                    print(f"split-step-fft-cuda: CUDA graphs unavailable ({exc}); using regular launches.",
-                          file=sys.stderr)
                     stream.synchronize()
+                    from cupy.cuda.runtime import CUDARuntimeError
+                    from cupy.cuda.compiler import CompileException
+                    from cupy.cuda import driver
                     if self._spinor:
                         self._spinor_spectral("inverse_half", spectrum_in, spec[0])
                     else:
                         xp.multiply(spectrum_in, self._conj_half, out=spec[0])
                     for target, source in zip(res[0], fields_in):
                         xp.copyto(target, source)
+                    if not isinstance(exc, (CUDARuntimeError, driver.CUDADriverError,
+                                            CompileException)):
+                        raise
+                    self._graphs_failed = True
+                    self._graph_cache.clear()
+                    self._graph_signature = None
+                    warnings.warn(f"split-step-fft-cuda: CUDA graphs unavailable ({exc}); "
+                                  "using regular launches.", RuntimeWarning)
                     done = 0
 
             if done < n_steps:

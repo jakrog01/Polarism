@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 import re
+import warnings
 
 from polarism.laser.pump_field import evaluate_pump
 
@@ -108,10 +109,11 @@ extern "C" __global__ void finish_res(
 """
 
 
-def _stage_finish_source(source, physics_fields):
+def _stage_finish_source(source, physics_fields, batched=False):
     signature = ("real ria, real rai, real kappa, real eta, int vr_n, int vi_n,"
                  " const real* batch_constants) {" if physics_fields else
-                 "real ria, real rai, real kappa, real eta) {")
+                 "real ria, real rai, real kappa, real eta, int vr_n, int vi_n) {"
+                 if batched else "real ria, real rai, real kappa, real eta) {")
     source = source.replace(
         signature,
         signature.replace(") {", ", const real* b, real* res_out) {")
@@ -152,7 +154,7 @@ def _stage_finish_source(source, physics_fields):
 
 def fused_source(real, model, eta, stages, fields, spatial_index, pump_index,
                  sincos, physics_fields=(), stage0_direct=False,
-                 finish_in_stage=False):
+                 finish_in_stage=False, batched=False):
     """Render scalar fused Lawson stage and reservoir CUDA kernels.
 
     Parameters
@@ -179,6 +181,8 @@ def fused_source(real, model, eta, stages, fields, spatial_index, pump_index,
         Whether the first stage reads input directly.
     finish_in_stage : bool
         Whether to merge reservoir completion into the stage kernel.
+    batched : bool
+        Whether scalar stage kernels receive separate potential array sizes.
 
     Returns
     -------
@@ -210,7 +214,18 @@ def fused_source(real, model, eta, stages, fields, spatial_index, pump_index,
             "    }",
         )
     if not physics_fields:
-        return _stage_finish_source(source, False) if finish_in_stage else source
+        if batched:
+            for marker, replacement in (
+                ("real ria, real rai, real kappa, real eta) {",
+                 "real ria, real rai, real kappa, real eta, int vr_n, int vi_n) {"),
+                ("vr[k % spatial_n]", "vr[k % vr_n]"),
+                ("vi[k % spatial_n]", "vi[k % vi_n]"),
+            ):
+                if source.count(marker) != 1:
+                    raise ValueError(f"IFRK scalar marker must occur exactly once: {marker}")
+                source = source.replace(marker, replacement, 1)
+        return (_stage_finish_source(source, False, batched)
+                if finish_in_stage else source)
     loads = {name: index for index, name in enumerate(physics_fields)}
     source = source.replace(
         "real dt, real phase_rate) {",
@@ -220,8 +235,11 @@ def fused_source(real, model, eta, stages, fields, spatial_index, pump_index,
         "real ria, real rai, real kappa, real eta, int vr_n, int vi_n,"
         " const real* batch_constants) {",
     )
-    source = source.replace("vr[k % spatial_n]", "vr[k % vr_n]")
-    source = source.replace("vi[k % spatial_n]", "vi[k % vi_n]")
+    for marker, replacement in (("vr[k % spatial_n]", "vr[k % vr_n]"),
+                                ("vi[k % spatial_n]", "vi[k % vi_n]")):
+        if source.count(marker) != 1:
+            raise ValueError(f"IFRK scalar marker must occur exactly once: {marker}")
+        source = source.replace(marker, replacement, 1)
     start, rest = source.split("    if (k >= n) return;", 1)
     combine, rest = rest.split('extern "C" __global__ void stage_rhs(', 1)
     if "phase_rate" in loads:
@@ -520,7 +538,8 @@ def spinor_feature_source(source, real, terms, varying_potential, drive):
     return source
 
 
-def _feature_source(source, real, terms, varying_potential, drive, batched):
+def _feature_source(source, real, terms, varying_potential, drive, batched,
+                    physics_fields=()):
     declarations = []
     if varying_potential:
         declarations.extend(("const real* cap_re", "const real* cap_im"))
@@ -586,9 +605,12 @@ def _feature_source(source, real, terms, varying_potential, drive, batched):
     source = source[:gain_line.start()] + f"    real gain = {gain};" + source[gain_line.end():]
     if drive:
         anchor = "    rhs[2*k] = out_re;"
+        if source.count(anchor) != 1:
+            raise ValueError("IFRK drive insertion marker must occur exactly once")
+        hbar_name = "inv_hbar_member" if "inv_hbar" in physics_fields else "inv_hbar"
         source = source.replace(anchor,
-            "    out_re += inv_hbar*drive_scale*drive_im[k];\n"
-            "    out_im -= inv_hbar*drive_scale*drive_re[k];\n" + anchor, 1)
+            f"    out_re += {hbar_name}*drive_scale*drive_im[k];\n"
+            f"    out_im -= {hbar_name}*drive_scale*drive_re[k];\n" + anchor, 1)
     return source
 
 
@@ -834,22 +856,9 @@ class FusedIFRK:
             if not hasattr(self, key):
                 from polarism.noise.philox import cuda_source
                 source = cuda_source(self.solver._precision,
-                                     self._noise.absorption_rate is not None)
-                source = source.replace("int member = j / spatial_n;",
-                    "int member = j / (2*spatial_n); int component = (j / spatial_n) % 2;")
-                source = source.replace("unsigned int d = 1U;",
-                                        "unsigned int d = 1U + (unsigned int)component;")
-                source = source.replace("0x1p-24f", "5.960464477539063e-8f")
-                source = source.replace("0x1p-53", "1.1102230246251565e-16")
-                source = source.replace("active[j]",
-                    f"active[(member*{self.res_components}+(component*({self.res_components}==2)))*spatial_n+j%spatial_n]")
-                if graph:
-                    source = source.replace(
-                        "unsigned long long step, int spatial_n, int total_n,",
-                        "const unsigned long long* step_base, unsigned int step_offset, int spatial_n, int total_n,")
-                    source = source.replace("    unsigned int b = (unsigned int)step;",
-                        "    unsigned long long step = step_base[0] + step_offset;\n"
-                        "    unsigned int b = (unsigned int)step;")
+                                     self._noise.absorption_rate is not None,
+                                     spinor=True, graph=graph,
+                                     reservoir_components=self.res_components)
                 setattr(self, key, self.xp.RawKernel(
                     source, f"add_wigner_{self.solver._precision}"))
             return getattr(self, key)
@@ -858,12 +867,7 @@ class FusedIFRK:
         if not hasattr(self, "_noise_graph"):
             from polarism.noise.philox import cuda_source
             source = cuda_source(self.solver._precision,
-                                 self._noise.absorption_rate is not None).replace(
-                "unsigned long long step, int spatial_n, int total_n,",
-                "const unsigned long long* step_base, unsigned int step_offset, int spatial_n, int total_n,")
-            source = source.replace("    unsigned int b = (unsigned int)step;",
-                                    "    unsigned long long step = step_base[0] + step_offset;\n"
-                                    "    unsigned int b = (unsigned int)step;")
+                                 self._noise.absorption_rate is not None, graph=True)
             self._noise_graph = self.xp.RawKernel(source, f"add_wigner_{self.solver._precision}")
         return self._noise_graph
 
@@ -910,7 +914,8 @@ class FusedIFRK:
                               sincos="sincosf" if self.real == xp.float32 else "sincos",
                               physics_fields=self._physics_fields,
                               stage0_direct=stage0_direct,
-                              finish_in_stage=finish_in_stage))
+                              finish_in_stage=finish_in_stage,
+                              batched=self._batched))
         if self._has_features:
             real_type = "float" if self.real == xp.float32 else "double"
             source = (spinor_feature_source(
@@ -919,7 +924,8 @@ class FusedIFRK:
                 if self.spinor else _feature_source(
                     source, real_type, self.model.terms,
                     self.model.time_dependent_potential,
-                    self.model.drive is not None, self._batched))
+                    self.model.drive is not None, self._batched,
+                    self._physics_fields))
         module = xp.RawModule(code=source, options=("--std=c++11",))
         kernels = {name: module.get_function(name)
                    for name in ("combine_k", "stage_rhs", "finish_res")}
@@ -989,7 +995,7 @@ class FusedIFRK:
                         np.int32(self.vr.size), np.int32(self.vi.size))
                        if self.spinor else
                        ((np.int32(self.vr.size), np.int32(self.vi.size)) + self._physics_arg
-                        if self._physics_fields else ()))
+                        if self._batched else ()))
         for i in range(self.s):
             if i == 0 and self._stage0_direct:
                 self._plan.fft(spectrum_in, stage_psi, cufft.CUFFT_INVERSE)
@@ -1252,13 +1258,19 @@ class FusedIFRK:
                             stream.synchronize()
                             pending_hosts.clear()
                 except Exception as exc:
-                    import sys
+                    stream.synchronize()
+                    from cupy.cuda.runtime import CUDARuntimeError
+                    from cupy.cuda.compiler import CompileException
+                    from cupy.cuda import driver
+                    self._copy_in(state, reservoir)
+                    if not isinstance(exc, (CUDARuntimeError, driver.CUDADriverError,
+                                            CompileException)):
+                        raise
                     self._graphs_failed = True
                     self._graph_cache.clear()
-                    print(f"ifrk-fft-cuda: CUDA graphs unavailable ({exc}); using regular launches.",
-                          file=sys.stderr)
-                    stream.synchronize()
-                    self._copy_in(state, reservoir)
+                    self._graph_signature = None
+                    warnings.warn(f"ifrk-fft-cuda: CUDA graphs unavailable ({exc}); "
+                                  "using regular launches.", RuntimeWarning)
                     done = 0
             for k in range(done, n_steps):
                 t = state.t0+(start_step+k)*self.host_dt
@@ -1281,14 +1293,7 @@ class FusedIFRK:
                     stream.synchronize()
                     pending_hosts.clear()
             index = (n_steps-done) % 2
-            if self.solver._can_skip_after_step(boundary_condition):
-                self._copy_out(index, reservoir, state)
-            else:
-                state.field = None
-                state.field_k = spec[index].copy()
-                state.field = boundary_condition.after_step_action(state.field)
-                state.field_k = self._fft_forward(state.field, plan=self._plan)
-                reservoir.set_state(tuple(field.copy() for field in res[index]))
+            self._copy_out(index, reservoir, state)
             stream.synchronize()
         state.step = start_step + n_steps
         state.t = state.t0 + state.step * self.host_dt

@@ -95,7 +95,11 @@ def check_solver_compatibility(cfg) -> None:
             f"Solver '{solver}' does not support extra terms {sorted(cfg.terms)}. "
             f"Hint: {caps.description}"
         )
-    if solver in {"rk4-cuda", "split-step-fft-cuda", "ifrk-fft-cuda", "ifrk4-fft-cuda"} and cfg.terms:
+    fused_terms = (solver in {"rk4-cuda", "split-step-fft-cuda"}
+                   or (solver in {"ifrk-fft-cuda", "ifrk4-fft-cuda"}
+                       and cfg.compute_engine.use_gpu and has_cuda_device()
+                       and not cfg.solver.adaptive))
+    if caps.cuda and cfg.terms and (fused_terms or solver not in {"ifrk-fft-cuda", "ifrk4-fft-cuda"}):
         from polarism.model_terms import CudaSnippet, available_terms
 
         missing = [name for name in cfg.terms
@@ -129,9 +133,8 @@ def check_solver_compatibility(cfg) -> None:
             f"(eta={eta}); set kinetic_relaxation_eta=0 or switch solver."
         )
     if cfg.potential.potential_type != "zero" and not caps.potential:
-        warnings.warn(
-            f"Solver '{solver}' has known accuracy issues with non-zero potential.",
-            UserWarning, stacklevel=2,
+        raise SolverCompatibilityError(
+            f"Solver '{solver}' does not support non-zero potential. Hint: {caps.description}"
         )
     quantitative = (caps.custom_reservoirs == "quantitative" if custom_reservoir
                     else reservoir_type in caps.quantitative_reservoirs)
@@ -147,7 +150,7 @@ def check_solver_compatibility(cfg) -> None:
             "second-order coupling via predictor-corrector midpoint reservoir sample).",
             UserWarning, stacklevel=2,
         )
-    if solver in {"rk4-cuda", "ifrk4-fft-cuda", "ifrk-fft-cuda"}:
+    if caps.cuda:
         use_gpu = getattr(cfg.compute_engine, "use_gpu", False)
         cuda_available = has_cuda_device()
         if use_gpu and not cuda_available:
