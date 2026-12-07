@@ -20,5 +20,16 @@ available_initial_conditions: Registry[InitialConditionFactory] = Registry("init
 
 
 def register_initial_condition(name: str) -> Callable[[InitialConditionFactory], InitialConditionFactory]:
-    """Return a decorator that registers an initial condition under ``name``."""
+    """Create a registration decorator for a starting-field factory.
+
+    Parameters
+    ----------
+    name : str
+        Unique value used as initial_condition.type.
+
+    Returns
+    -------
+    callable
+        Decorator accepting a grid/cfg/xp/cdtype factory and returning it.
+    """
     return available_initial_conditions.register(name)

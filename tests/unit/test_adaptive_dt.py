@@ -97,6 +97,8 @@ def test_rejected_trial_does_not_commit():
     with np.errstate(over="ignore", invalid="ignore"):
         report = controller.solver.step(controller.model, controller.state, 5.0)
     assert not report.accepted
+    assert np.isfinite(report.error)
+    assert report.error > 1
     assert controller.state.t == 0
     assert controller.state.step == 0
     np.testing.assert_array_equal(controller.state.psi, before)
@@ -132,7 +134,7 @@ def test_checkpoint_resume_bitwise_and_mode_mismatch(tmp_path):
     fixed_cfg = configuration(dt=0.25, total_time=2.0)
     fixed_cfg.solver.adaptive = False
     fixed_cfg.checkpoint.resume_from = str(tmp_path / "split.h5")
-    with pytest.raises(ValueError, match="adaptive mode"):
+    with pytest.raises(ValueError, match="solver.adaptive"):
         SimulationController(fixed_cfg)
     fixed_source = configuration(dt=0.25, total_time=1.0)
     fixed_source.solver.adaptive = False
@@ -141,7 +143,7 @@ def test_checkpoint_resume_bitwise_and_mode_mismatch(tmp_path):
     fixed.save_checkpoint(fixed_source.checkpoint.path)
     adaptive_target = configuration(dt=0.25, total_time=2.0)
     adaptive_target.checkpoint.resume_from = fixed_source.checkpoint.path
-    with pytest.raises(ValueError, match="adaptive mode"):
+    with pytest.raises(ValueError, match="solver.adaptive"):
         SimulationController(adaptive_target)
 
 

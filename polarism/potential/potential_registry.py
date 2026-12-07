@@ -18,5 +18,17 @@ available_potentials: Registry[PotentialFactory] = Registry("potential")
 
 
 def register_potential(name: str) -> Callable[[PotentialFactory], PotentialFactory]:
-    """Return a decorator that registers a potential under ``name``."""
+    """Return a decorator that registers a potential under ``name``.
+
+    Uses the configured model and grid state.
+
+    Parameters
+    ----------
+    name : str
+        Registry key selecting this implementation.
+
+    Returns
+    -------
+    Callable
+        Decorator registering a potential factory."""
     return available_potentials.register(name)

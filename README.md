@@ -17,10 +17,10 @@ Polarism is a Python package for 1-D and 2-D driven-dissipative Gross-Pitaevskii
 - NumPy execution and optional CuPy GPU execution, including CUDA graph chunks for eligible CUDA solver runs.
 - Single, double, quadratic-double or no reservoir; incoherent pumps with spatial profiles, lattices and temporal envelopes, and coherent (resonant) drive.
 - Scalar or spinor (ψ±) polaritons with TE–TM splitting, Zeeman splitting and cross-spin interaction, on 1D and 2D grids.
-- Stochastic truncated-Wigner noise from a counter-based Philox generator, reproducible from one seed on CPU and GPU.
+- Stochastic truncated-Wigner noise from a counter-based Philox generator; seeded initial fields match across CPU and GPU, while per-step draws can differ slightly due to device arithmetic.
 - Accumulated observables sampled during the run: momentum distribution, g⁽¹⁾, g⁽²⁾ and Welch energy spectra E(k) and E(x), checkpointed and averaged over sweep members.
 - Adaptive time stepping for the embedded IFRK tableaus (DP5, DOP853, Verner 7/9), landing exactly on every output time.
-- HDF5, NPY, and JSON output written on a background thread, so saving frames barely slows GPU runs; `ps.load_results` reads runs back lazily.
+- HDF5, NPY, and JSON output written on a background thread, so saving frames barely slows GPU runs; `ps.load_results` reads HDF5 datasets lazily and loads NPY/JSON arrays eagerly.
 - Checkpoint and restart, including a clean stop on SLURM time-limit signals.
 - Parameter sweeps with batched device execution, saved member results, and resume.
 - Live visualization and online GPU-rendered animation.
@@ -77,7 +77,8 @@ cfg.solver.dt = 1e-3
 cfg.solver.total_time = 2.0
 
 cfg.result.save_results = True
-cfg.result.save_hdf5 = True
+cfg.result.formats = ("hdf5",)
+cfg.result.save_every = 1.0
 cfg.result.output_directory = "quickstart_results"
 
 cfg.compute_engine.use_gpu = False
@@ -90,14 +91,14 @@ Open a saved run with `ps.load_results(run_dir)`. Its `fields["density"]`,
 `scalars["norm"]`, and `static["pump"]` use stable ASCII names; `x` and `y`
 contain the grid coordinates. HDF5 datasets are read lazily, so `fields["density"][::10]` loads every tenth frame only. Use the returned object as a context manager for HDF5 output.
 
-You can save this configuration to YAML with `cfg.to_yaml("run.yaml")`, load it
+You can save this configuration to YAML with `cfg.to_yaml("run.yaml")` (including complex drive polarization), load it
 with `ps.Config.from_yaml("run.yaml")`, or run it from the CLI:
 
 ```bash
 polarism --config run.yaml --grid.nx 256
 ```
 
-CLI flags override values in the file. See the [configuration guide](https://jakrog01.github.io/Polarism/user-guide/configuration/#yaml-configuration).
+CLI flags override values in the file. See the [configuration guide](https://jakrog01.github.io/Polarism/user-guide/configuration/#python-yaml-and-cli).
 
 For long cluster jobs, `cfg.checkpoint.every` sets the checkpoint cadence in ps and `cfg.checkpoint.resume_from` continues from one; see [Checkpoint and restart](https://jakrog01.github.io/Polarism/user-guide/checkpoint-and-restart/).
 
@@ -111,6 +112,7 @@ Pumps, reservoirs, potentials, solvers, grids, and absorption strategies are sel
 
 ```python
 import polarism as ps
+import numpy as np
 from polarism.laser import register_laser
 from polarism.laser.abstract_laser import AbstractLaser
 
@@ -121,16 +123,20 @@ class RingLaser(AbstractLaser):
 
     def __init__(self, laser_config, X, Y, precision="double"):
         super().__init__(laser_config, X, Y, precision)
-        self.radius = laser_config.extra.get("ring_radius", 20.0)
+        self.radius = float(laser_config.extra["ring_radius"])
+        if not np.isfinite(self.radius) or self.radius <= 0.0:
+            raise ValueError(f"ring_radius must be finite and positive, got {self.radius}")
         self.width = laser_config.sigma_space
+        if not np.isfinite(self.width) or self.width <= 0.0:
+            raise ValueError(f"sigma_space must be finite and positive, got {self.width}")
         self._finalize_spatial_envelope(X, Y)
 
     def _amplitude(self, t):
         return self.P0
 
     def _P_space(self, X, Y):
-        r = self.xp.sqrt((X - self.x0) ** 2 + (Y - self.y0) ** 2)
-        return self.xp.exp(-0.5 * ((r - self.radius) / self.width) ** 2)
+        distance = self.xp.sqrt((X - self.x0) ** 2 + (Y - self.y0) ** 2)
+        return self.xp.exp(-0.5 * ((distance - self.radius) / self.width) ** 2)
 
     def _P_time(self, t):
         return 1.0
@@ -144,6 +150,10 @@ cfg.laser.sigma_space = 4.0
 
 The class works on both NumPy and CuPy through `self.xp`. Put it in `polarism_plugins/` to have it discovered automatically, including by the `polarism` CLI. The [plugin guide](https://jakrog01.github.io/Polarism/plugins/) covers the contract for each component type.
 
+## Pulsed pump strength
+
+For pulsed pumps, `power_definition: pulse_energy` makes `P0` the integrated dose of the first pulse over space and time. `Pmax`, when set, gives the dose of every later pulse; by default they use `P0`. The default `peak_amplitude` mode uses nominal peak strengths instead. See [Potentials and Pumps](https://jakrog01.github.io/Polarism/user-guide/pumps-and-reservoirs/).
+
 ## Parameter sweeps
 
 Sweep related configs together and read any saved member by index:
@@ -153,7 +163,8 @@ import polarism as ps
 
 cfg = ps.Config()
 cfg.result.save_results = True
-cfg.result.save_hdf5 = True
+cfg.result.formats = ("hdf5",)
+cfg.result.save_every = 1.0
 with ps.Sweep(cfg, {"laser.P0": [0.02, 0.03], "physics.g_C": [0.001, 0.002]}).run() as results:
     density = results.member(0).fields["density"][:]
 ```
@@ -165,7 +176,7 @@ See the [parameter sweeps guide](https://jakrog01.github.io/Polarism/user-guide/
 | Method | Grid | Device | Use |
 | --- | --- | --- | --- |
 | `rk4-fdm`, `rk4-fdm-fused` | periodic or closed-interval | CPU or CuPy | FDM reference or lower-overhead FDM |
-| `rk4-cuda` | periodic or closed-interval | CUDA | Fused FDM runs |
+| `rk4-cuda` | periodic or closed-interval | CPU or CUDA | Fused FDM runs |
 | `split-step-fft`, `etd-rk2`, `ip-rk4` | periodic | CPU or CuPy | Spectral integration |
 | `split-step-fft-cuda` | periodic | CUDA | Second-order spectral runs |
 | `ifrk-fft-cuda` | periodic | CPU or CUDA | Spectral RK4/DP5/DOP853/Verner 7/9 with stage-coupled reservoirs; adaptive dt with embedded tableaus |
@@ -181,8 +192,6 @@ Check timestep and grid convergence for your model. See the [solver reference](h
 - [Plugin guide](https://jakrog01.github.io/Polarism/plugins/)
 - [Reference](https://jakrog01.github.io/Polarism/reference/configuration/) and [Python API](https://jakrog01.github.io/Polarism/reference/python-api/)
 - [Physics background](https://jakrog01.github.io/Polarism/explanation/physics/)
-
-For pulsed pumps, `power_definition: pulse_energy` makes `power` or `P` the integrated dose of one pulse over space and time. The legacy `peak_amplitude` mode remains available for reproducing older runs. See [Potentials and Pumps](https://jakrog01.github.io/Polarism/user-guide/pumps-and-reservoirs/).
 
 ## Contributing
 

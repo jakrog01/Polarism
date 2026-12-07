@@ -44,6 +44,8 @@ $$
 
 `κ` is in µm² ps⁻¹ in 2D. With `none`, there is no reservoir rate equation. Use `quadratic-double` as the production reservoir model; `double` is kept as a sanity-check and reference model. Reservoir diffusion uses periodic wrapping or mirrored closed-interval boundaries. For spinor fields, a shared reservoir responds to total condensate density; separate component reservoirs respond to their component density and weighted pump. See [Pumps and reservoirs](../user-guide/pumps-and-reservoirs.md).
 
+Each integration step stores every reservoir state as `max(n, 0)`. The rate equations and their derivatives are evaluated before this nonnegative state clamp.
+
 ## Spinor condensate and dispersion
 
 For circular components ψ₊ and ψ₋, each component uses its own `g_C|ψ_±|²`, plus `alpha_2|ψ_∓|²`, and Zeeman shifts `±zeeman/2`. Its gain, loss, reservoir, drive, and relaxation follow the scalar equation with the appropriate component density. The TE-TM energy added to component ± is `-β(∂ₓ ∓ i∂ᵧ)²ψ_∓`, with `β = physics.te_tm` in meV µm². In Fourier space, the off-diagonal energies are `β(kₓ ∓ ikᵧ)²`. In 1D, `∂ᵧ = kᵧ = 0`.
@@ -55,10 +57,16 @@ The built-in `parabolic` dispersion is `E(k)=ħ²|k|²/(2m_eff)` in meV, with k 
 With `noise.stochastic: wigner`, each cell and component receives a complex Gaussian increment per step:
 
 $$
-\Delta\psi=\sqrt{\frac{s(\gamma_C+Rn_A)\,dt}{4\Delta V}}(z_{\mathrm{re}}+iz_{\mathrm{im}}),\qquad z_{\mathrm{re}},z_{\mathrm{im}}\sim\mathcal N(0,1).
+\Delta\psi=\sqrt{\frac{s(\gamma_C+\Gamma(x)+Rn_A)\,dt}{4\Delta V}}(z_{\mathrm{re}}+iz_{\mathrm{im}}),\qquad z_{\mathrm{re}},z_{\mathrm{im}}\sim\mathcal N(0,1).
 $$
 
-Here `s` is `noise.stochastic_strength`, `dt` is in ps, and cell volume `ΔV` is `dx` in 1D or `dx dy` in 2D. The active density is sampled at the solver's injection point. The noise uses counter-based Philox draws. This implementation omits the `−g_C/ΔV` interaction energy drift and the `R n_A/(2ΔV)` reservoir correction of the full truncated-Wigner equations. [Observables and spectra](../user-guide/observables-and-spectra.md) explains the separate vacuum corrections applied to accumulated moments.
+Here `s` is `noise.stochastic_strength`, `dt` is in ps, and cell volume `ΔV` is `dx` in 1D or `dx dy` in 2D. The active density is sampled at the solver's injection point. `Γ(x)` is the density loss rate in ps⁻¹ of a built-in CAP or mask absorber, equal to its configured strength times its spatial profile; it is zero without absorption. Absorber loss needs this matched vacuum noise so the absorbing region does not drain the Wigner vacuum and propagate a deficit inward. The noise uses counter-based Philox draws. This implementation omits the `−g_C/ΔV` interaction energy drift and the `R n_A/(2ΔV)` reservoir correction of the full truncated-Wigner equations. [Observables and spectra](../user-guide/observables-and-spectra.md) explains the separate vacuum corrections applied to accumulated moments.
+
+If the calculated variance becomes negative because an intermediate active density undershoots zero, the increment uses zero variance for that cell.
+
+Each plugin `rate` term contributes a separate population rate `|2G_term|` in ps⁻¹ to the local noise variance. Gain and loss channels therefore do not cancel. The coefficient is evaluated at the field after the step. This is exact for field-independent rates and a local approximation for field-dependent rates. `energy` terms add no noise.
+
+Kinetic relaxation adds spatially coloured noise. If `L` is the eta solver's discrete Laplacian and `S = diag(sqrt(n_A))`, its complex-field covariance per step is `s dt η ħ S(-L)S / (2 ΔV m_eff)`. The implementation factors `-L` into independent periodic edge differences for finite-difference solvers, or multiplies Fourier white noise by `sqrt(k²)` for spectral solvers. `rk4-cuda` with the isotropic nine-point stencil uses axis and diagonal edges with the stencil's exact weights. This noise preserves the uniform Wigner vacuum exactly only when `n_A` is spatially constant. For varying `n_A`, the local square-root weighting is an approximation to the relaxation drift, whose density factor multiplies `L` on one side. Active density and eta may differ by member and spinor component. Closed-interval grids with nonzero eta and Wigner noise are unsupported because their mirrored boundary rows do not admit this covariance factorization.
 
 Initial noise seeds symmetry breaking but does not represent a measured density. The default initial seed is zero-mean complex Gaussian noise when `noise.enabled` is true. The optional filtered seed imposes an explicit momentum cutoff. For physical claims, test seed variation, spatial and temporal convergence, and solver agreement; high-k population near Nyquist can signal under-resolution or missing physical relaxation.
 
@@ -66,7 +74,7 @@ Initial noise seeds symmetry breaking but does not represent a measured density.
 
 The minimal open-dissipative model has no channel that moves energy from high-k fluctuations toward the condensate ground state. A filamentary or X-shaped density pattern is therefore not evidence of physics on its own. Check it against the seed cutoff and stochastic realization, the spatial resolution and domain size, finite difference stencil anisotropy, and the momentum distribution near the Nyquist edge.
 
-The kinetic relaxation term `η n_A (ħ/2m_eff) ∇²ψ` in the scalar equation is the standard phenomenological fix. It is a physical model term, not a numerical filter: for a plane wave it adds a damping rate `η n_A (ħ/2m_eff) k²`, so it suppresses high-k modes most. The active density is `nR` for `single` and `quadratic-double`, `nA` for `double`, and zero for `none`. It is off by default (`physics.kinetic_relaxation_eta: 0.0`). Choose the smallest η that removes growth near the Nyquist edge in `n(k)` or the momentum density; values around `1e-5` to `3e-5` µm² are typical starting points for tight pump spots, and `1e-4` µm² is an aggressive diagnostic upper bound rather than a production value.
+The kinetic relaxation term `η n_A (ħ/2m_eff) ∇²ψ` in the scalar equation is the standard phenomenological fix. It is a physical model term, not a numerical filter: for a plane wave it adds an amplitude damping rate `η n_A (ħ/2m_eff) k²` (twice that rate for population), so it suppresses high-k modes most. The active density is `nR` for `single` and `quadratic-double`, `nA` for `double`, and zero for `none`. It is off by default (`physics.kinetic_relaxation_eta: 0.0`). Choose the smallest η that removes growth near the Nyquist edge in `n(k)` or the momentum density; values around `1e-5` to `3e-5` µm² are typical starting points for tight pump spots, and `1e-4` µm² is an aggressive diagnostic upper bound rather than a production value.
 
 Reservoir diffusion smooths the reservoir densities, not ψ. It represents carrier or exciton transport and is not a cure for high-k growth in the condensate. Use it as a controlled model variant after the case without diffusion is understood.
 

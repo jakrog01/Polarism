@@ -1,12 +1,11 @@
 """Interaction-picture RK4 solver."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Union
+from typing import TYPE_CHECKING
 
 from polarism.config.dtype_utils import complex_dtype, real_dtype
 from polarism.dispersion import apply_spinor_matrix, spinor_matrix_exponential
 from polarism.laser.pump_field import evaluate_pump
-from polarism.simulation_state import SimulationState
 from polarism.solver.abstract_solver import AbstractSolver, ACCEPTED, SolverCapabilities
 from polarism.solver.solver_registry import register_solver
 
@@ -22,7 +21,14 @@ if TYPE_CHECKING:
 
 @register_solver("ip-rk4")
 class IPRK4Solver(AbstractSolver):
-    """Solve the model with interaction-picture RK4."""
+    """Integrate periodic fields with fourth-order interaction-picture RK4.
+
+    FFTs apply the linear dispersion exactly between four coupled nonlinear
+    field and reservoir stages. Time order is four; space uses spectral
+    differentiation on 1D or 2D periodic grids. Scalar and spinor fields,
+    built-in and quantitative plugin reservoirs are supported. Each step
+    advances field, reservoir state, time and tick.
+    """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),
         grid_types=frozenset({"periodic"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -34,7 +40,20 @@ class IPRK4Solver(AbstractSolver):
         description="Interaction-picture RK4. Stage-coupled reservoir. FFT-only, periodic grid only. Evaluates kinetic_relaxation_eta spectrally via _forward/_inverse. For GPU-native spectral production use 'ifrk4-fft-cuda'.",
     )
     def __init__(self, config: Config, grid: SimulationGrid, model):
-        """Set up the iprk 4 solver."""
+        """Precompute the interaction-picture spectral propagators.
+
+        Propagators are stored at the configured solver precision, including
+        float32 for single-precision runs.
+
+        Parameters
+        ----------
+        config : Config
+            Solver settings, including step size in ps and precision.
+        grid : SimulationGrid
+            Periodic grid with spectral wavenumbers in inverse µm.
+        model : Model
+            Physical model supplying dispersion and field components.
+        """
         super().__init__(config, grid, model)
         self._has_drive = model.drive is not None
         self._time_dependent_potential = model.time_dependent_potential
@@ -66,7 +85,7 @@ class IPRK4Solver(AbstractSolver):
         else:
             self._L = -1j * model.dispersion.energy(grid, self.batch_physics) / hbar
 
-        # Propagators follow the solver precision so float32 runs stay float32.
+
         self._exp_L_half = self.xp.exp(self._L * (dt / 2)).astype(cdtype)
         self._exp_L_full = self.xp.exp(self._L * dt).astype(cdtype)
         self._exp_L_neg_half = self.xp.exp(-self._L * (dt / 2)).astype(cdtype)
@@ -116,14 +135,33 @@ class IPRK4Solver(AbstractSolver):
 
         return rhs
 
-    def step(self, model, state, dt):
-        """Advance the solver by one time step."""
+    def step(self, model, state, dt=None):
+        """Advance the interaction-picture field and reservoir through RK4.
+
+        The configured interval is used. Spectral kinetic evolution is exact
+        per stage, while nonlinear and reservoir terms are fourth order in
+        time; the field, reservoir, time and tick advance together.
+
+        Parameters
+        ----------
+        model : Model
+            Dispersion, pump, potential, reservoir and nonlinear terms.
+        state : SimulationState
+            Mutable field ``(batch, component, *space)`` and time in ps.
+        dt : float, optional
+            Must be None or the configured interval in ps.
+
+        Returns
+        -------
+        StepReport
+            Accepted fixed-step report.
+        """
+        dt = self.fixed_step_dt(dt)
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir
         boundary_condition = model.boundary
         self.batch_physics.check(state.field, getattr(state, "components", 1))
-        dt = self.config.solver.dt
         t = state.t
         p0 = evaluate_pump(pump, t)
         p_half = evaluate_pump(pump, t + 0.5 * dt)
@@ -207,7 +245,7 @@ class IPRK4Solver(AbstractSolver):
             r0 + (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
             for r0, k1, k2, k3, k4 in zip(res0, k1_res, k2_res, k3_res, k4_res)
         )
-        reservoir.set_state(tuple(self.xp.maximum(x, 0) for x in res_new))
+        reservoir.set_state(res_new)
         state.step += 1
         state.t = state.t0 + state.step * dt
         return ACCEPTED

@@ -32,6 +32,7 @@ def test_filtered_mode_requires_cutoff() -> None:
 def test_invalid_entry_overrides(mode, overrides):
     cfg = small_config()
     cfg.laser.mode = mode
+    cfg.laser.config_file = "lasers.yaml" if mode == "multiple" else None
     cfg.laser.entry_overrides = overrides
     with pytest.raises(ConfigValidationError, match="laser.entry_overrides"):
         validate_config(cfg)
@@ -71,7 +72,7 @@ def test_solver_compatibility_errors_and_warnings() -> None:
         check_solver_compatibility(cfg)
     cfg.potential.potential_type = "zero"
     cfg.physics.kinetic_relaxation_eta = 0.1
-    with pytest.warns(UserWarning, match="kinetic_relaxation_eta"):
+    with pytest.raises(SolverCompatibilityError, match="kinetic_relaxation_eta"):
         check_solver_compatibility(cfg)
     cfg.physics.kinetic_relaxation_eta = 0.0
     cfg.reservoir.reservoir_type = "quadratic-double"

@@ -17,7 +17,18 @@ from polarism.results.visitors.result_visitor import ResultVisitor
 
 
 def create_run_directory(root: str | Path) -> Path:
-    """Create a unique timestamped run directory."""
+    """Create a unique timestamped run directory.
+
+    Parameters
+    ----------
+    root : str or pathlib.Path
+        Parent directory for a new timestamped simulation run.
+
+    Returns
+    -------
+    pathlib.Path
+        Newly created absolute or relative run directory under root.
+    """
     root = Path(root)
     timestamp = time.strftime("%Y%m%d-%H%M%S")
     suffix = 0
@@ -32,7 +43,23 @@ def create_run_directory(root: str | Path) -> Path:
 
 
 class StorageVisitor(ResultVisitor):
-    """Snapshot frames and write them on one bounded background worker."""
+    """Snapshot frames and write them on one bounded background worker.
+
+    Attributes
+    ----------
+    data_location : str
+        ``"device"`` requests backend-native arrays for asynchronous copying.
+    cfg : Config
+        Run configuration.
+    context : StorageContext
+        Member ordering, seeds, and optional resume time in ps.
+    output_dir : pathlib.Path
+        Result directory.
+    batch_size : int
+        Frames buffered by each backend.
+    storages : list[BaseStorage]
+        Enabled storage backends.
+    """
     data_location = "device"
     cfg: Config
     output_dir: Path
@@ -40,7 +67,21 @@ class StorageVisitor(ResultVisitor):
     storages: list[BaseStorage]
 
     def __init__(self, cfg: Config, x, y, output_dir, context: StorageContext):
-        """Set up the storage backends for the config."""
+        """Set up the storage backends for the config.
+
+        Parameters
+        ----------
+        cfg : Config
+            Simulation configuration; physical values use the units declared by its parameter dataclasses.
+        x : array_like or None
+            One-dimensional x grid coordinates in µm, or None.
+        y : array_like or None
+            One-dimensional y grid coordinates in µm for 2D grids, or None.
+        output_dir : str or pathlib.Path or None
+            Result directory, created if needed; None creates a timestamped directory.
+        context : StorageContext
+            Member ordering and seeds, plus resume state and restored time in ps.
+        """
         self.cfg = cfg
         self.context = context
         self.output_dir = Path(output_dir) if output_dir is not None else create_run_directory(self.cfg.result.output_directory)
@@ -69,11 +110,23 @@ class StorageVisitor(ResultVisitor):
         self._device_id = cfg.compute_engine.gpu_device
 
     def needs(self, nodes: list[ResultNode]) -> set[str]:
-        """Return names of nodes that are flagged for saving."""
+        """Return names of nodes that are flagged for saving.
+
+        Parameters
+        ----------
+        nodes : list[ResultNode]
+            Result nodes in manager order, with save/expose flags and unit metadata.
+
+        Returns
+        -------
+        set[str]
+            Names whose values must be computed for this visitor.
+        """
         return {n.name for n in nodes if n.save and (not n.static or n.name not in self._static_seen)}
 
     def _start(self, frame_bytes: int) -> None:
-        """Bound pending snapshots by frame count and device memory."""
+        """Bound pending snapshots by frame count and device memory.
+        """
         limit = 1024**3
         if self._gpu:
             import cupy as cp
@@ -100,7 +153,17 @@ class StorageVisitor(ResultVisitor):
                 continue
 
     def visit_all(self, nodes: list[ResultNode], t: float, **context) -> None:
-        """Copy mutable device results before the solver can advance."""
+        """Copy mutable device results before the solver can advance.
+
+        Parameters
+        ----------
+        nodes : list[ResultNode]
+            Result nodes in manager order, with save/expose flags and unit metadata.
+    t : float
+        Simulation time of the copied frame in ps.
+        context : mapping
+            Cached node pairs and optional scalar groups to snapshot.
+        """
         self._raise_error()
         cached = context["cached"]
         needed = self.needs(nodes)
@@ -141,7 +204,8 @@ class StorageVisitor(ResultVisitor):
         self._put((selected, t, snapshot, groups, event))
 
     def _write_loop(self) -> None:
-        """Transfer ordered frames and feed every backend from one thread."""
+        """Transfer ordered frames and feed every backend from one thread.
+        """
         assert self._queue is not None
         pinned = {}
         stream = None
@@ -199,7 +263,8 @@ class StorageVisitor(ResultVisitor):
                 self._queue.task_done()
 
     def finalize(self) -> None:
-        """Drain pending frames, join the worker, and close all backends."""
+        """Drain pending frames, join the worker, and close all backends.
+        """
         if self._closed:
             self._raise_error()
             return
@@ -219,7 +284,8 @@ class StorageVisitor(ResultVisitor):
             self._raise_error()
 
     def flush(self) -> None:
-        """Drain queued snapshots and persist each backend before checkpointing."""
+        """Drain queued snapshots and persist each backend before checkpointing.
+        """
         if self._closed:
             self._raise_error()
             return
@@ -230,13 +296,25 @@ class StorageVisitor(ResultVisitor):
             storage.flush()
 
     def set_stop_times(self, stop_times) -> None:
-        """Persist final per-member stop times after all frame writes."""
+        """Persist final per-member stop times after all frame writes.
+
+        Parameters
+        ----------
+        stop_times : array_like
+            Per-member final simulation times in ps.
+        """
         self.flush()
         for storage in self.storages:
             storage.set_stop_times(stop_times)
 
     def set_step_statistics(self, statistics) -> None:
-        """Persist adaptive statistics in supporting storage formats."""
+        """Persist adaptive statistics in supporting storage formats.
+
+        Parameters
+        ----------
+        statistics : mapping[str, int or float]
+            Adaptive step counters and diagnostics.
+        """
         self.flush()
         for storage in self.storages:
             setter = getattr(storage, "set_step_statistics", None)
@@ -244,7 +322,15 @@ class StorageVisitor(ResultVisitor):
                 setter(statistics)
 
     def set_accumulated(self, results, metadata) -> None:
-        """Persist finalized accumulated arrays after draining frame writes."""
+        """Persist finalized accumulated arrays after draining frame writes.
+
+        Parameters
+        ----------
+        results : mapping[str, AccumulatedResult]
+            Final observable records containing values, dimensions, units, and labels.
+        metadata : mapping[str, dict]
+            Sampling and normalization metadata keyed by observable name.
+        """
         self.flush()
         for storage in self.storages:
             storage.write_accumulated(results, metadata)

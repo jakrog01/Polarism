@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import h5py
 import numpy as np
 import pytest
 
 from polarism.config.validation import ConfigValidationError, validate_config
+from polarism.reservoir.reservoir_registry import available_reservoirs
 from polarism.results.reader import _ScalarComponentDataset, load_results
 from polarism.simulation_controller import SimulationController
 from tests.unit.conftest import small_config
@@ -75,8 +77,18 @@ def test_results_v3_metadata(tmp_path, ndim, members):
 
 
 @pytest.mark.parametrize("ndim,reservoir", [(1, "single"), (2, "double"), (2, "quadratic-double"), (1, "example-slow-single")])
-def test_checkpoint_v2_reservoir_names(tmp_path, ndim, reservoir):
+def test_checkpoint_v2_reservoir_names(tmp_path, request, ndim, reservoir):
     if reservoir == "example-slow-single":
+        registry_before = dict(available_reservoirs)
+        modules_before = set(sys.modules)
+
+        def restore():
+            available_reservoirs.clear()
+            available_reservoirs.update(registry_before)
+            for name in set(sys.modules) - modules_before:
+                sys.modules.pop(name, None)
+
+        request.addfinalizer(restore)
         from examples.plugins.polarism_plugins.reservoir import slow_single
 
     cfg = small_config(grid__ndim=ndim, reservoir__reservoir_type=reservoir)
@@ -85,7 +97,7 @@ def test_checkpoint_v2_reservoir_names(tmp_path, ndim, reservoir):
     run.save_checkpoint(path)
     expected = {
         "single": {"nR"}, "double": {"nA", "nI"},
-        "quadratic-double": {"nR", "nI"}, "example-slow-single": {"0"},
+        "quadratic-double": {"nR", "nI"}, "example-slow-single": {"nR"},
     }[reservoir]
     with h5py.File(path) as h5:
         assert h5.attrs["checkpoint_version"] == 2

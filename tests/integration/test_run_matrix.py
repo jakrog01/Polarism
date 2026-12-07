@@ -11,7 +11,7 @@ from polarism.simulation_controller import SimulationController
 from polarism.solver.solver_registry import available_solvers
 from tests.unit.conftest import small_config
 
-TOL_INTEG_FINITE = 1e-12  # No NaN/Inf; buffer arithmetic identity.
+TOL_INTEG_FINITE = 1e-12
 CASES = [
     pytest.param(solver, grid_type, reservoir,
                  marks=pytest.mark.gpu if solver == "split-step-fft-cuda" else ())

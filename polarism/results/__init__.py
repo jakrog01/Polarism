@@ -9,6 +9,9 @@ from polarism.results.reader import Results, SweepResults, load_results
 from polarism.results.result_provider import ResultProvider
 from polarism.results.results_manager import ResultsManager
 from polarism.results.storage import (
+    BaseStorage,
+    StorageContext,
+    register_storage,
     base_storage,
     hdf5_storage,
     json_storage,
@@ -48,4 +51,7 @@ __all__ = [
     "json_storage",
     "npy_storage",
     "base_storage",
+    "BaseStorage",
+    "StorageContext",
+    "register_storage",
 ]

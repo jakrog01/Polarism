@@ -50,6 +50,7 @@ def test_yaml_unknown_key_suggests(tmp_path):
 def test_entry_overrides_yaml_round_trip(tmp_path):
     cfg = ps.Config()
     cfg.laser.mode = "multiple"
+    cfg.laser.config_file = "lasers.yaml"
     cfg.laser.entry_overrides = {1: {"delay": 0.2}}
     path = tmp_path / "config.yaml"
     cfg.to_yaml(path)

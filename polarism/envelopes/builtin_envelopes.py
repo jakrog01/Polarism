@@ -11,9 +11,9 @@ from polarism.envelopes.envelope_registry import register_envelope
 
 
 def _number(value, name, positive=False):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or (positive and value <= 0):
-        raise ValueError(f"envelope.{name} must be a {'positive ' if positive else ''}finite number")
-    return float(value)
+    from polarism.config.validation import _number as validate_number
+
+    return float(validate_number(f"envelope.{name}", value, minimum=0 if positive else None, strict=positive))
 
 
 def _constant(t):
@@ -25,25 +25,70 @@ _constant.time_independent = True
 
 @register_envelope("constant")
 def constant(spec):
-    """Return one at all times."""
+    """Build a time-independent unit multiplier.
+
+    Parameters
+    ----------
+    spec : dict
+        Envelope specification; only type="constant" is accepted.
+
+    Returns
+    -------
+    callable
+        Function of time in ps yielding dimensionless 1.0.
+    """
     return _constant
 
 
 @register_envelope("step", params=("t0",))
 def step(spec):
-    """Return zero before t0 and one at and after t0."""
+    """Build a unit step at a specified time.
+
+    Parameters
+    ----------
+    spec : dict
+        Specification with t0, the finite transition time in ps.
+
+    Returns
+    -------
+    callable
+        Function of time in ps yielding dimensionless 0 before t0 and 1
+        from t0 onward.
+    """
     t0 = _number(spec.get("t0"), "t0")
     return lambda t: 0.0 if t < t0 else 1.0
 
 
 @register_envelope("gaussian-pulses", params=("center", "sigma", "count", "separation", "cutoff_sigma"))
 def gaussian_pulses(spec):
-    """Return a sum of truncated unit-height Gaussian pulses."""
+    """Build a train of truncated Gaussian time multipliers.
+
+    Each pulse contributes exp(-0.5 * ((t-center)/sigma)^2) within
+    cutoff_sigma standard deviations of its center.
+
+    Parameters
+    ----------
+    spec : dict
+        center and sigma are times in ps; count is a positive integer;
+        separation is the center spacing in ps (positive if count > 1);
+        cutoff_sigma is a positive dimensionless radius, default 3.
+
+    Returns
+    -------
+    callable
+        Function of time in ps yielding the dimensionless pulse sum.
+
+    Raises
+    ------
+    ValueError
+        If numeric values are invalid or count and separation conflict.
+    """
     center = _number(spec.get("center"), "center")
     sigma = _number(spec.get("sigma"), "sigma", positive=True)
     count = spec.get("count", 1)
-    if type(count) is not int or count < 1:
-        raise ValueError("envelope.count must be a positive integer")
+    from polarism.config.validation import _integer
+
+    _integer("envelope.count", count, minimum=1)
     separation = _number(spec.get("separation", 0.0), "separation")
     if count > 1 and separation <= 0:
         raise ValueError("envelope.separation must be positive when count > 1")
@@ -85,7 +130,27 @@ def _data_rows(spec):
 
 @register_envelope("data", params=("times", "values", "path", "hold"))
 def data(spec):
-    """Interpolate tabulated times and values; return zero outside by default."""
+    """Build a piecewise-linear temporal multiplier.
+
+    Parameters
+    ----------
+    spec : dict
+        Either times in ps and dimensionless values, both one-dimensional
+        sequences of equal length at least two, or path to an (N, 2) .npy
+        or .csv table. hold=True extends endpoint values outside the table;
+        the default is zero outside.
+
+    Returns
+    -------
+    callable
+        Function of time in ps yielding interpolated dimensionless values.
+
+    Raises
+    ------
+    ValueError
+        If the table has invalid shape, types, ordering, or finite values;
+        errors from table loading propagate.
+    """
     times, values = _data_rows(spec)
     if not isinstance(times, (list, tuple, np.ndarray)) or not isinstance(values, (list, tuple, np.ndarray)):
         raise ValueError("envelope.times and envelope.values must be sequences")

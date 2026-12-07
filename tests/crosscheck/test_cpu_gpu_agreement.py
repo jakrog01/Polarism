@@ -9,8 +9,8 @@ from polarism.simulation_controller import SimulationController
 from tests._helpers import rel_l2_err
 from tests.unit.conftest import small_config
 
-TOL_CPU_GPU_F64 = 1e-10  # CPU/GPU double-precision relative L2 threshold.
-TOL_CPU_GPU_F32 = 1e-5  # CPU/GPU single-precision relative L2 threshold.
+TOL_CPU_GPU_F64 = 1e-10
+TOL_CPU_GPU_F32 = 1e-5
 
 
 @pytest.mark.gpu

@@ -13,5 +13,15 @@ available_lasers: Registry[type[AbstractLaser]] = Registry("laser")
 
 
 def register_laser(name: str) -> Callable[[type[AbstractLaser]], type[AbstractLaser]]:
-    """Return a decorator that registers a laser under ``name``."""
+    """Return a decorator that registers a laser under ``name``.
+
+    Parameters
+    ----------
+    name : str
+        Registry key selecting this implementation.
+
+    Returns
+    -------
+    Callable
+        Decorator registering a laser class."""
     return available_lasers.register(name)

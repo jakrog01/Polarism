@@ -10,7 +10,7 @@ from polarism.compute_engine import compute_engine
 from polarism.config.simulation_parameters import BoundaryConditionParameters, PhysicsConstants
 from tests.unit.conftest import grid
 
-TOL_MACHINE_F64 = 1e-12  # Exact algebraic identity in float64.
+TOL_MACHINE_F64 = 1e-12
 
 
 def test_absorption_profiles_are_bounded_and_distinct() -> None:

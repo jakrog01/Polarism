@@ -1,4 +1,4 @@
-"""Fixed-step Lawson integrating-factor Runge-Kutta solver."""
+"""Lawson integrating-factor Runge-Kutta solver."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -23,7 +23,19 @@ if TYPE_CHECKING:
 
 @register_solver("ifrk-fft-cuda")
 class IFRKFFTCudaSolver(AbstractSolver):
-    """Stage-coupled spectral Lawson RK with a CPU and plugin-compatible path."""
+    """Integrate field and reservoir with stage-coupled spectral Lawson RK.
+
+    The selected explicit tableau sets time order, while FFT differentiation
+    is spectral on 1D or 2D periodic grids. Scalar and spinor fields and
+    built-in or quantitative plugin reservoirs are supported. The generic
+    path also supports CPU; a fused CuPy path handles eligible reservoirs.
+    Accepted steps advance field, reservoir, time and tick.
+
+    The generic fixed-step spinor path caches up to one
+    ``(M, 2, 2, *S)`` complex array per distinct ``(fraction, h)`` tableau
+    pair, including up to 68 arrays for ``vern9``. Adaptive mode does not
+    retain these phases.
+    """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),
         grid_types=frozenset({"periodic"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -32,11 +44,28 @@ class IFRKFFTCudaSolver(AbstractSolver):
         coherent_drive=True, time_dependent_potential=True,
         noise=frozenset({"none", "wigner"}),
         adaptive=True,
+        cuda=True,
         quantitative_reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
         description='FFT interaction-picture RK solver with selectable tableau. Stage-coupled reservoir and cuFFT fused stages for supported GPU cases. Evaluates kinetic_relaxation_eta in nonlinear RHS. Spectral production path for periodic grids; use a wide CAP absorber for open boundaries.',
     )
 
     def __init__(self, config: Config, grid: SimulationGrid, model) -> None:
+        """Prepare Fourier operators, tableau and optional CUDA stage data.
+
+        Parameters
+        ----------
+        config : Config
+            Solver tableau, precision and configured interval in ps.
+        grid : SimulationGrid
+            Periodic 1D or 2D FFT grid with wavevectors in 1/um.
+        model : Model
+            Dispersion, component count and batched physics.
+
+        Raises
+        ------
+        ValueError
+            If the grid boundary is not periodic.
+        """
         super().__init__(config, grid, model)
         self._model_features = model
         self._ndim = grid.ndim
@@ -86,7 +115,7 @@ class IFRKFFTCudaSolver(AbstractSolver):
             return None
         if getattr(self.xp, "__name__", "") != "cupy":
             return None
-        if self._spinor and any(term.cuda is None for term in self._model_features.terms):
+        if any(term.cuda is None for term in self._model_features.terms):
             return None
         if self._fused is None:
             from polarism.solver.ifrk_cuda_fused import FusedIFRK
@@ -290,9 +319,36 @@ class IFRKFFTCudaSolver(AbstractSolver):
                                      error5 / xp.sqrt(xp.where(denominator > 0, denominator, 1) * count), 0)
         else:
             member_errors = xp.sqrt(error5 / count)
-        return float(xp.max(member_errors))
+        error = float(xp.max(member_errors))
+        return error if np.isfinite(error) else 1e300
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
+        """Advance coupled field and reservoir through one Lawson RK step.
+
+        Adaptive trials use the generic embedded tableau; fixed trials may
+        use fused CUDA stages. An accepted fixed trial advances field,
+        reservoir, time and tick.
+
+        Parameters
+        ----------
+        model : Model
+            Potential, pump, reservoir and optional terms.
+        state : SimulationState
+            Mutable real or Fourier field and time in ps.
+        dt : float, optional
+            Fixed steps accept None or the configured interval; adaptive trials
+            require an explicit interval in ps.
+
+        Returns
+        -------
+        StepReport
+            Acceptance and embedded error for adaptive trials, or accepted
+            fixed-step report.
+        """
+        if self.config.solver.adaptive and dt is None:
+            raise ValueError(f"{type(self).__name__}: adaptive step requires dt")
+        if not self.config.solver.adaptive:
+            dt = self.fixed_step_dt(dt)
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir
@@ -311,13 +367,24 @@ class IFRKFFTCudaSolver(AbstractSolver):
         return ACCEPTED
 
     def advance(self, model, state, n_steps: int) -> None:
+        """Advance nominal ticks, batching eligible fixed steps on CUDA.
+
+        Adaptive trials use the shared controller. Fixed fused steps keep
+        the periodic spectral field on device and advance reservoir state.
+
+        Parameters
+        ----------
+        model : Model
+            Physical model and reservoir.
+        state : SimulationState
+            Mutable field and time in ps.
+        n_steps : int
+            Number of configured time intervals.
+        """
         if self.config.solver.adaptive:
             return super().advance(model, state, n_steps)
-        potential = model.potential
-        pump = model.pump
         reservoir = model.reservoir
         boundary_condition = model.boundary
-        start_step = state.step
         self.batch_physics.check(state.field_k if state._field is None else state.field,
                                  getattr(state, "components", 1))
         if n_steps <= 0:

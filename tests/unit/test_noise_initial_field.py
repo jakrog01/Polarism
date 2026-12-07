@@ -4,9 +4,11 @@ import numpy as np
 import pytest
 
 from polarism.noise.initial_field import make_initial_psi
-from polarism.compute_engine import has_cuda_device
+from polarism.compute_engine import compute_engine, has_cuda_device
+from polarism.simulation_state import SimulationState
+from types import SimpleNamespace
 
-TOL_MACHINE_F64 = 1e-12  # Exact algebraic identity in float64.
+TOL_MACHINE_F64 = 1e-12
 
 
 def test_gaussian_initialisation_invariants_and_filter() -> None:
@@ -38,6 +40,27 @@ def test_invalid_initialisation_modes() -> None:
         make_initial_psi(np, (16, 16), (1.0, 1.0), 1e-3, mode="filtered_complex_gaussian", k_cutoff_um=0.1, seed=1)
     with pytest.raises(ValueError, match="legacy_positive_uniform"):
         make_initial_psi(np, (8, 8), (1.0, 1.0), 1e-3, mode="bad", seed=1)
+
+
+@pytest.mark.parametrize("shape", [(1,), (1, 1)])
+def test_zero_mean_one_cell_requires_nonzero_mean_or_zero_amplitude(shape) -> None:
+    with pytest.raises(ValueError, match="at least two cells"):
+        make_initial_psi(np, shape, (1.0,) * len(shape), 1e-3, seed=7)
+    np.testing.assert_array_equal(
+        make_initial_psi(np, shape, (1.0,) * len(shape), 0, seed=7),
+        np.zeros(shape),
+    )
+
+
+def test_initial_spinor_component_stream_does_not_collide_with_next_seed() -> None:
+    compute_engine.xp = np
+    compute_engine.use_gpu = False
+    grid = SimpleNamespace(shape=(64,), spacing=(1.0,), ndim=1)
+    first = SimulationState(grid, 1e-3, "double", seed=5, components=2)
+    next_seed = SimulationState(grid, 1e-3, "double", seed=6, components=2)
+    assert not np.array_equal(first.psi[1], next_seed.psi[0])
+    np.testing.assert_array_equal(first.psi[0],
+        make_initial_psi(np, grid.shape, grid.spacing, 1e-3, seed=5))
 
 
 @pytest.mark.gpu

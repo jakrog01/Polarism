@@ -5,7 +5,25 @@ import numpy as np
 
 
 def philox4x32(counter, key: int):
-    """Return four uint32 words for each four-word counter and 64-bit key."""
+    """Scramble counters with ten rounds of Philox4x32.
+
+    Parameters
+    ----------
+    counter : array_like
+        Unsigned counters with trailing axis of length four.
+    key : int
+        64-bit seed split into two 32-bit key words.
+
+    Returns
+    -------
+    numpy.ndarray
+        Four unsigned 32-bit words per counter, with the input shape.
+
+    Raises
+    ------
+    ValueError
+        If the counter's trailing axis does not have length four.
+    """
     words = np.asarray(counter, dtype=np.uint32)
     if words.shape[-1] != 4:
         raise ValueError("Philox counters must have four uint32 words")
@@ -28,7 +46,22 @@ def philox4x32(counter, key: int):
 
 
 def counter_words(cells, step: int, stream: int = 1):
-    """Build canonical counters from spatial indices and the global step."""
+    """Encode cell, 64-bit step and stream into four counter words.
+
+    Parameters
+    ----------
+    cells : array_like
+        Spatial cell indices, in any shape, cast to uint32.
+    step : int
+        Global accepted step index split across two uint32 words.
+    stream : int
+        Stream identifier; the default 1 selects scalar field noise.
+
+    Returns
+    -------
+    numpy.ndarray
+        Uint32 counters with shape ``(*cells.shape, 4)``.
+    """
     indices = np.asarray(cells, dtype=np.uint32)
     result = np.empty((*indices.shape, 4), dtype=np.uint32)
     result[..., 0] = indices
@@ -39,7 +72,21 @@ def counter_words(cells, step: int, stream: int = 1):
 
 
 def normal_pair(words, precision: str):
-    """Convert Philox words to two Box–Muller standard normals."""
+    """Transform Philox output into independent standard normal draws.
+
+    Parameters
+    ----------
+    words : array_like
+        Philox uint32 output with four words on its final axis.
+    precision : str
+        ``'single'`` uses float32 uniforms; other values select float64.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Real and imaginary standard normals, each shaped like the counter
+        axes preceding the final word axis and dimensionless.
+    """
     source = np.asarray(words, dtype=np.uint32)
     if precision == "single":
         u1 = ((source[..., 0] >> 8).astype(np.float32) + np.float32(1.0)) * np.float32(2.0 ** -24)
@@ -101,16 +148,43 @@ extern "C" __global__ void add_wigner_{suffix}(
     {real} angle = ({real})6.283185307179586476925286766559 * u2;
     {real} sn, cs;
     {sincos_fn}(angle, &sn, &cs);
-    {real} sigma = {sqrt_fn}(strength[member] *
-        (gamma[member] + scattering[member] * active[j]) * dt_over_4v);
+    {real} variance = strength[member] *
+        (gamma[member] + scattering[member] * active[j]) * dt_over_4v;
+    {real} sigma = {sqrt_fn}(variance > ({real})0 ? variance : ({real})0);
     psi[2*j] += sigma * radius * cs;
     psi[2*j+1] += sigma * radius * sn;
 }}
 """
 
 
-def cuda_source(precision: str):
-    """Render the CUDA source for one precision."""
+def cuda_source(precision: str, absorption: bool = False, *, spinor: bool = False,
+                graph: bool = False, reservoir_components: int | None = None):
+    """Substitute precision-specific arithmetic into the Philox CUDA kernel.
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` for float32 or ``'double'`` for float64.
+    absorption : bool
+        Include a spatial absorber density loss rate in 1/ps.
+    spinor : bool
+        Generate separate component streams and reservoir indexing.
+    graph : bool
+        Read the step from a CUDA graph base and offset.
+    reservoir_components : int or None
+        One shared or two component reservoir densities for a fused spinor
+        solver. None reads a density value for every field cell.
+
+    Returns
+    -------
+    str
+        CUDA source containing Philox and truncated-Wigner kernels.
+
+    Raises
+    ------
+    ValueError
+        If the precision is not ``'single'`` or ``'double'``.
+    """
     if precision == "single":
         uniforms = "float u1 = (float)((a >> 8) + 1U) * 0x1p-24f; float u2 = (float)((b >> 8) + 1U) * 0x1p-24f;"
         real, suffix, math_suffix = "float", "single", "f"
@@ -127,7 +201,77 @@ def cuda_source(precision: str):
                     "sincos_fn": "sincos" + math_suffix}
     for name, value in replacements.items():
         source = source.replace("{" + name + "}", value)
-    return source.replace("{{", "{").replace("}}", "}")
+    source = source.replace("{{", "{").replace("}}", "}")
+    if absorption:
+        source = source.replace(
+            f"{real} dt_over_4v) {{",
+            f"{real} dt_over_4v, const {real}* absorption_rate) {{",
+        ).replace(
+            "gamma[member] + scattering[member] * active[j]",
+            "gamma[member] + absorption_rate[j % spatial_n] + scattering[member] * active[j]",
+        )
+    if spinor:
+        source = source.replace("int member = j / spatial_n;",
+            "int member = j / (2*spatial_n); int component = (j / spatial_n) % 2;")
+        source = source.replace("unsigned int d = 1U;",
+                                "unsigned int d = 1U + (unsigned int)component;")
+        source = source.replace("0x1p-24f", "5.960464477539063e-8f")
+        source = source.replace("0x1p-53", "1.1102230246251565e-16")
+        if reservoir_components is not None:
+            source = source.replace("active[j]",
+                f"active[(member*{reservoir_components}+(component*({reservoir_components}==2)))*spatial_n+j%spatial_n]")
+    if graph:
+        source = source.replace(
+            "unsigned long long step, int spatial_n, int total_n,",
+            "const unsigned long long* step_base, unsigned int step_offset, int spatial_n, int total_n,")
+        source = source.replace("    unsigned int b = (unsigned int)step;",
+            "    unsigned long long step = step_base[0] + step_offset;\n"
+            "    unsigned int b = (unsigned int)step;")
+    return source
+
+
+def unit_complex_cuda_source(precision: str):
+    """Render a CUDA kernel for stream-selected unit complex Philox draws.
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` or ``'double'`` output precision.
+
+    Returns
+    -------
+    str
+        CUDA source for ``unit_complex_noise``; each real part has unit
+        variance and counters use a spatial cell, step, and stream.
+    """
+    source = cuda_source(precision)
+    prefix = source.split('extern "C" __global__ void philox_words', 1)[0]
+    real = "float" if precision == "single" else "double"
+    if precision == "single":
+        uniforms = "float u1 = (float)((a >> 8) + 1U) * 5.9604644775390625e-8f; float u2 = (float)((b >> 8) + 1U) * 5.9604644775390625e-8f;"
+        maths = "sqrtf(-2.0f * logf(u1))"
+        trig = "sincosf"
+    else:
+        uniforms = ("double u1 = ((double)(a >> 5) * 67108864.0 + (double)(b >> 6) + 1.0) * 1.1102230246251565e-16; "
+                    "double u2 = ((double)(c >> 5) * 67108864.0 + (double)(d >> 6) + 1.0) * 1.1102230246251565e-16;")
+        maths = "sqrt(-2.0 * log(u1))"
+        trig = "sincos"
+    return prefix + f'''extern "C" __global__ void unit_complex_noise(
+    {real}* output, unsigned long long seed, unsigned long long step,
+    unsigned int stream, int n) {{
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    unsigned int a = (unsigned int)j, b = (unsigned int)step;
+    unsigned int c = (unsigned int)(step >> 32), d = stream;
+    philox4x32(&a, &b, &c, &d, (unsigned int)seed, (unsigned int)(seed >> 32));
+    {uniforms}
+    {real} radius = {maths};
+    {real} angle = ({real})6.283185307179586476925286766559 * u2;
+    {real} sn, cs;
+    {trig}(angle, &sn, &cs);
+    output[2*j] = radius * cs;
+    output[2*j+1] = radius * sn;
+}}'''
 
 
 WIGNER_DEVICE = r"""
@@ -145,15 +289,32 @@ __device__ __forceinline__ void wigner_add(
     {real} angle = ({real})6.283185307179586476925286766559 * u2;
     {real} sn, cs;
     {sincos_fn}(angle, &sn, &cs);
-    {real} sigma = {sqrt_fn}(strength * (gamma + scattering * active) * dt_over_4v);
+    {real} variance = strength * (gamma + scattering * active) * dt_over_4v;
+    {real} sigma = {sqrt_fn}(variance > ({real})0 ? variance : ({real})0);
     *re += sigma * radius * cs;
     *im += sigma * radius * sn;
 }}
 """
 
 
-def device_source(precision: str):
-    """Render the Philox and Wigner device functions for inclusion in a fused kernel."""
+def device_source(precision: str, absorption: bool = False, *, spinor: bool = False):
+    """Render Philox and Wigner device functions for a fused CUDA kernel.
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` for float32 or ``'double'`` for float64; forwarded to
+        ``cuda_source``, which raises ``ValueError`` for other values.
+    absorption : bool
+        Include a spatial absorber density loss rate in 1/ps.
+    spinor : bool
+        Select independent spinor component streams in the device function.
+
+    Returns
+    -------
+    str
+        CUDA device-function source with the selected real type.
+    """
     philox = cuda_source(precision).split('extern "C" __global__ void philox_words', 1)[0]
     if precision == "single":
         uniforms = "float u1 = (float)((a >> 8) + 1U) * 5.9604644775390625e-08f; float u2 = (float)((b >> 8) + 1U) * 5.9604644775390625e-08f;"
@@ -168,17 +329,18 @@ def device_source(precision: str):
                     "sincos_fn": "sincos" + math_suffix}
     for name, value in replacements.items():
         source = source.replace("{" + name + "}", value)
-    return philox + source.replace("{{", "{").replace("}}", "}")
+    source = source.replace("{{", "{").replace("}}", "}")
+    if absorption:
+        source = source.replace(
+            f"{real} dt_over_4v) {{",
+            f"{real} dt_over_4v, {real} absorption_rate) {{",
+        ).replace(
+            "gamma + scattering * active",
+            "gamma + absorption_rate + scattering * active",
+        )
+    if spinor:
+        source = source.replace("unsigned int cell,", "unsigned int cell, unsigned int component,")
+        source = source.replace("unsigned int d = 1U;", "unsigned int d = 1U + component;")
+    return philox + source
 
 
-def gpu_philox4x32(counters, key: int):
-    """Return CUDA Philox words for testing the integer contract."""
-    import cupy as cp
-
-    source = cuda_source("single")
-    kernel = cp.RawKernel(source, "philox_words")
-    words = cp.ascontiguousarray(counters, dtype=cp.uint32)
-    output = cp.empty_like(words)
-    n = words.size // 4
-    kernel(((n + 255) // 256,), (256,), (words, output, np.uint64(key), n))
-    return output

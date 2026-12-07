@@ -1,10 +1,9 @@
 """Fused finite-difference RK4 solver."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Union
+from typing import TYPE_CHECKING
 
 from polarism.laser.pump_field import evaluate_pump
-from polarism.simulation_state import SimulationState
 from polarism.solver.abstract_solver import AbstractSolver, ACCEPTED, SolverCapabilities
 from polarism.solver.solver_registry import register_solver
 
@@ -20,6 +19,22 @@ if TYPE_CHECKING:
 
 @register_solver("rk4-fdm-fused")
 class RK4FDMFusedSolver(AbstractSolver):
+    """Integrate scalar field and reservoir with buffered coupled RK4.
+
+    The scheme is fourth order in time with a second-order centered spatial
+    Laplacian. It supports 1D and 2D periodic or closed-interval grids and
+    single, double, quadratic-double and quantitative plugin reservoirs.
+    Each step advances field, time, tick and reservoir state together.
+
+    Attributes
+    ----------
+    dx, dy : float or None
+        Grid spacing in um; ``dy`` is absent in 1D.
+    nx, ny : int or None
+        Spatial cell counts; ``ny`` is absent in 1D.
+    grid_type : str
+        ``'periodic'`` or ``'closed-interval'`` boundary convention.
+    """
     capabilities = SolverCapabilities(
         components=frozenset({1}), ndim=frozenset({1, 2}),
         grid_types=frozenset({"periodic", "closed-interval"}), reservoirs=frozenset({"single", "double", "quadratic-double"}),
@@ -31,9 +46,18 @@ class RK4FDMFusedSolver(AbstractSolver):
         description='Optimized FDM RK4 with pre-allocated buffers. Stage-coupled reservoir; numerically equivalent to rk4-fdm.',
     )
 
-    """Solve the model with fused finite-difference RK4."""
     def __init__(self, config: Config, grid: SimulationGrid, model):
-        """Set up the fused RK4 solver."""
+        """Cache grid geometry, batched physics and reusable RK4 work arrays.
+
+        Parameters
+        ----------
+        config : Config
+            Scalar physics and solver time step in ps.
+        grid : SimulationGrid
+            1D or 2D grid with spacing in um.
+        model : Model
+            GPE model and batched physics parameters.
+        """
         super().__init__(config, grid, model)
         self.dx = grid.dx
         self.dy = grid.dy if grid.ndim == 2 else None
@@ -224,19 +248,33 @@ class RK4FDMFusedSolver(AbstractSolver):
             out=self._psi_next,
         )
 
-    def step(self, model, state, dt):
-        """Advance the solver by one time step.
+    def step(self, model, state, dt=None):
+        """Advance field and reservoir through four coupled, buffered stages.
 
-        Note: ``state.field`` is rebound to an internal buffer that is overwritten
-        on the next call. Consumers that need to persist ``psi`` across steps
-        must copy it.
+        The scheme is fourth order in time and second order in space. The
+        completed ``state.field`` aliases a work buffer overwritten next step;
+        callers retaining it must copy. The configured interval is used.
+
+        Parameters
+        ----------
+        model : Model
+            Potential, pump, reservoir and boundary action.
+        state : SimulationState
+            Mutable field ``(batch, 1, *space)``, time in ps and step counter.
+        dt : float, optional
+            Must be None or the configured interval in ps.
+
+        Returns
+        -------
+        StepReport
+            Accepted report after field, reservoir, time and tick advance.
         """
+        dt = self.fixed_step_dt(dt)
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir
         boundary_condition = model.boundary
         self.batch_physics.check(state.field)
-        dt = self._dt
         t = state.t
         p0 = evaluate_pump(pump, t)
         p_half = evaluate_pump(pump, t + 0.5 * dt)

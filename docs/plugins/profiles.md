@@ -4,7 +4,7 @@ Spatial profiles and temporal envelopes are separate registries. A profile build
 
 ## Spatial profile contract
 
-Decorate a function with `register_profile(name, params=(...))`. It receives `(grid, params, xp)` and returns a real array with shape `grid.shape`. `params` is the profile mapping with `x0` and `y0` defaults filled in. The framework applies `amplitude` after the function returns, checks the shape and finite real values, and rejects spec keys absent from `params` and the shared keys. Use `grid.X` and, in 2D, `grid.Y`; `xp` is NumPy or CuPy.
+Decorate a function with `register_profile(name, params=(...))`. It receives `(grid, params, xp)` and returns a real array with shape `grid.shape`. `params` is the profile mapping with `x0` and `y0` defaults filled in. The framework checks shape, real dtype and finiteness, applies `amplitude`, then checks finiteness again. It rejects spec keys absent from `params` and the shared keys. Use `grid.X` and, in 2D, `grid.Y`; `xp` is NumPy or CuPy.
 
 ```python
 from polarism import register_profile
@@ -30,7 +30,7 @@ A plugin can attach a `validate(spec, ndim)` callable to its function for parame
 
 ## Temporal envelope contract
 
-Decorate a factory taking the envelope spec and returning a callable `t -> float`. Declare accepted keys with `params`. The factory is called once during setup. The returned callable runs on the host and should do no device work. A returned callable may set `time_independent = True` when its value is constant; otherwise the flag defaults to false.
+Decorate a factory taking the envelope spec and returning a callable `t -> float`. Declare accepted keys with `params`. Validation may call the factory, and setup calls it for each batch member. Keep construction free of side effects. The returned callable runs on the host and should do no device work. A returned callable may set `time_independent = True` when its value is constant; otherwise the flag defaults to false.
 
 ```python
 from polarism import register_envelope

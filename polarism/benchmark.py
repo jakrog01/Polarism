@@ -34,7 +34,8 @@ def _controller(method: str, size: int, precision: str, reservoir: str,
     cfg.compute_engine.use_gpu = True
     cfg.noise.seed = 42
     cfg.noise.stochastic = noise
-    controller = SimulationController(cfg, members=[{} for _ in range(batch)] if batch > 1 else None)
+    controller = SimulationController(cfg, members=[{"laser.P0": cfg.laser.P0} for _ in range(batch)]
+                                      if batch > 1 else None)
     controller.pump_field.lasers = controller.lasers
     return controller
 
@@ -45,23 +46,28 @@ def _arguments(controller):
 
 def _time_run(method, size, precision, reservoir, steps, chunked, cp,
               tableau="rk4", ndim=2, noise="none"):
+    """Measure microseconds per solver step after a warmup pass.
+
+    In chunked mode, the untimed pass executes every graph length used by
+    the timed pass, so graph setup is excluded from the measurement.
+    """
     controller = _controller(method, size, precision, reservoir, tableau,
                              ndim=ndim, noise=noise)
     args = _arguments(controller)
     dt = controller.cfg.solver.dt
     if chunked:
-        def chunks(first_step):
+        def chunks():
             done = 0
             while done < steps:
                 length = min(64, steps - done)
                 controller.solver.advance(*args, length)
                 done += length
 
-        # The untimed pass captures every graph length the timed pass uses.
-        chunks(0)
+
+        chunks()
         cp.cuda.Device().synchronize()
         start = time.perf_counter()
-        chunks(steps)
+        chunks()
     else:
         noise_applier = None if controller.solver.injects_noise else controller.model.noise
         for k in range(4):
@@ -105,6 +111,11 @@ def _time_batched(method, size, precision, reservoir, steps, batch, cp,
 
 
 def _copy_bandwidth(cp):
+    """Measure device copy throughput in GB/s.
+
+    Each device-to-device copy reads and writes every byte, so the reported
+    transferred-byte count is twice the source size per copy.
+    """
     source = cp.empty(256 * 1024 * 1024, dtype=cp.uint8)
     target = cp.empty_like(source)
 
@@ -118,11 +129,27 @@ def _copy_bandwidth(cp):
     for _ in range(16):
         copy()
     cp.cuda.Device().synchronize()
-    # Each copy reads and writes every byte.
-    return 2 * source.nbytes * 16 / (time.perf_counter() - start) / 1e9
+
+    bandwidth = 2 * source.nbytes * 16 / (time.perf_counter() - start) / 1e9
+    del source, target
+    cp.get_default_memory_pool().free_all_blocks()
+    return bandwidth
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Measure CUDA solver throughput across selected methods and grid sizes.
+
+    Parameters
+    ----------
+    argv : list[str] or None
+        Command-line arguments excluding the executable; None reads sys.argv.
+
+    Returns
+    -------
+    int
+        Exit code 0 after reporting timings, or 1 when no CUDA device is
+        available.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--methods", nargs="+", default=["rk4-cuda", "split-step-fft-cuda"])
     parser.add_argument("--grid-sizes", nargs="+", type=int, default=[128, 256, 512, 1024, 2048])

@@ -18,13 +18,23 @@ arguments, but the factory passes those three objects.
 | --- | --- | --- | --- |
 | `__init__(grid, boundary_config, physics)` | Factory, once | Store profile and parameters | Required |
 | `set_time_step(dt)` | `BoundaryCondition`, after construction | Store `dt` if per-step damping needs it | Optional override |
-| `get_potential_distribution()` | Controller setup, once | Scalar or `grid.shape` potential term | Abstract |
+| `get_potential_distribution()` | Controller setup, once | Scalar, `grid.shape`, or `(batch, 1, *grid.shape)` potential term | Abstract |
 | `apply_absorption(psi)` | Solver after a step | Updated real-space field with trailing `grid.shape` | Abstract |
-| `after_step_is_noop` | CUDA chunk eligibility | True only if `apply_absorption` leaves `psi` unchanged | Optional class attribute |
+| `density_loss_rate()` | Controller noise setup, once | Array of shape `grid.shape` in ps⁻¹, or `None` | Optional override |
+| `after_step_is_noop` | Solver optimization and adaptive-step validation | True only if `apply_absorption` leaves `psi` unchanged | Optional class attribute |
+| `uses_standard_profile` | Configuration validation | True if the strategy uses `create_absorption_profile` and requires `sin2` or `parabolic` | Optional class attribute |
+| `uses_batched_hbar` and `set_batch_hbar(hbar)` | `BoundaryCondition` setup when hbar varies by member | Rebuild a potential with hbar shaped `(batch, 1, 1[, 1])` | Optional capability and method |
 
 `create_absorption_profile(grid.shape, boundary_config)` builds a configured
-edge profile. It measures distance from both x walls in 1D and from all x and
-y walls in 2D. A strategy can use that helper or construct another profile.
+edge ramp. In 2D it takes the maximum of the x and y ramps, so corners have
+weight 1, not the sum of two edges. An axis of size 1 contributes zero. The
+width on an axis of `n` cells is `min(n // 2, max(1, int(n * fraction)))`
+when the fraction is positive; zero fraction gives zero width. A strategy
+can use that helper or construct another profile. Set `uses_standard_profile`
+when using the helper so config validation checks its supported profile types.
+Built-in CAP and mask strategies return `strength * profile` from
+`density_loss_rate()`. The default returns `None`; override it when a plugin
+absorber has a known density loss rate and needs matched Wigner vacuum noise.
 
 ## Step-by-step
 
@@ -57,7 +67,18 @@ CuPy for GPU runs. Both `rk4-cuda` and `split-step-fft-cuda` require an
 after-step no-op for optimized chunks and CUDA graphs. A mask like this takes
 their regular stepping path. For a CAP-style strategy, return the complex
 potential in `get_potential_distribution`, leave `psi` unchanged in
-`apply_absorption`, and then set `after_step_is_noop = True`.
+`apply_absorption`, and then set `after_step_is_noop = True`. Adaptive
+stepping also requires a no-op after-step action. When multiplying a mask,
+cast it to `psi.real.dtype` to preserve a complex64 field's dtype; retain
+the original high-precision mask if the strategy can see multiple dtypes.
+
+A CAP plugin whose potential depends on `physics.hbar` should declare
+`uses_batched_hbar = True` and implement `set_batch_hbar(hbar)`. The method
+rebuilds its potential using the supplied member-specific hbar array;
+`BoundaryCondition` calls it when a sweep varies `physics.hbar`. The built-in
+CAP does this, keeping the density decay rate independent of each member's
+hbar. A CAP subclass that changes the potential formula should override the
+method too.
 
 ## Supported by solvers
 
@@ -90,9 +111,10 @@ cfg.solver.dt = 0.001
 cfg.solver.total_time = 0.002
 cfg.boundary_condition.absorption = "example-soft-edge"
 run = ps.SimulationController(cfg)
-field = np.ones(run.grid.shape, dtype=np.complex128)
+field = np.ones(run.grid.shape, dtype=np.complex64)
 damped = run.boundary_condition.after_step_action(field)
 assert np.abs(damped).max() <= 1.0
+assert damped.dtype == field.dtype
 ```
 
 The integration suite additionally runs two complete steps with this strategy.

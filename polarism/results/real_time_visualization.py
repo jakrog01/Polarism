@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import sys
+import warnings
 from typing import Any
 
-import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
@@ -14,10 +14,34 @@ from polarism.results.result_groups import Results2D, ResultScalar, ResultScalar
 
 
 class RealTimeVisualization:
-    """Plot fields and scalars during a run."""
+    """Plot fields and scalars during a run.
+
+    Attributes
+    ----------
+    fields_2d : list[Results2D]
+        Two-dimensional fields plotted in the upper row.
+    scalars : list[ResultScalar]
+        Scalar traces to display.
+    scalar_groups : list[ResultScalarGroup]
+        Groups of labeled scalar traces to display.
+    tmax : float
+        Expected final simulation time in ps.
+    extent : list[float]
+        Plot bounds [xmin, xmax, ymin, ymax] in µm.
+    pause_s : float
+        Matplotlib event-loop pause in seconds.
+    axes : ndarray
+        Matplotlib axes arranged as two rows of plot panels.
+    fig : Figure
+        Matplotlib figure containing the live plots.
+    _closed : bool
+        Whether the plot window was closed by the user.
+    _disabled : bool
+        Whether a display error disabled further live updates."""
     _initialized: bool
     _closed: bool
-    _t: list[float]
+    _scalar_times: dict[str, list[float]]
+    _group_times: dict[str, dict[str, list[float]]]
     _scalar_data: dict[str, list[float]]
     _group_data: dict[str, dict[str, list[float]]]
     _scalar_axes: dict[str, Axes]
@@ -45,7 +69,22 @@ class RealTimeVisualization:
         grid_extent: list[float],
         pause_s: float = 0.001,
     ):
-        """Set up live plots for the requested results."""
+        """Set up live plots for the requested results.
+
+        Parameters
+        ----------
+        fields_2d : list[Results2D]
+            list of Results2D; field descriptors for the upper plot row.
+        scalars : list[ResultScalar]
+            Scalar descriptors to display.
+        scalar_groups : list[ResultScalarGroup]
+            Group descriptors to display.
+        tmax : float
+            float; expected final simulation time in ps.
+        grid_extent : list[float]
+            list of float; image bounds [xmin, xmax, ymin, ymax] in µm.
+        pause_s : float
+            float; GUI event-loop pause in seconds; default 0.001."""
         self.fields_2d = fields_2d
         self.scalars = scalars
         self.scalar_groups = scalar_groups
@@ -54,7 +93,11 @@ class RealTimeVisualization:
         self.pause_s = pause_s
         self._initialized = False
         self._closed = False
-        self._t = []
+        self._disabled = False
+        self._scalar_times = {s.name: [] for s in scalars}
+        self._group_times = {
+            g.name: {label: [] for label in g.labels} for g in scalar_groups
+        }
         self._scalar_data = {s.name: [] for s in scalars}
         self._group_data = {
             g.name: {label: [] for label in g.labels} for g in scalar_groups
@@ -64,6 +107,8 @@ class RealTimeVisualization:
 
     def _init_figure(self) -> None:
         """Create the matplotlib figure and artists."""
+        import matplotlib.pyplot as plt
+
         n_fields = len(self.fields_2d)
         n_scalars = len(self.scalars) + len(self.scalar_groups)
         ncols = max(1, max(n_fields, n_scalars))
@@ -127,8 +172,21 @@ class RealTimeVisualization:
         scalars: dict[str, float] | None = None,
         scalar_groups: dict[str, dict[str, float]] | None = None,
     ) -> None:
-        """Update the plots with new fields and scalars."""
-        if self._closed:
+        """Update the plots with new fields and scalars.
+
+        Parameters
+        ----------
+        t : float
+            float; simulation time in ps.
+        fields : dict[str, np.ndarray] | None
+            mapping; field arrays, keyed by observable name; shapes include spatial axes.
+        scalars : dict[str, float] | None
+            Scalar values keyed by observable name.
+        scalar_groups : dict[str, dict[str, float]] | None
+            Group values keyed by group name and label."""
+        import matplotlib.pyplot as plt
+
+        if self._closed or self._disabled:
             return
         if not self._initialized:
             self._init_figure()
@@ -136,7 +194,6 @@ class RealTimeVisualization:
         if "ipykernel" not in sys.modules and not plt.fignum_exists(self.fig.number):
             self._closed = True
             return
-        self._t.append(t)
         if fields:
             for name, data in fields.items():
                 if name in self._im:
@@ -156,8 +213,9 @@ class RealTimeVisualization:
             for name, value in scalars.items():
                 if name not in self._lines:
                     continue
+                self._scalar_times[name].append(t)
                 self._scalar_data[name].append(value)
-                self._lines[name].set_data(self._t, self._scalar_data[name])
+                self._lines[name].set_data(self._scalar_times[name], self._scalar_data[name])
                 ax = self._scalar_axes[name]
                 ax.set_xlim(0, max(1e-5, t))
                 ax.relim()
@@ -168,9 +226,10 @@ class RealTimeVisualization:
                     continue
                 for label, value in values.items():
                     if label in self._group_lines[gname]:
+                        self._group_times[gname][label].append(t)
                         self._group_data[gname][label].append(value)
                         self._group_lines[gname][label].set_data(
-                            self._t, self._group_data[gname][label]
+                            self._group_times[gname][label], self._group_data[gname][label]
                         )
                 ax = self._group_axes[gname]
                 ax.set_xlim(0, max(1e-5, t))
@@ -186,8 +245,9 @@ class RealTimeVisualization:
             else:
                 plt.draw()
                 plt.pause(self.pause_s)
-        except Exception:
-            self._closed = True
+        except Exception as exc:
+            self._disabled = True
+            warnings.warn(f"Live view disabled after display error: {exc}", RuntimeWarning, stacklevel=2)
 
     def _on_close(self, event) -> None:
         """Mark the window as closed."""

@@ -2,7 +2,7 @@
 
 Use this page to check the exact fields, defaults and constraints of `ps.Config()`. Values use ps for time, µm for distance, meV for energy, and the units shown in each table.
 
-Python assignment rejects an unknown public dataclass field with `AttributeError` and a close-name suggestion. `Config.from_yaml()` rejects unknown section and field names with `ValueError`; every section must be a mapping. `terms` is a mapping of registered term names to parameter mappings. Only `grid`, `initial_condition`, `laser` and `reservoir` provide an `extra` mapping for plugin-specific keys. YAML lists assigned to tuple fields become tuples. Call `polarism.config.validation.validate_config(cfg)` to validate a Python config before constructing the controller; `Config.from_yaml()` validates automatically.
+Python assignment rejects an unknown public dataclass field with `AttributeError` and a close-name suggestion. `Config.from_yaml()` rejects unknown section and field names with `ValueError`; every section must be a mapping. `terms` is a mapping of registered term names to parameter mappings. Only `grid`, `initial_condition`, `laser` and `reservoir` provide an `extra` mapping for plugin-specific keys. YAML lists assigned to tuple fields become tuples. Call `polarism.config.validation.validate_config(cfg)` to validate a Python config before constructing the controller; `Config.from_yaml()` validates automatically. Numeric YAML values must be parsed as numbers: write `1.0e-3` rather than `1e-3`, which PyYAML reads as a string and validation rejects with `ConfigValidationError`. Validation accepts NumPy numeric scalars wherever the equivalent Python number is valid.
 
 ## `Config`
 
@@ -25,8 +25,8 @@ Python assignment rejects an unknown public dataclass field with `AttributeError
 
 | Field | Type | Default | Units | Allowed values | Meaning |
 | --- | --- | --- | --- | --- | --- |
-| `nx` | `int` | `256` | 1 | integer ≥ 1 | Number of x samples. |
-| `ny` | `int` | `256` | 1 | integer ≥ 1 in 2D | Number of y samples; unused in 1D. |
+| `nx` | `int` | `256` | 1 | integer ≥ 1; ≥ 2 for closed-interval | Number of x samples. |
+| `ny` | `int` | `256` | 1 | integer ≥ 1; ≥ 2 for closed-interval in 2D | Number of y samples; unused in 1D. |
 | `lx` | `float` | `100.0` | µm | > 0 | Box length along x. |
 | `ly` | `float` | `100.0` | µm | > 0 in 2D | Box length along y; unused in 1D. |
 | `grid_type` | `str` | `periodic` | n/a | registered; built in: periodic, closed-interval | Grid topology or plugin name. |
@@ -37,16 +37,15 @@ Python assignment rejects an unknown public dataclass field with `AttributeError
 
 | Field | Type | Default | Units | Allowed values | Meaning |
 | --- | --- | --- | --- | --- | --- |
-| `profile_type` | `str` | `sin2` | n/a | sin2, parabolic when active | Absorbing layer profile. |
+| `profile_type` | `str` | `sin2` | n/a | sin2, parabolic for built-in CAP and mask | Absorbing layer profile; plugins decide whether to use it. |
 | `strength` | `float` | `1.0` | ps⁻¹ | ≥ 0 | Density damping rate at the edge. |
 | `absorption` | `str` | `no-absorption` | n/a | registered; built in: no-absorption, mask, cap | Absorption strategy. |
-| `mask_width_percent` | `float` | `0.2` | fraction | 0 to 0.5 | Width of each absorbing edge as a fraction of box length. |
+| `mask_width_percent` | `float` | `0.2` | fraction | 0 to 0.5 | Built-in edge width in cells: `min(n // 2, max(1, int(n * fraction)))` per axis for positive fractions; zero for fraction 0 or an axis of size 1. |
 
 ## `potential`
 
 | Field | Type | Default | Units | Allowed values | Meaning |
 | --- | --- | --- | --- | --- | --- |
-| `expose_results` | `bool` | true | 1 | boolean | Legacy output setting; potential result exposure is currently unaffected. |
 | `potential_type` | `str` | `zero` | n/a | registered; built in: zero, double-well-supergaussian, profile | Spatial potential factory. |
 | `profile` | `dict[str, Any]` | `{}` | n/a | profile mapping; built in: uniform, gaussian, supergaussian, ring, lattice, file; required for profile type | Spatial energy profile specification. |
 | `envelope` | `dict[str, Any]` | `{type: constant}` | n/a | registered envelope mapping; built in: constant, step, gaussian-pulses, data | Time envelope specification. |
@@ -54,11 +53,11 @@ Python assignment rejects an unknown public dataclass field with `AttributeError
 | `y1` | `float` | `0.0` | µm | finite number | First well y position. |
 | `x2` | `float` | `2.0` | µm | finite number | Second well x position. |
 | `y2` | `float` | `0.0` | µm | finite number | Second well y position. |
-| `V1` | `float` | `-0.002` | meV | number | First well energy scale. |
-| `V2` | `float` | `-0.0022` | meV | number | Second well energy scale. |
-| `w1` | `float` | `1.5` | µm | number | First well width. |
-| `w2` | `float` | `1.5` | µm | number | Second well width. |
-| `order` | `float` | `2.0` | 1 | number | Super-Gaussian exponent. |
+| `V1` | `float` | `-0.002` | meV | finite number | First well energy scale. |
+| `V2` | `float` | `-0.0022` | meV | finite number | Second well energy scale. |
+| `w1` | `float` | `1.5` | µm | finite > 0 | First well width. |
+| `w2` | `float` | `1.5` | µm | finite > 0 | Second well width. |
+| `order` | `float` | `2.0` | 1 | finite > 0 | Super-Gaussian exponent. |
 
 ## `drive`
 
@@ -68,7 +67,7 @@ Python assignment rejects an unknown public dataclass field with `AttributeError
 | `amplitude` | `float` | `0.0` | meV·µm⁻¹ | finite number | Coherent source amplitude in 2D; scales with field units in 1D. |
 | `energy` | `float` | `0.0` | meV | finite number | Drive energy in rotating frame. |
 | `kx` | `float` | `0.0` | rad/µm | finite number | Drive x wave vector. |
-| `ky` | `float` | `0.0` | rad/µm | finite number; zero in 1D | Drive y wave vector. |
+| `ky` | `float` | `0.0` | rad/µm | finite number; zero in 1D when enabled | Drive y wave vector. |
 | `polarization` | `list[complex]` | `[1, 0]` | 1 | two finite complex values with nonzero norm | Jones amplitudes for spin components. |
 | `profile` | `dict[str, Any]` | `{type: uniform}` | n/a | valid spatial profile mapping; built in: uniform, gaussian, supergaussian, ring, lattice, file | Drive spatial profile. |
 | `envelope` | `dict[str, Any]` | `{type: constant}` | n/a | valid temporal envelope mapping; built in: constant, step, gaussian-pulses, data | Drive time envelope. |
@@ -121,7 +120,7 @@ Type: `dict[str, Any]`. Default: `{}`. Units and allowed keys depend on register
 | Field | Type | Default | Units | Allowed values | Meaning |
 | --- | --- | --- | --- | --- | --- |
 | `type` | `str` | `zero` | n/a | registered; built in: zero, plane-wave, vortex, file | Deterministic initial field. |
-| `amplitude` | `float` | `1.0` | µm⁻¹ | finite ≥ 0 in 2D | Field amplitude, unused for file input. |
+| `amplitude` | `float` | `1.0` | µm⁻¹ in 2D; µm⁻¹ᐟ² in 1D | finite ≥ 0 | Field amplitude, unused for zero and file input. |
 | `x0` | `float` | `0.0` | µm | finite number | Vortex x center. |
 | `y0` | `float` | `0.0` | µm | finite number | Vortex y center. |
 | `kx` | `float` | `0.0` | rad/µm | finite number | Plane-wave x wave vector. |
@@ -129,7 +128,7 @@ Type: `dict[str, Any]`. Default: `{}`. Units and allowed keys depend on register
 | `charge` | `int` | `1` | 1 | integer | Vortex winding number. |
 | `core_width` | `float` | `1.0` | µm | finite > 0 | Vortex core width. |
 | `path` | `str | None` | null | path | null or nonempty string; required for file | Input NPY, results HDF5 or checkpoint path. |
-| `frame` | `int` | `-1` | 1 | integer | Results frame index for file input. |
+| `frame` | `int` | `-1` | 1 | integer | Results frame index for file input; ignored for checkpoints. |
 | `extra` | `dict[str, Any]` | `{}` | n/a | mapping | Plugin initial condition parameters. |
 
 ## `laser`
@@ -138,23 +137,23 @@ Type: `dict[str, Any]`. Default: `{}`. Units and allowed keys depend on register
 | --- | --- | --- | --- | --- | --- |
 | `expose_results` | `bool` | true | 1 | boolean | Expose pump result nodes. |
 | `mode` | `str` | `single` | n/a | single, multiple | One laser or YAML list of lasers. |
-| `config_file` | `str | None` | null | path | null or path string | Multiple-laser YAML path. |
+| `config_file` | `str | None` | null | path | nonempty path string in multiple mode | Multiple-laser YAML path. |
 | `entry_overrides` | `dict[int, dict[str, Any]]` | `{}` | n/a | non-negative integer keys and mapping values; multiple mode only | Per-entry fields applied over the multiple-laser YAML. |
 | `laser_type` | `str` | `pulse-gaussian` | n/a | registered; built in: uniform, continuous-gaussian, continuous-exp, continuous-exp-length, pulse-gaussian, profile | Laser factory name. |
 | `profile` | `dict[str, Any]` | `{}` | n/a | profile mapping; built in: uniform, gaussian, supergaussian, ring, lattice, file; required for profile laser | Spatial pump profile. |
 | `envelope` | `dict[str, Any]` | `{type: constant}` | n/a | registered envelope mapping; built in: constant, step, gaussian-pulses, data | Pump time envelope. |
 | `P0` | `float` | `0.4` | µm⁻²·ps⁻¹ or particles/pulse | number | Base pump source density in 2D; pulse-energy mode changes units. |
 | `circular_polarization` | `float` | `0.0` | 1 | finite from −1 to 1 | Relative spin pump polarization. |
-| `Pmax` | `float` | `1.2` | µm⁻²·ps⁻¹ or particles/pulse | number | Maximum pump source density in 2D; pulse-energy mode changes units. |
+| `Pmax` | `float | None` | null | µm⁻²·ps⁻¹ or particles/pulse | finite number or null | For `pulse-gaussian`, every pulse after the first uses `Pmax`; null uses `P0`. The first pulse always uses `P0`, including when `Pmax < P0`. Pulse-energy mode changes units. |
 | `x0` | `float` | `0.0` | µm | number | Pump x center. |
 | `y0` | `float` | `0.0` | µm | number | Pump y center. |
-| `sigma_space` | `float` | `15.0` | µm | > 0 | Spatial width. |
+| `sigma_space` | `float` | `15.0` | µm | > 0 for built-in Gaussian and exponential lasers | Spatial width. |
 | `sigma_time` | `float` | `0.1` | ps | > 0 for pulse-gaussian | Pulse time width. |
-| `pulse_separation` | `float` | `0.6` | ps | > 0 when n_pulses > 1 | Separation between pulses. |
+| `pulse_separation` | `float` | `0.6` | ps | finite > 0 for every pulse-gaussian laser | Separation between pulses; required even for one pulse because the pulse calculation divides by it. |
 | `cutoff_sigma` | `float` | `3.0` | 1 | > 0 for pulse-gaussian | Pulse truncation radius in time widths. |
 | `delay` | `float` | `0.0` | ps | number | Time offset before pump starts. |
 | `n_pulses` | `int` | `0` | 1 | integer ≥ 0 for pulse-gaussian | Number of pulses; zero means an unlimited train. |
-| `power_definition` | `str` | `peak_amplitude` | n/a | peak_amplitude, pulse_energy | Interpretation of pulsed pump strength. |
+| `power_definition` | `str` | `peak_amplitude` | n/a | peak_amplitude; pulse_energy only for pulse-gaussian | Interpretation of pulsed pump strength. |
 | `extra` | `dict[str, Any]` | `{}` | n/a | mapping | Plugin laser parameters. |
 
 ## `reservoir`
@@ -175,10 +174,10 @@ Type: `dict[str, Any]`. Default: `{}`. Units and allowed keys depend on register
 | `method` | `str` | `rk4-fdm` | n/a | registered solver name | Time integrator. |
 | `tableau` | `str` | `rk4` | n/a | rk4, dp5, dop853, vern7, vern9 | Runge-Kutta coefficients for ifrk-fft-cuda. |
 | `precision` | `str` | `double` | n/a | single, double | Floating point precision. |
-| `laplacian` | `str` | `five-point` | n/a | five-point, isotropic-9pt for rk4-cuda | Finite difference stencil choice. |
+| `laplacian` | `str` | `five-point` | n/a | five-point, isotropic-9pt for rk4-cuda | Finite difference stencil choice. Isotropic nine-point requires a 2D grid with `dx = dy`; spinor rk4-cuda requires `use_gpu: true`. |
 | `cuda_graphs` | `bool` | true | 1 | boolean | Use CUDA graphs where eligible. |
 | `adaptive` | `bool` | false | 1 | boolean; ifrk-fft-cuda with embedded tableau | Enable adaptive substeps. |
-| `rtol` | `float` | `1e-06` | 1 | finite > 0; ≥ 1e-5 in single precision | Adaptive relative error target. |
+| `rtol` | `float` | `1e-06` | 1 | finite > 0; ≥ 1e-5 in single precision when adaptive | Adaptive relative error target. |
 | `atol` | `float` | `1e-08` | field units | finite ≥ 0 | Adaptive absolute error target. |
 | `dt_max` | `float | None` | null | ps | null or finite > 0 | Maximum adaptive substep. |
 
@@ -187,8 +186,8 @@ Type: `dict[str, Any]`. Default: `{}`. Units and allowed keys depend on register
 | Field | Type | Default | Units | Allowed values | Meaning |
 | --- | --- | --- | --- | --- | --- |
 | `real_time_view` | `bool` | false | 1 | boolean; 2D only | Display fields while running. |
-| `view_member` | `int` | `0` | 1 | nonnegative integer | Batch member shown in live view. |
-| `real_time_refresh_interval` | `float` | `0.1` | ps | number | Time between live view refreshes. |
+| `view_member` | `int` | `0` | 1 | nonnegative integer | Batch member shown in live view and animation. |
+| `real_time_refresh_interval` | `float` | `0.1` | ps | finite > 0 | Time between live view refreshes. |
 | `save_results` | `bool` | false | 1 | boolean | Enable result processing and storage. |
 | `save_hdf5` | `bool` | false | 1 | boolean | Legacy alias of `formats: [hdf5]`. |
 | `save_json` | `bool` | false | 1 | boolean | Legacy alias of `formats: [json]`. |
@@ -201,13 +200,12 @@ Type: `dict[str, Any]`. Default: `{}`. Units and allowed keys depend on register
 | `save_psi` | `bool` | false | 1 | boolean | Save complex condensate field. |
 | `save_every` | `float | None` | null | ps | null or positive multiple of solver.dt | Frame sampling interval. |
 | `batch_size` | `int` | `1000` | frames | integer ≥ 1 | Frames buffered before writing. |
-| `output_directory` | `str` | `simulation_results` | path | string | Parent directory of run output. |
+| `output_directory` | `str` | `simulation_results` | path | nonempty string | Parent directory of run output. |
 | `animate` | `bool` | false | 1 | boolean; 2D only | Encode animation during run. |
-| `animation_fps` | `int` | `8` | frames/s | integer | Animation frame rate. |
-| `animation_target_seconds` | `int` | `60` | s | integer | Nominal animation duration. |
-| `animation_fields` | `tuple[str, ...]` | `()` | n/a | tuple of result names | Fields included in animation. |
-| `animation_backend` | `str` | `auto` | n/a | auto, ffmpeg; pynvvideocodec errors | Encoder backend. |
-| `animation_encoder` | `str` | `h264_nvenc` | n/a | ffmpeg encoder name | Preferred video codec. |
+| `animation_fps` | `int` | `8` | frames/s | integer ≥ 1 | Animation playback frame rate. |
+| `animation_fields` | `tuple[str, ...]` | `()` | n/a | names of 2D result fields | Fields included in animation; unknown sources raise at setup. |
+| `animation_backend` | `str` | `auto` | n/a | auto, ffmpeg | Encoder backend. |
+| `animation_encoder` | `str` | `h264_nvenc` | n/a | h264_nvenc, hevc_nvenc, libx264rgb, libx264, ffv1, mpeg4 | Preferred video codec. H.264 NVENC is probed at the frame size; failure falls back to a CPU encoder with a warning. Animation failures warn and do not stop the simulation. |
 | `animation_output` | `str | None` | null | path | null or path string | Movie destination. |
 
 ## `compute_engine`
@@ -215,7 +213,7 @@ Type: `dict[str, Any]`. Default: `{}`. Units and allowed keys depend on register
 | Field | Type | Default | Units | Allowed values | Meaning |
 | --- | --- | --- | --- | --- | --- |
 | `use_gpu` | `bool` | false | 1 | boolean | Request CuPy backend. |
-| `gpu_device` | `int` | `0` | 1 | integer device index | CUDA device number. |
+| `gpu_device` | `int` | `0` | 1 | nonnegative integer device index | CUDA device number. |
 
 ## `checkpoint`
 
@@ -230,7 +228,7 @@ Type: `dict[str, Any]`. Default: `{}`. Units and allowed keys depend on register
 
 | Field | Type | Default | Units | Allowed values | Meaning |
 | --- | --- | --- | --- | --- | --- |
-| `steady_state` | `bool` | false | 1 | boolean | Stop after two steady comparisons. |
+| `steady_state` | `bool` | false | 1 | boolean | Stop when one comparison with the previous check is steady (the first check only stores the reference). |
 | `rtol` | `float` | `1e-06` | 1 | finite > 0 | Relative convergence threshold. |
 | `check_every` | `float` | `10.0` | ps | positive multiple of solver.dt when enabled | Interval between checks. |
 | `min_time` | `float` | `0.0` | ps | finite ≥ 0 | Earliest time eligible for a steady stop. |
@@ -239,7 +237,7 @@ Type: `dict[str, Any]`. Default: `{}`. Units and allowed keys depend on register
 
 | Field | Type | Default | Units | Allowed values | Meaning |
 | --- | --- | --- | --- | --- | --- |
-| `batch_size` | `int | None` | null | members | null or positive integer | Members per sweep batch. |
+| `batch_size` | `int | None` | null | members | null or positive integer | Upper bound on members per sweep batch; `max_batch` can lower it further. Setting it bypasses GPU memory estimation and autotuning. |
 | `memory_fraction` | `float` | `0.8` | fraction | > 0 and ≤ 1 | Fraction of available GPU memory allocated to a batch. |
 | `max_batch` | `int | None` | null | members | null or positive integer | Maximum members per batch. |
 
@@ -282,14 +280,15 @@ For methods, adaptive support and cost, use [Solver reference](solvers.md). For 
 
 ## Validation details
 
-`validate_config` raises `ConfigValidationError` for invalid values. Registry names are checked for dispersion, terms, initial conditions, storage formats, observables, accumulators and absorption. Grid topology and solver features are checked against the selected solver. Some plugin factories validate their own specifications during construction.
+`validate_config` raises `ConfigValidationError` for invalid values. Registry names are checked for grid, solver, laser, reservoir, potential, dispersion, terms, initial conditions, storage formats, observables, accumulators and absorption. Grid topology and solver features are checked against the selected solver. Some plugin factories validate their own specifications during construction.
 
 - A filtered initial noise field requires a positive `initial_k_cutoff_um` in rad/µm. `vortex` initial conditions need a 2D grid, and `file` needs a path.
 - `drive.polarization` needs two finite complex amplitudes with nonzero norm. Complex YAML values should be quoted. Spin energy fields used with `spin: scalar` emit warnings when nonzero.
 - `laser_type: profile` needs a nonempty profile and `peak_amplitude` power definition. In `pulse_energy` mode the pulse strength describes integrated dose, so its units differ from peak source density.
+- `result.save_results` is the master switch for storage: with `false`, `result.formats`, `result.save_psi` and legacy `result.save_hdf5`, `save_json` and `save_npy` are kept but nothing is written. `result.save_every` also sets the animation frame interval, so it applies without saving.
 - `result.save_every`, checkpoint intervals and accumulator sampling times must be exact positive multiples of `solver.dt` in ps. Accumulator `start` and `stop` may be zero. `stop` cannot precede `start`. Spectra require an even `segment` of at least 8 and enough samples. `spectrum-x.y` is in µm and requires 2D.
 - Adaptive stepping requires `ifrk-fft-cuda`, an embedded tableau (`dp5`, `dop853`, `vern7` or `vern9`), stochastic noise off and an absorption strategy whose `after_step` action is a no-op. `dt` remains the output and checkpoint schedule tick in ps.
-- `rk4-fdm`, `rk4-fdm-fused` and `rk4-cuda` warn if `dt` may exceed a kinetic, reservoir diffusion or kinetic relaxation stability limit. The warning includes the estimated threshold in ps.
+- `rk4-fdm`, `rk4-fdm-fused` and `rk4-cuda` warn if `dt` may exceed a kinetic, reservoir diffusion or kinetic relaxation stability limit. The estimate uses the selected dimension and a five-point Laplacian; other dispersions and TE-TM coupling can change the true limit. The warning includes the estimated threshold in ps.
 - A reservoir with two channels requires `spin: spinor`. With `reservoir_type: none`, a configured incoherent pump emits a warning because it has no reservoir to feed.
 
 For feature compatibility and solver cost, see [Solver reference](solvers.md). For equations and the meaning of physical coefficients, see [Physics](../explanation/physics.md).

@@ -25,7 +25,34 @@ def create_reservoir(
     batch_size: int | None = None,
     batch_physics=None,
 ) -> AbstractReservoir:
-    """Create a reservoir with canonical zero fields shaped ``(B, 1, *S)``."""
+    """Create a reservoir with canonical zero fields shaped ``(B, C_R, *S)``.
+
+    Uses the configured model and grid state.
+
+    Parameters
+    ----------
+    reservoir_config : ReservoirParameters
+        Reservoir type, component count, and result settings.
+    physics : PhysicsConstants
+        Physical rates in 1/ps and diffusion coefficients in um^2/ps.
+    grid : SimulationGrid
+        Simulation grid with spatial axes (nx,) or (ny, nx), coordinates in um.
+    precision : str
+        Floating precision, single or double.
+    batch_size : int | None
+        Positive batch count, or None for one unbatched state.
+    batch_physics : object
+        Optional member-specific physical parameters.
+
+    Returns
+    -------
+    AbstractReservoir
+        Reservoir instance with zero-initialized state.
+
+    Raises
+    ------
+    ValueError
+        If batching is unsupported or batch dimensions disagree."""
     reservoir_type = reservoir_config.reservoir_type
 
     batched = BatchPhysics(physics, batch_physics, compute_engine.xp, precision, ndim=grid.ndim)

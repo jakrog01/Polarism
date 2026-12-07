@@ -16,7 +16,13 @@ except ImportError:
 
 
 def has_cuda_device() -> bool:
-    """Return whether CuPy can reach at least one CUDA device."""
+    """Probe whether the installed CuPy runtime can see a CUDA device.
+
+    Returns
+    -------
+    bool
+        True when at least one device is visible; runtime failures yield False.
+    """
     if not CUPY_AVAILABLE:
         return False
     try:
@@ -26,12 +32,35 @@ def has_cuda_device() -> bool:
 
 
 def has_full_rate_fp64(major: int, minor: int) -> bool:
-    """Classify NVIDIA architectures with high throughput FP64 units."""
+    """Classify NVIDIA compute capabilities with full rate FP64 support.
+
+    Parameters
+    ----------
+    major : int
+        Major CUDA compute capability number.
+    minor : int
+        Minor CUDA compute capability number.
+
+    Returns
+    -------
+    bool
+        Whether the capability belongs to the listed full rate architectures.
+    """
     return (major, minor) in {(6, 0), (7, 0), (8, 0), (9, 0), (10, 0)}
 
 
 class ComputeEngine:
-    """Track the active NumPy or CuPy backend."""
+    """Hold the selected array backend for computation and transfers.
+
+    Attributes
+    ----------
+    xp : module
+        Active NumPy or CuPy array module.
+    use_gpu : bool
+        Whether the active backend is CuPy.
+    config : ComputeEngineParameters or None
+        Last requested backend configuration, if configured.
+    """
     xp: Any
     use_gpu: bool
     config: ComputeEngineParameters | None
@@ -43,9 +72,19 @@ class ComputeEngine:
         self.config = None
 
     def configure(self, config: ComputeEngineParameters):
-        """Configure the compute backend."""
-        self.config = config
-        if self.config.use_gpu:
+        """Select NumPy or the requested CUDA device, falling back to NumPy.
+
+        Parameters
+        ----------
+        config : ComputeEngineParameters
+            Backend selection and zero-based CUDA device index.
+
+        Raises
+        ------
+        ValueError
+            If a CUDA device is available but the requested index is invalid.
+        """
+        if config.use_gpu:
             if CUPY_AVAILABLE:
                 if has_cuda_device():
                     count = cp.cuda.runtime.getDeviceCount()
@@ -74,15 +113,37 @@ class ComputeEngine:
         else:
             self.xp = np
             self.use_gpu = False
+        self.config = config
 
     def to_gpu(self, array: Union[np.ndarray, Any]) -> Union[np.ndarray, Any]:
-        """Move an array to the active backend."""
+        """Convert input to an array on the active backend.
+
+        Parameters
+        ----------
+        array : array_like
+            Input values, in their existing units and shape.
+
+        Returns
+        -------
+        ndarray
+            NumPy or CuPy array with the input shape and units.
+        """
         return self.xp.asarray(array)
 
     def to_cpu(self, value: Any) -> np.ndarray:
+        """Copy device values to host memory or coerce host values.
 
-        """Move a value to NumPy memory."""
-        if self.use_gpu and CUPY_AVAILABLE:
+        Parameters
+        ----------
+        value : array_like or scalar
+            Value in any units; its shape is retained.
+
+        Returns
+        -------
+        numpy.ndarray
+            Host array with the same shape and physical units as ``value``.
+        """
+        if CUPY_AVAILABLE:
             if isinstance(value, cp.ndarray):
                 return value.get()
             if hasattr(value, "get"):

@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import math
+import numbers
 import warnings
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 from polarism.boundary_conditions.absorption.absorption_registry import (
     available_absorptions,
@@ -14,6 +17,7 @@ from polarism.grid.create_grid import grid_boundary
 from polarism.initial_condition import available_initial_conditions
 from polarism.profiles import validate_profile_spec
 from polarism.envelopes import create_envelope
+from polarism.config.physics_rules import PHYSICS_NONNEGATIVE, PHYSICS_POSITIVE
 from polarism.model_terms import available_terms
 from polarism.results.builtin_observables import TWO_DIMENSIONAL_OBSERVABLES
 from polarism.results.observable_registry import available_observables
@@ -21,7 +25,7 @@ from polarism.results.accumulators import available_accumulators
 from polarism.results.storage import available_storages
 
 if TYPE_CHECKING:
-    from polarism.config.simulation_parameters import Config
+    from polarism.config.simulation_parameters import Config, LaserParameters
 
 _EXPLICIT_FDM_SOLVERS = {"rk4-fdm", "rk4-fdm-fused", "rk4-cuda"}
 _VALID_PRECISIONS = {"single", "double"}
@@ -35,9 +39,32 @@ class ConfigValidationError(ValueError):
     """Raised when a required config constraint is violated."""
 
 
+def _number(name, value, *, minimum=None, strict=False):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (numbers.Real, np.integer, np.floating)) or not math.isfinite(value):
+        raise ConfigValidationError(f"{name} must be a finite number (write 1.0e-3 in YAML, not 1e-3)")
+    if minimum is not None and (value <= minimum if strict else value < minimum):
+        raise ConfigValidationError(f"{name} must be {'>' if strict else '>='} {minimum}, got {value}")
+    return value
+
+
+def _integer(name, value, *, minimum=None):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (numbers.Integral, np.integer)):
+        raise ConfigValidationError(f"{name} must be an integer, got {value!r}")
+    if minimum is not None and value < minimum:
+        raise ConfigValidationError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _registered(name, value, registry):
+    try:
+        registry.lookup(value)
+    except (ValueError, TypeError) as exc:
+        raise ConfigValidationError(f"{name}: unknown name {value!r}; available: {sorted(registry)}") from exc
+
+
 def _validate_time_multiple(name: str, value: float, dt: float) -> int:
     """Return the nearest positive step count for a fixed-time interval."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (numbers.Real, np.integer, np.floating)) or not math.isfinite(value) or value <= 0:
         raise ConfigValidationError(f"{name} must be a positive finite time in ps")
     ratio = value / dt
     nearest = round(ratio)
@@ -52,13 +79,29 @@ def _validate_time_multiple(name: str, value: float, dt: float) -> int:
 
 
 def validate_config(cfg: Config) -> None:
-    """Raise ConfigValidationError for invalid values; warn for instability risk."""
+    """Check configuration constraints and warn about explicit-step instability.
+
+    This includes shape, option, rate, and interval constraints and an
+    RK4 stability estimate for kinetic and diffusion terms.
+
+    Parameters
+    ----------
+    cfg : Config
+        Complete simulation configuration; times are in ps, lengths in um,
+        energies in meV, and rates in 1/ps.
+
+    Raises
+    ------
+    ConfigValidationError
+        If a section contains an invalid value or incompatible options.
+    """
     _validate_grid(cfg)
     _validate_physics(cfg)
     _validate_terms(cfg)
     _validate_noise(cfg)
     _validate_initial_condition(cfg)
     _validate_solver(cfg)
+    _validate_compute_engine(cfg)
     _validate_result(cfg)
     _validate_checkpoint(cfg)
     _validate_stop(cfg)
@@ -72,17 +115,20 @@ def validate_config(cfg: Config) -> None:
 
 
 def _validate_grid(cfg: Config) -> None:
+    from polarism.grid.grid_registry import available_grids
+
     g = cfg.grid
-    if type(g.ndim) is not int or g.ndim not in (1, 2):
+    if isinstance(g.ndim, (bool, np.bool_)) or not isinstance(g.ndim, (numbers.Integral, np.integer)) or g.ndim not in (1, 2):
         raise ConfigValidationError(f"grid.ndim must be 1 or 2, got {g.ndim!r}")
-    if g.nx < 1:
-        raise ConfigValidationError(f"grid.nx must be >= 1, got {g.nx}")
-    if g.ndim == 2 and g.ny < 1:
-        raise ConfigValidationError(f"grid.ny must be >= 1, got {g.ny}")
-    if g.lx <= 0.0:
-        raise ConfigValidationError(f"grid.lx must be > 0, got {g.lx}")
-    if g.ndim == 2 and g.ly <= 0.0:
-        raise ConfigValidationError(f"grid.ly must be > 0, got {g.ly}")
+    _registered("grid.grid_type", g.grid_type, available_grids)
+    minimum = 2 if grid_boundary(g.grid_type) == "closed-interval" else 1
+    _integer("grid.nx", g.nx, minimum=minimum)
+    _number("grid.lx", g.lx, minimum=0, strict=True)
+    if g.ndim == 2:
+        _integer("grid.ny", g.ny, minimum=minimum)
+        _number("grid.ly", g.ly, minimum=0, strict=True)
+    if not isinstance(g.extra, dict):
+        raise ConfigValidationError("grid.extra must be a mapping")
 
 
 def _validate_physics(cfg: Config) -> None:
@@ -91,30 +137,13 @@ def _validate_physics(cfg: Config) -> None:
         raise ConfigValidationError("physics.spin must be 'scalar' or 'spinor'")
     for name in ("alpha_2", "zeeman", "te_tm"):
         value = getattr(p, name)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ConfigValidationError(f"physics.{name} must be a finite number")
+        _number(f"physics.{name}", value)
         if p.spin == "scalar" and value != 0:
-            warnings.warn(f"physics.{name} is ignored for scalar runs", UserWarning, stacklevel=2)
-    if p.hbar <= 0.0:
-        raise ConfigValidationError(f"physics.hbar must be > 0, got {p.hbar}")
-    if p.m_eff <= 0.0:
-        raise ConfigValidationError(f"physics.m_eff must be > 0, got {p.m_eff}")
-
-    for name in ("gamma_C", "gamma_R", "gamma_I", "gamma_A", "R", "R_IA", "R_AI", "kappa"):
-        val = getattr(p, name, None)
-        if val is not None and val < 0.0:
-            raise ConfigValidationError(
-                f"physics.{name} must be >= 0 (decay/scattering/transfer rates cannot be negative), "
-                f"got {val}"
-            )
-
-    for name in ("g_C", "g_R", "g_I", "kinetic_relaxation_eta", "reservoir_diffusion_I", "reservoir_diffusion_A", "reservoir_diffusion_R"):
-        val = getattr(p, name, None)
-        if val is not None and val < 0.0:
-            raise ConfigValidationError(
-                f"physics.{name} must be >= 0 (interaction/relaxation/diffusion coefficients cannot be negative), "
-                f"got {val}"
-            )
+            warnings.warn(f"physics.{name} is ignored for scalar runs", UserWarning, stacklevel=3)
+    for name in PHYSICS_POSITIVE:
+        _number(f"physics.{name}", getattr(p, name), minimum=0, strict=True)
+    for name in PHYSICS_NONNEGATIVE:
+        _number(f"physics.{name}", getattr(p, name), minimum=0)
 
     try:
         available_dispersions.lookup(p.dispersion)
@@ -138,12 +167,11 @@ def _validate_noise(cfg: Config) -> None:
     n = cfg.noise
     if type(n.enabled) is not bool:
         raise ConfigValidationError(f"noise.enabled must be a boolean, got {n.enabled!r}")
-    if n.seed is not None and (type(n.seed) is not int or n.seed < 0 or n.seed > (1 << 63) - 1):
+    if n.seed is not None and (isinstance(n.seed, (bool, np.bool_)) or not isinstance(n.seed, (numbers.Integral, np.integer)) or n.seed < 0 or n.seed > (1 << 63) - 1):
         raise ConfigValidationError(f"noise.seed must be a non-negative int64 or null, got {n.seed!r}")
-    if not isinstance(n.initial_amplitude, (int, float)) or not math.isfinite(n.initial_amplitude) or n.initial_amplitude < 0:
-        raise ConfigValidationError(
-            f"noise.initial_amplitude must be finite and >= 0, got {n.initial_amplitude!r}"
-        )
+    _number("noise.initial_amplitude", n.initial_amplitude, minimum=0)
+    if n.initial_k_cutoff_um is not None:
+        _number("noise.initial_k_cutoff_um", n.initial_k_cutoff_um, minimum=0, strict=True)
     if n.initial not in _VALID_INIT_MODES:
         raise ConfigValidationError(
             f"noise.initial='{n.initial}' is not recognised. "
@@ -151,15 +179,14 @@ def _validate_noise(cfg: Config) -> None:
         )
     if n.initial == "filtered_complex_gaussian":
         k_cut = n.initial_k_cutoff_um
-        if not isinstance(k_cut, (int, float)) or not math.isfinite(k_cut) or k_cut <= 0.0:
+        if k_cut is None:
             raise ConfigValidationError(
                 f"noise.initial_k_cutoff_um must be > 0 when "
                 f"noise.initial='filtered_complex_gaussian', got {k_cut!r}."
             )
     if n.stochastic not in {"none", "wigner"}:
         raise ConfigValidationError(f"noise.stochastic must be 'none' or 'wigner', got {n.stochastic!r}")
-    if not isinstance(n.stochastic_strength, (int, float)) or not math.isfinite(n.stochastic_strength) or n.stochastic_strength < 0:
-        raise ConfigValidationError(f"noise.stochastic_strength must be finite and >= 0, got {n.stochastic_strength!r}")
+    _number("noise.stochastic_strength", n.stochastic_strength, minimum=0)
 
 
 def _validate_initial_condition(cfg: Config) -> None:
@@ -172,15 +199,13 @@ def _validate_initial_condition(cfg: Config) -> None:
         raise ConfigValidationError(f"initial_condition.type: {exc}") from exc
     for name in ("amplitude", "x0", "y0", "kx", "ky", "core_width"):
         value = getattr(ic, name)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ConfigValidationError(f"initial_condition.{name} must be a finite number, got {value!r}")
+        _number(f"initial_condition.{name}", value)
     if ic.amplitude < 0:
         raise ConfigValidationError(f"initial_condition.amplitude must be >= 0, got {ic.amplitude!r}")
     if ic.core_width <= 0:
         raise ConfigValidationError(f"initial_condition.core_width must be > 0, got {ic.core_width!r}")
     for name in ("charge", "frame"):
-        if type(getattr(ic, name)) is not int:
-            raise ConfigValidationError(f"initial_condition.{name} must be an integer, got {getattr(ic, name)!r}")
+        _integer(f"initial_condition.{name}", getattr(ic, name))
     if ic.path is not None and (not isinstance(ic.path, str) or not ic.path):
         raise ConfigValidationError("initial_condition.path must be a nonempty path or None")
     if not isinstance(ic.extra, dict):
@@ -194,33 +219,46 @@ def _validate_initial_condition(cfg: Config) -> None:
 def _validate_solver(cfg: Config) -> None:
     s = cfg.solver
     from polarism.solver.solver_compatibility import solver_capabilities
+    from polarism.solver.solver_registry import available_solvers
+    _registered("solver.method", s.method, available_solvers)
+    caps = solver_capabilities(s.method)
     components = 2 if cfg.physics.spin == "spinor" else 1
-    if components not in solver_capabilities(s.method).components:
+    if components not in caps.components:
         raise ConfigValidationError(f"solver.method={s.method!r} does not support {components} components")
-    if cfg.grid.ndim not in solver_capabilities(s.method).ndim:
+    if cfg.grid.ndim not in caps.ndim:
         raise ConfigValidationError(f"solver.method={s.method!r} does not support grid.ndim={cfg.grid.ndim}")
+    if s.laplacian not in {"five-point", "isotropic-9pt"}:
+        raise ConfigValidationError("solver.laplacian must be 'five-point' or 'isotropic-9pt'")
+    if s.laplacian == "isotropic-9pt" and s.method != "rk4-cuda":
+        raise ConfigValidationError("solver.laplacian='isotropic-9pt' requires solver.method='rk4-cuda'")
     if cfg.grid.ndim == 1 and s.laplacian == "isotropic-9pt":
         raise ConfigValidationError("solver.laplacian='isotropic-9pt' is not supported in 1D")
+    if (cfg.physics.spin == "spinor" and s.method == "rk4-cuda"
+            and s.laplacian == "isotropic-9pt" and not cfg.compute_engine.use_gpu):
+        raise ConfigValidationError(
+            "solver.laplacian='isotropic-9pt' requires compute_engine.use_gpu=True for spinor rk4-cuda")
     if s.tableau not in {"rk4", "dp5", "dop853", "vern7", "vern9"}:
         raise ConfigValidationError(
             "solver.tableau must be one of rk4, dp5, dop853, vern7, vern9"
         )
-    if s.dt <= 0.0:
-        raise ConfigValidationError(f"solver.dt must be > 0, got {s.dt}")
-    if s.total_time <= 0.0:
-        raise ConfigValidationError(f"solver.total_time must be > 0, got {s.total_time}")
+    _number("solver.dt", s.dt, minimum=0, strict=True)
+    _number("solver.total_time", s.total_time, minimum=0, strict=True)
     if s.precision not in _VALID_PRECISIONS:
         raise ConfigValidationError(
             f"solver.precision must be one of {_VALID_PRECISIONS}, got '{s.precision}'"
         )
-    if not isinstance(s.cuda_graphs, bool):
+    if type(s.cuda_graphs) is not bool:
         raise ConfigValidationError("solver.cuda_graphs must be a boolean")
     if type(s.adaptive) is not bool:
         raise ConfigValidationError("solver.adaptive must be a boolean")
+    for name in ("rtol", "atol", "dt_max"):
+        value = getattr(s, name)
+        if value is not None:
+            _number(f"solver.{name}", value, minimum=0, strict=name != "atol")
     if s.adaptive:
         from polarism.solver.tableaus import TABLEAUS
 
-        if not solver_capabilities(s.method).adaptive:
+        if not caps.adaptive:
             raise ConfigValidationError(f"solver.method={s.method!r} does not support solver.adaptive")
         if TABLEAUS[s.tableau].embedded_order is None:
             raise ConfigValidationError("solver.adaptive requires an embedded solver.tableau")
@@ -232,22 +270,30 @@ def _validate_solver(cfg: Config) -> None:
             raise ConfigValidationError(f"boundary_condition.absorption: {exc}") from exc
         if not absorption.after_step_is_noop:
             raise ConfigValidationError("solver.adaptive requires absorption.after_step_is_noop")
-        for name, positive in (("rtol", True), ("atol", False), ("dt_max", True)):
-            value = getattr(s, name)
-            if value is None and name == "dt_max":
-                continue
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or (value <= 0 if positive else value < 0):
-                raise ConfigValidationError(f"solver.{name} must be {'> 0' if positive else '>= 0'} and finite")
         if s.precision == "single" and s.rtol < 1e-5:
             raise ConfigValidationError("solver.rtol must be >= 1e-5 in single precision")
 
 
 def _validate_result(cfg: Config) -> None:
     r = cfg.result
+    from polarism.results.rendering.video_encoder import _ENCODER_FLAGS
+
+    _integer("result.animation_fps", r.animation_fps, minimum=1)
+    if not isinstance(r.animation_backend, str) or r.animation_backend not in {"auto", "ffmpeg"}:
+        raise ConfigValidationError("result.animation_backend must be 'auto' or 'ffmpeg'")
+    if not isinstance(r.animation_encoder, str) or r.animation_encoder not in _ENCODER_FLAGS:
+        raise ConfigValidationError(
+            f"result.animation_encoder must be one of {', '.join(_ENCODER_FLAGS)}"
+        )
+    for name in ("real_time_view", "save_results", "save_hdf5", "save_json", "save_npy", "save_psi", "animate"):
+        if type(getattr(r, name)) is not bool:
+            raise ConfigValidationError(f"result.{name} must be a boolean")
+    _number("result.real_time_refresh_interval", r.real_time_refresh_interval, minimum=0, strict=True)
+    if not isinstance(r.output_directory, str) or not r.output_directory:
+        raise ConfigValidationError("result.output_directory must be a nonempty path string")
     if cfg.grid.ndim == 1 and (r.real_time_view or r.animate):
         raise ConfigValidationError("visualization of 1D runs is not supported yet")
-    if type(r.view_member) is not int or r.view_member < 0:
-        raise ConfigValidationError("result.view_member must be a nonnegative integer")
+    _integer("result.view_member", r.view_member, minimum=0)
     for field, names, registry in (("formats", r.formats, available_storages),
                                    ("observables", r.observables, available_observables)):
         if not isinstance(names, (tuple, list)) or any(not isinstance(name, str) for name in names):
@@ -265,10 +311,8 @@ def _validate_result(cfg: Config) -> None:
                 )
     if not isinstance(r.compression, str) or r.compression not in {"none", "lzf", "gzip"}:
         raise ConfigValidationError("result.compression must be one of none, lzf, gzip")
-    if type(r.compression_level) is not int or not 0 <= r.compression_level <= 9:
+    if isinstance(r.compression_level, (bool, np.bool_)) or not isinstance(r.compression_level, (numbers.Integral, np.integer)) or not 0 <= r.compression_level <= 9:
         raise ConfigValidationError("result.compression_level must be an integer in [0, 9]")
-    if not isinstance(r.save_psi, bool):
-        raise ConfigValidationError("result.save_psi must be a boolean")
     if r.save_every is not None:
         _validate_time_multiple("result.save_every", r.save_every, cfg.solver.dt)
     if not isinstance(r.accumulators, dict):
@@ -290,36 +334,42 @@ def _validate_result(cfg: Config) -> None:
             value = params.get(key)
             if value is None:
                 continue
-            if key in {"start", "stop"} and value == 0 and type(value) in (int, float):
+            if key in {"start", "stop"} and isinstance(value, (numbers.Real, np.integer, np.floating)) and not isinstance(value, (bool, np.bool_)) and value == 0:
                 continue
             _validate_time_multiple(f"result.accumulators.{name}.{key}", value, cfg.solver.dt)
-        if params.get("stop") is not None and params["stop"] < params.get("start", 0):
+        if params.get("stop") is not None and params["stop"] < (params.get("start") if params.get("start") is not None else 0):
             raise ConfigValidationError(f"result.accumulators.{name}.stop must be >= start")
         if name in {"spectrum-k", "spectrum-x"}:
             segment = params.get("segment", 1024)
-            if type(segment) is not int or segment < 8 or segment % 2:
+            if isinstance(segment, (bool, np.bool_)) or not isinstance(segment, (numbers.Integral, np.integer)) or segment < 8 or segment % 2:
                 raise ConfigValidationError(f"result.accumulators.{name}.segment must be an even integer >= 8")
             if "y" in params:
                 y = params["y"]
                 if cfg.grid.ndim == 1:
                     raise ConfigValidationError(f"result.accumulators.{name}.y requires a 2D grid")
-                if isinstance(y, bool) or not isinstance(y, (int, float)) or not math.isfinite(y):
-                    raise ConfigValidationError(f"result.accumulators.{name}.y must be a finite number in µm")
-            start = round(params.get("start", 0) / cfg.solver.dt)
+                _number(f"result.accumulators.{name}.y", y)
+                if name == "spectrum-x" and abs(y) > cfg.grid.ly / 2:
+                    raise ConfigValidationError(f"result.accumulators.{name}.y must lie within the grid extent ±{cfg.grid.ly / 2} µm")
+            start = round((params.get("start") if params.get("start") is not None else 0) / cfg.solver.dt)
             stop = params.get("stop")
             end = round(min(stop if stop is not None else cfg.solver.total_time,
                             cfg.solver.total_time) / cfg.solver.dt)
             every = round((params.get("every") or r.save_every or cfg.solver.dt) / cfg.solver.dt)
             if end < start or (end - start) // every + 1 < segment:
                 raise ConfigValidationError(f"result.accumulators.{name} requires at least {segment} samples")
-    if r.batch_size < 1:
-        raise ConfigValidationError(f"result.batch_size must be >= 1, got {r.batch_size}")
+    _integer("result.batch_size", r.batch_size, minimum=1)
+
+
+def _validate_compute_engine(cfg: Config) -> None:
+    engine = cfg.compute_engine
+    if type(engine.use_gpu) is not bool:
+        raise ConfigValidationError("compute_engine.use_gpu must be a boolean")
+    _integer("compute_engine.gpu_device", engine.gpu_device, minimum=0)
 
 
 def _validate_checkpoint(cfg: Config) -> None:
     c = cfg.checkpoint
-    if isinstance(c.every, bool) or not isinstance(c.every, (int, float)) or not math.isfinite(c.every):
-        raise ConfigValidationError("checkpoint.every must be a nonnegative finite time in ps")
+    _number("checkpoint.every", c.every, minimum=0)
     if c.every != 0:
         _validate_time_multiple("checkpoint.every", c.every, cfg.solver.dt)
     for name in ("path", "resume_from"):
@@ -334,40 +384,38 @@ def _validate_stop(cfg: Config) -> None:
     s = cfg.stop
     if type(s.steady_state) is not bool:
         raise ConfigValidationError("stop.steady_state must be a boolean")
-    if isinstance(s.rtol, bool) or not isinstance(s.rtol, (int, float)) or not math.isfinite(s.rtol) or s.rtol <= 0:
-        raise ConfigValidationError("stop.rtol must be a positive finite number")
+    _number("stop.rtol", s.rtol, minimum=0, strict=True)
+    _number("stop.check_every", s.check_every, minimum=0, strict=True)
     if s.steady_state:
         _validate_time_multiple("stop.check_every", s.check_every, cfg.solver.dt)
-    if isinstance(s.min_time, bool) or not isinstance(s.min_time, (int, float)) or not math.isfinite(s.min_time) or s.min_time < 0:
-        raise ConfigValidationError("stop.min_time must be a nonnegative finite time in ps")
+    _number("stop.min_time", s.min_time, minimum=0)
 
 
 def _validate_sweep(cfg: Config) -> None:
     sweep = cfg.sweep
     for name in ("batch_size", "max_batch"):
         value = getattr(sweep, name)
-        if value is not None and (type(value) is not int or value < 1):
-            raise ConfigValidationError(f"sweep.{name} must be a positive integer or None")
-    if not 0 < sweep.memory_fraction <= 1:
+        if value is not None:
+            _integer(f"sweep.{name}", value, minimum=1)
+    _number("sweep.memory_fraction", sweep.memory_fraction, minimum=0, strict=True)
+    if sweep.memory_fraction > 1:
         raise ConfigValidationError("sweep.memory_fraction must be in (0, 1]")
 
 
 def _validate_boundary(cfg: Config) -> None:
     bc = cfg.boundary_condition
-    if bc.strength < 0.0:
-        raise ConfigValidationError(
-            f"boundary_condition.strength must be >= 0, got {bc.strength}"
-        )
+    _number("boundary_condition.strength", bc.strength, minimum=0)
+    _number("boundary_condition.mask_width_percent", bc.mask_width_percent)
     if not (0.0 <= bc.mask_width_percent <= 0.5):
         raise ConfigValidationError(
             f"boundary_condition.mask_width_percent must be in [0, 0.5], "
             f"got {bc.mask_width_percent}"
         )
     try:
-        available_absorptions.lookup(bc.absorption)
+        absorption_cls = available_absorptions.lookup(bc.absorption)
     except ValueError as exc:
         raise ConfigValidationError(f"boundary_condition.absorption: {exc}") from exc
-    if bc.absorption != "no-absorption" and bc.profile_type not in _VALID_PROFILE_TYPES:
+    if absorption_cls.uses_standard_profile and bc.profile_type not in _VALID_PROFILE_TYPES:
         raise ConfigValidationError(
             f"boundary_condition.profile_type='{bc.profile_type}' is not recognised. "
             f"Valid values: {sorted(_VALID_PROFILE_TYPES)}."
@@ -375,7 +423,14 @@ def _validate_boundary(cfg: Config) -> None:
 
 
 def _validate_potential(cfg: Config) -> None:
+    from polarism.potential.potential_registry import available_potentials
+
     potential = cfg.potential
+    _registered("potential.potential_type", potential.potential_type, available_potentials)
+    for name in ("x1", "y1", "x2", "y2", "V1", "V2"):
+        _number(f"potential.{name}", getattr(potential, name))
+    for name in ("w1", "w2", "order"):
+        _number(f"potential.{name}", getattr(potential, name), minimum=0, strict=True)
     try:
         create_envelope(potential.envelope)
     except ValueError as exc:
@@ -399,15 +454,12 @@ def _validate_drive(cfg: Config) -> None:
         raise ConfigValidationError("drive.polarization must contain two complex amplitudes") from exc
     if not all(math.isfinite(value.real) and math.isfinite(value.imag) for value in polarization) or sum(abs(value) ** 2 for value in polarization) == 0:
         raise ConfigValidationError("drive.polarization must have finite, nonzero norm")
-    if any(isinstance(value, complex) for value in drive.polarization):
-        drive.polarization = [str(value) if isinstance(value, complex) else value for value in drive.polarization]
     if type(drive.enabled) is not bool:
         raise ConfigValidationError("drive.enabled must be a boolean")
     for name in ("amplitude", "energy", "kx", "ky"):
         value = getattr(drive, name)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ConfigValidationError(f"drive.{name} must be a finite number")
-    if cfg.grid.ndim == 1 and drive.ky != 0.0:
+        _number(f"drive.{name}", value)
+    if cfg.grid.ndim == 1 and drive.enabled and drive.ky != 0.0:
         raise ConfigValidationError("drive.ky must be zero on a 1D grid")
     try:
         validate_profile_spec(drive.profile, cfg.grid.ndim)
@@ -418,63 +470,87 @@ def _validate_drive(cfg: Config) -> None:
 
 def _validate_reservoir(cfg: Config) -> None:
     """Check the optional number of reservoir spin channels."""
+    from polarism.reservoir.reservoir_registry import available_reservoirs
+
+    _registered("reservoir.reservoir_type", cfg.reservoir.reservoir_type, available_reservoirs)
+    if type(cfg.reservoir.expose_results) is not bool:
+        raise ConfigValidationError("reservoir.expose_results must be a boolean")
     if (cfg.reservoir.components is not None and
-            (type(cfg.reservoir.components) is not int or cfg.reservoir.components not in (1, 2))
+            (isinstance(cfg.reservoir.components, (bool, np.bool_)) or not isinstance(cfg.reservoir.components, (numbers.Integral, np.integer)) or cfg.reservoir.components not in (1, 2))
             or cfg.physics.spin == "scalar" and cfg.reservoir.components == 2):
         raise ConfigValidationError("reservoir.components must be 1 or 2 and cannot exceed condensate components")
 
 
 def _validate_laser(cfg: Config) -> None:
+    from polarism.laser.laser_registry import available_lasers
+
     laser = cfg.laser
+    if not isinstance(laser.mode, str) or laser.mode not in {"single", "multiple"}:
+        raise ConfigValidationError("laser.mode must be 'single' or 'multiple'")
+    if laser.mode == "multiple" and (not isinstance(laser.config_file, str) or not laser.config_file):
+        raise ConfigValidationError("laser.config_file must be a nonempty path for laser.mode='multiple'")
+    _registered("laser.laser_type", laser.laser_type, available_lasers)
+    if type(laser.expose_results) is not bool:
+        raise ConfigValidationError("laser.expose_results must be a boolean")
     if not isinstance(laser.entry_overrides, Mapping):
         raise ConfigValidationError("laser.entry_overrides must be a mapping")
     if laser.entry_overrides and laser.mode != "multiple":
         raise ConfigValidationError("laser.entry_overrides requires laser.mode='multiple'")
     for index, overrides in laser.entry_overrides.items():
-        if type(index) is not int or index < 0:
+        if isinstance(index, (bool, np.bool_)) or not isinstance(index, (numbers.Integral, np.integer)) or index < 0:
             raise ConfigValidationError("laser.entry_overrides keys must be non-negative integers")
         if not isinstance(overrides, Mapping):
             raise ConfigValidationError("laser.entry_overrides values must be mappings")
-    if isinstance(laser.circular_polarization, bool) or not isinstance(laser.circular_polarization, (int, float)) or not math.isfinite(laser.circular_polarization) or not -1 <= laser.circular_polarization <= 1:
-        raise ConfigValidationError("laser.circular_polarization must be in [-1, 1]")
     if cfg.reservoir.reservoir_type == "none" and (laser.P0 != 0 or laser.n_pulses > 0 or laser.mode == "multiple"):
         warnings.warn("Incoherent laser pump has no reservoir to feed when reservoir_type='none'.",
-                      UserWarning, stacklevel=2)
-    if laser.sigma_space <= 0.0:
-        raise ConfigValidationError(
-            f"laser.sigma_space must be > 0, got {laser.sigma_space}"
-        )
+                      UserWarning, stacklevel=3)
+    _validate_laser_values(laser, cfg.grid.ndim, validate_profile=laser.mode == "single")
+
+
+def _validate_laser_values(laser: LaserParameters, ndim: int, *, validate_profile: bool) -> None:
+    """Validate a resolved laser against the configured spatial dimension.
+
+    Parameters
+    ----------
+    laser : LaserParameters
+        Resolved laser settings; widths are in um or ps.
+    ndim : int
+        Spatial dimension, 1 or 2.
+    validate_profile : bool
+        Whether to validate a profile laser specification.
+
+    Raises
+    ------
+    ConfigValidationError
+        If a laser parameter is invalid.
+    """
+    _number("laser.circular_polarization", laser.circular_polarization)
+    if not -1 <= laser.circular_polarization <= 1:
+        raise ConfigValidationError("laser.circular_polarization must be in [-1, 1]")
+    for name in ("P0", "x0", "y0", "delay", "sigma_space", "sigma_time", "cutoff_sigma", "pulse_separation"):
+        _number(f"laser.{name}", getattr(laser, name))
+    if laser.Pmax is not None:
+        _number("laser.Pmax", laser.Pmax)
+    _integer("laser.n_pulses", laser.n_pulses, minimum=0)
+    if laser.laser_type in {"continuous-gaussian", "continuous-exp", "continuous-exp-length", "pulse-gaussian"}:
+        _number("laser.sigma_space", laser.sigma_space, minimum=0, strict=True)
     if laser.laser_type == "pulse-gaussian":
-        if laser.sigma_time <= 0.0:
-            raise ConfigValidationError(
-                f"laser.sigma_time must be > 0 for laser_type='pulse-gaussian', "
-                f"got {laser.sigma_time}"
-            )
-        if laser.cutoff_sigma <= 0.0:
-            raise ConfigValidationError(
-                f"laser.cutoff_sigma must be > 0, got {laser.cutoff_sigma}"
-            )
-        if laser.n_pulses < 0:
-            raise ConfigValidationError(
-                f"laser.n_pulses must be >= 0, got {laser.n_pulses}"
-            )
-        if laser.n_pulses > 1 and laser.pulse_separation <= 0.0:
-            raise ConfigValidationError(
-                f"laser.pulse_separation must be > 0 when n_pulses > 1, "
-                f"got {laser.pulse_separation}"
-            )
-    if laser.power_definition not in _VALID_POWER_DEFINITIONS:
+        for name in ("sigma_time", "cutoff_sigma", "pulse_separation"):
+            _number(f"laser.{name}", getattr(laser, name), minimum=0, strict=True)
+    if not isinstance(laser.power_definition, str) or laser.power_definition not in _VALID_POWER_DEFINITIONS:
         raise ConfigValidationError(
             f"laser.power_definition='{laser.power_definition}' is not recognised. "
             f"Valid values: {sorted(_VALID_POWER_DEFINITIONS)}."
         )
-    if laser.mode == "single" and laser.laser_type == "profile":
+    if laser.power_definition == "pulse_energy" and laser.laser_type != "pulse-gaussian":
+        raise ConfigValidationError("laser.power_definition='pulse_energy' requires laser_type='pulse-gaussian'")
+    if validate_profile and laser.laser_type == "profile":
         if laser.power_definition != "peak_amplitude":
             raise ConfigValidationError("laser_type='profile' requires power_definition='peak_amplitude'")
         if not laser.profile:
             raise ConfigValidationError("laser.profile is required for laser_type='profile'")
         try:
-            validate_profile_spec(laser.profile, cfg.grid.ndim)
+            validate_profile_spec(laser.profile, ndim)
             create_envelope(laser.envelope)
         except ValueError as exc:
             raise ConfigValidationError(f"laser profile/envelope: {exc}") from exc
@@ -493,9 +569,9 @@ def _dx_min(cfg: Config) -> float:
     return min(dx, dy)
 
 
-def _diffusion_dt_limit(dx_min: float, diffusion_coeff: float) -> float:
-    """Conservative RK4 limit for 2D explicit diffusion with a five-point stencil."""
-    return (_RK4_NEG_REAL_AXIS_LIMIT / 8.0) * dx_min ** 2 / diffusion_coeff
+def _diffusion_dt_limit(dx_min: float, diffusion_coeff: float, ndim: int) -> float:
+    """Conservative RK4 limit for explicit diffusion with a five-point stencil."""
+    return (_RK4_NEG_REAL_AXIS_LIMIT / (4.0 * ndim)) * dx_min ** 2 / diffusion_coeff
 
 
 def _warn_explicit_stability(cfg: Config) -> None:
@@ -506,7 +582,7 @@ def _warn_explicit_stability(cfg: Config) -> None:
     p = cfg.physics
     dt = cfg.solver.dt
 
-    dt_kinetic = math.sqrt(2.0) * p.m_eff * dx_min ** 2 / (2.0 * p.hbar)
+    dt_kinetic = math.sqrt(2.0) * p.m_eff * dx_min ** 2 / (cfg.grid.ndim * p.hbar)
     if dt > dt_kinetic:
         warnings.warn(
             f"solver.dt={dt:.3g} may exceed the RK4 kinetic-term stability "
@@ -524,7 +600,7 @@ def _warn_explicit_stability(cfg: Config) -> None:
     }
     d_max = max(diff_coeffs.values())
     if d_max > 0.0:
-        dt_diff = _diffusion_dt_limit(dx_min, d_max)
+        dt_diff = _diffusion_dt_limit(dx_min, d_max, cfg.grid.ndim)
         if dt > dt_diff:
             active = ", ".join(f"{k}={v:.3g}" for k, v in diff_coeffs.items() if v > 0.0)
             warnings.warn(
@@ -543,7 +619,7 @@ def _warn_explicit_stability(cfg: Config) -> None:
         n_threshold = (gamma_c / r) if r > 0.0 else 1.0
         n_active_ref = max(1.0, n_threshold)
         d_eta = eta * n_active_ref * p.hbar / (2.0 * p.m_eff)
-        dt_eta = _diffusion_dt_limit(dx_min, d_eta)
+        dt_eta = _diffusion_dt_limit(dx_min, d_eta, cfg.grid.ndim)
         if dt > dt_eta:
             density_note = (
                 f"max(1, gamma_C/R)={n_active_ref:.3g}"

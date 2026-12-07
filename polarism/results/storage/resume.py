@@ -11,12 +11,14 @@ import numpy as np
 
 
 def _keep_count(times, checkpoint_time: float) -> int:
-    """Count the leading frames at or before the checkpoint."""
+    """Count the leading frames at or before the checkpoint.
+    """
     return int(np.searchsorted(np.asarray(times), checkpoint_time, side="right"))
 
 
 def _trim_hdf5(path: Path, checkpoint_time: float) -> None:
-    """Resize every frame dataset while leaving static and grid data alone."""
+    """Resize every frame dataset while leaving static and grid data alone.
+    """
     if not path.exists():
         return
     with h5py.File(path, "r+") as handle:
@@ -42,7 +44,8 @@ def _trim_hdf5(path: Path, checkpoint_time: float) -> None:
 
 
 def _replace_npz(path: Path, arrays: dict, compressed: bool) -> None:
-    """Atomically replace one partially retained NumPy batch."""
+    """Atomically replace one partially retained NumPy batch.
+    """
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, prefix=f".{path.stem}.",
@@ -56,7 +59,8 @@ def _replace_npz(path: Path, arrays: dict, compressed: bool) -> None:
 
 
 def _trim_npy(directory: Path, checkpoint_time: float, compressed: bool) -> None:
-    """Remove later archives and shorten the archive crossing the checkpoint."""
+    """Remove later archives and shorten the archive crossing the checkpoint.
+    """
     discard = False
     for path in sorted(directory.glob("batch_*.npz")):
         if discard:
@@ -76,13 +80,14 @@ def _trim_npy(directory: Path, checkpoint_time: float, compressed: bool) -> None
 
 
 def _replace_json(path: Path, data: dict) -> None:
-    """Atomically replace one partially retained JSON batch."""
+    """Atomically replace one partially retained JSON batch.
+    """
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                          prefix=f".{path.stem}.", suffix=".json", delete=False) as stream:
             temporary = Path(stream.name)
-            json.dump(data, stream, indent=2)
+            json.dump(data, stream)
         os.replace(temporary, path)
     finally:
         if temporary is not None:
@@ -90,7 +95,8 @@ def _replace_json(path: Path, data: dict) -> None:
 
 
 def _trim_json(directory: Path, checkpoint_time: float) -> None:
-    """Trim JSON frame lists and retain static data in the first batch."""
+    """Trim JSON frame lists and retain static data in the first batch.
+    """
     discard = False
     for path in sorted(directory.glob("batch_*.json")):
         if discard:
@@ -115,7 +121,24 @@ def _trim_json(directory: Path, checkpoint_time: float) -> None:
 
 
 def trim_saved_frames(directory: Path, checkpoint_time: float, names, *, compressed: bool) -> None:
-    """Discard frames newer than the checkpoint for every enabled backend."""
+    """Discard frames newer than the checkpoint for every enabled backend.
+
+    Parameters
+    ----------
+    directory : pathlib.Path
+        Directory containing saved result batches.
+    checkpoint_time : float
+        Restored simulation time in ps; later frames are discarded.
+    names : iterable[str]
+        Enabled storage names among 'hdf5', 'npy', and 'json'.
+    compressed : bool
+        Whether shortened NumPy archives use compressed NPZ encoding.
+
+    Raises
+    ------
+    ValueError
+        Raised directly when input or state fails validation.
+    """
     if "npy" in names or "json" in names:
         metadata_path = directory / "metadata.json"
         existing = (("npy" in names and any(directory.glob("batch_*.npz")))

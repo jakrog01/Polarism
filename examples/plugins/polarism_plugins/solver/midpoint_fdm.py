@@ -15,7 +15,24 @@ class MidpointFDMSolver(AbstractSolver):
         description="Reference finite-difference midpoint solver.",
     )
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
+        """Advance field and reservoir with explicit midpoint integration.
+
+        Parameters
+        ----------
+        model : Model
+            Coupled condensate/reservoir right-hand side.
+        state : SimulationState
+            Mutable canonical field and time in ps.
+        dt : float, optional
+            Step duration in ps; must be None or the configured interval.
+
+        Returns
+        -------
+        StepReport
+            Accepted report after updating state.
+        """
+        dt = self.fixed_step_dt(dt)
         psi = state.field
         fields = model.reservoir.get_state()
         rate, derivatives = model.rhs(psi, fields, state.t)

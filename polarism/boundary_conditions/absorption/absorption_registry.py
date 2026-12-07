@@ -13,5 +13,15 @@ available_absorptions: Registry[type[AbsorptionStrategy]] = Registry("absorption
 
 
 def register_absorption(name: str) -> Callable[[type[AbsorptionStrategy]], type[AbsorptionStrategy]]:
-    """Return a decorator that registers an absorption strategy under ``name``."""
+    """Return a decorator that registers an absorption strategy under ``name``.
+
+    Parameters
+    ----------
+    name : str
+        Registry key selecting this implementation.
+
+    Returns
+    -------
+    Callable
+        Decorator registering an absorption strategy."""
     return available_absorptions.register(name)

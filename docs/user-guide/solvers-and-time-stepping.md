@@ -15,17 +15,19 @@ Times and time steps are in ps. `rk4-fdm` is the reference finite difference met
 | Method | Grid | Typical use |
 | --- | --- | --- |
 | `rk4-fdm`, `rk4-fdm-fused`, `rk4-cuda` | Periodic or closed-interval | Finite difference RK4, including CUDA production runs |
-| `split-step-fft`, `split-step-fft-cuda` | Periodic | Second-order spectral splitting |
-| `ip-rk4`, `etd-rk2` | Periodic | CPU spectral integration |
-| `ifrk-fft-cuda` | Periodic | GPU spectral integration with selectable tableau |
+| `split-step-fft`, `split-step-fft-cuda` | Periodic | Second-order spectral splitting, including symmetric local steps with extra terms |
+| `ip-rk4`, `etd-rk2` | Periodic | CPU or CuPy spectral integration |
+| `ifrk-fft-cuda` | Periodic | CPU or CUDA spectral integration with selectable tableau |
 
 `ifrk4-fft-cuda` is an alias for the fourth-order CUDA interaction-frame method. The full compatibility and accuracy matrix is in [Solver reference](../reference/solvers.md). GPU setup is in [Running on GPUs](running-on-gpus.md).
+
+A solver that does not support an external potential rejects a nonzero configured potential during compatibility checking.
 
 ## Choose a time step
 
 For explicit finite difference solvers, validation warns when `dt` exceeds the kinetic or reservoir diffusion stability estimate, but it does not stop the run. Run representative cases at `dt`, `dt/2`, and `dt/4` ps. Compare density, norm, threshold times, and any spectral quantity used in the study. Refine the spatial grid as well. A stable-looking image alone is not a convergence check.
 
-`solver.total_time` is the target time from the initial state, in ps. Scheduled output, checkpoints, events, and accumulator samples use multiples of `solver.dt`. The initial state is sampled at its starting time. See [Configuration reference](../reference/configuration.md) for all solver settings and defaults.
+`solver.total_time` is the duration from the current state origin, in ps, and must be a positive integer multiple of `solver.dt`. After `set_initial_state(psi, t=T0)`, the run ends at `T0 + solver.total_time`. Scheduled output, checkpoints, events, and accumulator samples use multiples of `solver.dt`. The initial state is sampled at its starting time. See [Configuration reference](../reference/configuration.md) for all solver settings and defaults.
 
 ## Adaptive integration
 

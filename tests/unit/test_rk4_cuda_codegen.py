@@ -2,10 +2,10 @@
 
 import hashlib
 import json
-import os
 import re
 from itertools import product
-from pathlib import Path
+
+import pytest
 
 from polarism.solver.rk4_cuda_solver import (
     build_flat_1d_sources,
@@ -15,12 +15,13 @@ from polarism.solver.rk4_cuda_solver import (
     _fused_noise_source,
     _extend_cuda_source,
     _without_reservoir,
+    _require_int32_indexing,
+    build_spinor_step_source,
 )
 from polarism.model_terms import CudaSnippet
 
 
-SNAPSHOT = Path("/tmp/claude-1000/-var-home-jakub-Dev-Polarism/982a41f5-ae42-44a0-8063-9768638126db/scratchpad/rk4_sources_before.json")
-HASHES = {'flat:1:single': '658e0e71b6bf08d1987dae9a709112ab614e22316c144b6915048c5c95b300ab', 'tiled:1:single': '38c00bff59e920309be9e004b15f7515919301984b54f2ab365879ecbe44c92d', 'flat:1:double': '6bbf06d2759fe8b632f7b1e8e446dd482a4b1c9d94460a6127cf1283c59fb7ca', 'tiled:1:double': '4c9c22e505544e1706a3e97fbed4f641c107df60323bcb80b0eaa94e11b79a2e', 'flat:1:quadratic-double': '58bb3fece5ff22f27056857703359a0be8948f7c2450019c66cfefb91bfab23d', 'tiled:1:quadratic-double': '8ed97f09e1578cd0212a77a8526bd61e4050184ee1bd368e0dff3d627b5889ef', 'flat:2:single': 'e1fee7c79a3b6e6802e725cdf764600505c868d708440e9483b91fa043ebae52', 'tiled:2:single': '0eb5f95b818ba72dd475e2050dca1b5fd7d166f23fa4c4a030d157db58cc59ce', 'flat:2:double': '411b5181bc791e3826a82faa3828605e3b8999cad9bd222404bd42ef82692e89', 'tiled:2:double': '5c55d7e80d77c0b5b2b233fc62e94e434eec84cfb54c55abe1f4f67e8c7e59cb', 'flat:2:quadratic-double': 'b05ffd80c91cc1ab8cf497356de94e7ae3739e40fc383ac13721eee67bc1e85b', 'tiled:2:quadratic-double': '0d94b6a1e67e201c5453e28f4ffa5bda3cc7cd24f32d780c33366e83df4eceef', 'flat_graph:1:single': 'b72a6bf4bd0af45027966b1ad2aaec51cd7af3a4e2ec9c8f0dc4a638acdcd682', 'flat_graph:1:double': 'e44f035abe2fd3f7e3e44aca15297fa383aa50b08d161d00e11a82acb3cf5543', 'flat_graph:1:quadratic-double': '90a4deb009c99debddef815dd31d5405f5d8ed37a25c1f01f9dddb25fdf828a1', 'flat_graph:2:single': '23e8e793a2288c2e811eb1ea014966d3eaa8898743e2f3f36bc05569d5c5e361', 'flat_graph:2:double': '5903518e2f51fd527d3787910686d22604817cd5a1b2c1c0c24f250cce38fdba', 'flat_graph:2:quadratic-double': 'd2850e483cc0eab0b4cbb492cbbe32b2ccd1b2d7be04d310cc81edef8634de79'}
+HASHES = {'flat:1:single': 'dd7acaed0bdccfbaf66ed732672c77a94ed4776991c21d13e7ed432bafa0c1fd', 'flat_graph:1:single': 'f3f35c305452e7ce81842e3d948c9e21fe3874f05911ed846722a3cf7e49af4c', 'tiled:1:single': '38c00bff59e920309be9e004b15f7515919301984b54f2ab365879ecbe44c92d', 'flat:1:double': '1f31dd60846fd86cfeb8994d5049a7f1b836c12d3cc957cb72e6df6bc2f56c11', 'flat_graph:1:double': '1fdf1dcad65e45acb55d72168f4047c68abd4b66b1a0e80042bf6cb7c1f389ad', 'tiled:1:double': '4c9c22e505544e1706a3e97fbed4f641c107df60323bcb80b0eaa94e11b79a2e', 'flat:1:quadratic-double': '9818f09e3d45472c0a48e9314326a06558a5dc2c757488296e4643b526fc5975', 'flat_graph:1:quadratic-double': '84b305da0373a9ed99ddf03439d3caa1bf0a37e5522d78c6b20997c550f2354b', 'tiled:1:quadratic-double': '8ed97f09e1578cd0212a77a8526bd61e4050184ee1bd368e0dff3d627b5889ef', 'flat:2:single': '50fa6644f6751d103043c1e6c9e7baa67f9c276c22e70e17e790ae6ea3d1f8de', 'flat_graph:2:single': '6c275fe91083287ae4a020a697acfc80815b747fc5aa20a93a67e4e9da61681a', 'tiled:2:single': '0eb5f95b818ba72dd475e2050dca1b5fd7d166f23fa4c4a030d157db58cc59ce', 'flat:2:double': 'ff6db4b40feb8a8af4f283429bf2234d37a8420e4a1de59056dabb13224b5f88', 'flat_graph:2:double': '56b55eca7efbff755f4edd1b8157b43615ac767122beb6fb7333b2181199a3ad', 'tiled:2:double': '5c55d7e80d77c0b5b2b233fc62e94e434eec84cfb54c55abe1f4f67e8c7e59cb', 'flat:2:quadratic-double': 'e3db061fb612cbe883a2b9cdca8946189c3ef2b21ce0c5b6de45a9f04738cd0f', 'flat_graph:2:quadratic-double': 'd89b6a267056ee22dd8c666dfbce2905a5ea1372c96e7309255a9dc9ea25831b', 'tiled:2:quadratic-double': '0d94b6a1e67e201c5453e28f4ffa5bda3cc7cd24f32d780c33366e83df4eceef'}
 BATCH_FIELDS = (
     "hbar", "m_eff", "g_C", "g_R", "g_I", "R", "gamma_C", "gamma_R",
     "gamma_I", "gamma_A", "R_IA", "R_AI", "kappa",
@@ -71,10 +72,6 @@ def sources():
 def test_existing_sources_are_textually_identical():
     """Compare every source to the baseline hash saved before the refactor."""
     rendered = dict(sources())
-    if os.environ.get("RK4_SNAPSHOT_WRITE"):
-        SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
-        SNAPSHOT.write_text(json.dumps(rendered, separators=(",", ":")))
-        return
     groups = {}
     for key, source in rendered.items():
         group = ":".join(key.split(":")[:3])
@@ -148,3 +145,33 @@ def test_none_sources_have_no_reservoir_state_or_equations():
             assert "nR_out[" not in rendered
             assert "lap_nR" not in rendered
             assert f"const {real} ({real})0" not in rendered
+
+
+def test_batched_hbar_drive_uses_member_constant():
+    term = type("LocalTerm", (), {"category": "rate",
+                                  "cuda": CudaSnippet("-(real)0.1 * n_active")})()
+    for ndim, real in product((1, 2), ("float", "double")):
+        flat = (build_flat_1d_sources("periodic", real, "single", True, ("hbar",))
+                if ndim == 1 else build_kernel_source_1d(
+                    "periodic", real, "single", batched=True, physics_fields=("hbar",)))
+        for source in flat:
+            extended = _extend_cuda_source(source, real, "single", True, (term,), True, True)
+            body = extended.split(") {", 1)[1]
+            assert not re.search(r"\binv_hbar\b", body)
+            assert "inv_hbar_member * drive_scale * drive_im[tid]" in body
+            assert "V_cap_im[potential_offset + spatial]) * inv_hbar_member" in body
+
+
+def test_invalid_variants_raise_value_error():
+    with pytest.raises(ValueError, match="reservoir_type"):
+        build_tiled_kernel_source("periodic", "double", "none", "five-point", 16, 8, False)
+    with pytest.raises(ValueError, match="reservoir_type"):
+        build_tiled_1d_kernel_source("periodic", "double", "none", 32, False)
+    with pytest.raises(ValueError, match="Invalid spinor"):
+        build_spinor_step_source("double", 16, 8, True, 7, 2)
+
+
+def test_int32_index_guard():
+    _require_int32_indexing((1, 2, 2 ** 14, 2 ** 14))
+    with pytest.raises(ValueError, match="32-bit"):
+        _require_int32_indexing((4, 2, 2 ** 14, 2 ** 14))

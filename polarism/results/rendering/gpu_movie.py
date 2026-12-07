@@ -1,9 +1,6 @@
 """GPU-accelerated false-color frame rendering for online animation.
 
-All functions accept either NumPy or CuPy arrays via the ``xp`` argument.
-Transforms are applied in-place-style (returning new arrays) so the caller
-retains the original data unchanged.
-"""
+All functions accept either NumPy or CuPy arrays via the ``xp`` argument."""
 from __future__ import annotations
 
 from typing import Any
@@ -11,19 +8,25 @@ from typing import Any
 import numpy as np
 
 
-_PUMP_NORM_GAMMA = 0.3
-
-
 def build_lut(xp: Any, cmap_name: str) -> Any:
     """Build a 256×3 uint8 LUT on the active compute backend.
 
     Parameters
     ----------
-    xp : module
-        NumPy or CuPy.
+    xp : Any
+        module; NumPy or CuPy array backend.
     cmap_name : str
-        Matplotlib colormap name.
-    """
+        str; registered Matplotlib colormap name.
+
+    Returns
+    -------
+    array
+        backend uint8 RGB lookup table with shape (256, 3).
+
+    Raises
+    ------
+    RuntimeError
+        If matplotlib is unavailable."""
     try:
         from matplotlib import colormaps
     except ImportError:
@@ -33,65 +36,49 @@ def build_lut(xp: Any, cmap_name: str) -> Any:
     return xp.asarray(lut_cpu)
 
 
-def apply_transform(xp: Any, raw: Any, transform: str | None) -> Any:
-    """Apply a named field transform.
-
-    Parameters
-    ----------
-    xp : module
-        NumPy or CuPy.
-    raw : array
-        Input field (may be complex).
-    transform : str or None
-        ``"abs2"`` → |raw|², ``"kspace_log"`` → log₁₀ normalised k-space
-        power after fftshift, ``None`` → real part if complex else pass-through.
-    """
-    if transform == "abs2":
-        return xp.abs(raw) ** 2
-    if transform == "kspace_log":
-        shifted = xp.fft.fftshift(xp.fft.fft2(raw))
-        power = xp.abs(shifted) ** 2
-        peak = float(power.max())
-        if peak > 0.0:
-            return xp.log10(power / peak + 1e-10)
-        return xp.zeros(raw.shape, dtype=xp.float64)
-    if xp.iscomplexobj(raw):
-        return raw.real.astype(xp.float64)
-    return raw
-
-
 def normalize_to_uint8(
     xp: Any,
     arr: Any,
     vmin: float,
     vmax: float,
-    norm: str | None = None,
-    norm_gamma: float = _PUMP_NORM_GAMMA,
 ) -> Any:
-    """Map float array to [0, 255] uint8 using linear or power normalization.
+    """Map float array linearly to [0, 255] uint8.
 
     Parameters
     ----------
-    xp : module
-        NumPy or CuPy.
-    arr : array
-        Real float array to normalize.
-    vmin, vmax : float
-        Clipping bounds for the color range.
-    norm : str or None
-        ``"power"`` applies gamma correction; ``None`` uses linear mapping.
-    norm_gamma : float
-        Exponent for power normalization.
-    """
+    xp : Any
+        module; NumPy or CuPy array backend.
+    arr : Any
+        array; real panel values with shape (height, width).
+    vmin : float
+        float; lower clipping bound in input units.
+    vmax : float
+        float; upper clipping bound in input units.
+
+    Returns
+    -------
+    array
+        uint8 intensities with the input shape and values from 0 to 255."""
     span = max(vmax - vmin, 1e-30)
-    arr_norm = (xp.clip(arr, vmin, vmax) - vmin) / span
-    if norm == "power":
-        return xp.clip(arr_norm ** norm_gamma * 255.0, 0.0, 255.0).astype(xp.uint8)
+    finite_arr = xp.nan_to_num(arr, nan=vmin, posinf=vmax, neginf=vmin)
+    arr_norm = (xp.clip(finite_arr, vmin, vmax) - vmin) / span
     return xp.clip(arr_norm * 255.0, 0.0, 255.0).astype(xp.uint8)
 
 
 def pad_even(xp: Any, frame: Any) -> Any:
-    """Pad frame height and width to even numbers (required by most encoders)."""
+    """Pad frame height and width to even numbers (required by most encoders).
+
+    Parameters
+    ----------
+    xp : Any
+        module; NumPy or CuPy array backend.
+    frame : Any
+        array; RGB uint8 pixels with shape (height, width, 3).
+
+    Returns
+    -------
+    array
+        uint8 RGB frame with even height and width."""
     h, w = frame.shape[:2]
     ph = h + (h % 2)
     pw = w + (w % 2)
@@ -105,8 +92,6 @@ def pad_even(xp: Any, frame: Any) -> Any:
 def render_panels(
     xp: Any,
     transformed: list[Any],
-    norms: list[str | None],
-    norm_gammas: list[float],
     luts: list[Any],
     vmins: list[float],
     vmaxs: list[float],
@@ -116,22 +101,26 @@ def render_panels(
 
     Parameters
     ----------
-    xp : module
-        NumPy or CuPy.
-    transformed : list of array
-        One pre-transformed float array per panel (in panel order).
-    norms : list of str or None
-        Per-panel normalization type (``"power"`` or ``None``).
-    norm_gammas : list of float
-        Per-panel gamma for power normalization.
-    luts : list of array
-        Per-panel 256×3 uint8 LUT on the active backend.
-    vmins, vmaxs : list of float
-        Per-panel color range bounds.
-    """
+    xp : Any
+        module; NumPy or CuPy array backend.
+    transformed : list[Any]
+        list of arrays; two-dimensional panel values in display order.
+    luts : list[Any]
+        list of arrays; per-panel uint8 lookup tables of shape (256, 3).
+    vmins : list[float]
+        list of float; lower clipping bounds per panel.
+    vmaxs : list[float]
+        list of float; upper clipping bounds per panel.
+    title_strip : Any | None
+        array or None; RGB uint8 strip placed above the panels.
+
+    Returns
+    -------
+    array
+        even-sized uint8 RGB frame formed by horizontal panel tiling."""
     panels = []
     for i, arr in enumerate(transformed):
-        indices = normalize_to_uint8(xp, arr, vmins[i], vmaxs[i], norms[i], norm_gammas[i])
+        indices = normalize_to_uint8(xp, arr, vmins[i], vmaxs[i])
         panels.append(luts[i][indices])
     frame = xp.concatenate(panels, axis=1)
     if title_strip is not None:

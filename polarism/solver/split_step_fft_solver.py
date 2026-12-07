@@ -1,12 +1,11 @@
 """Split-step FFT solver."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Union
+from typing import TYPE_CHECKING, Union
 
 from polarism.config.dtype_utils import complex_dtype
 from polarism.laser.pump_field import evaluate_pump
 from polarism.dispersion import apply_spinor_matrix, spinor_matrix_exponential
-from polarism.simulation_state import SimulationState
 from polarism.solver.abstract_solver import AbstractSolver, ACCEPTED, SolverCapabilities
 from polarism.solver.solver_registry import register_solver
 
@@ -22,7 +21,18 @@ if TYPE_CHECKING:
 
 @register_solver("split-step-fft")
 class SplitStepFFTSolver(AbstractSolver):
-    """Solve the model with split-step FFT."""
+    """Integrate periodic fields with second-order spectral Strang splitting.
+
+    FFT kinetic half steps surround an exact local gain and phase step;
+    reservoir half steps use midpoint sampling. Space is spectrally resolved
+    on periodic 1D or 2D grids for scalar or spinor fields. Built-in and
+    quantitative plugin reservoirs are supported. Each step advances
+    ``state.field``, ``state.t``, ``state.step`` and the reservoir; Wigner
+    noise is inserted before the final kinetic half step.
+
+    Extra plugin terms use a local exponential midpoint predictor, retaining
+    second-order time accuracy for density-dependent coefficients.
+    """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),
         grid_types=frozenset({"periodic"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -37,7 +47,17 @@ class SplitStepFFTSolver(AbstractSolver):
     _kinetic_propagator_half: Union[np.ndarray, cp.ndarray]
 
     def __init__(self, config: Config, grid: SimulationGrid, model):
-        """Set up the split step fft solver."""
+        """Precompute the half-step spectral propagator in model precision.
+
+        Parameters
+        ----------
+        config : Config
+            Solver settings including configured duration in ps.
+        grid : SimulationGrid
+            Periodic 1D or 2D FFT grid with wavevectors in 1/um.
+        model : Model
+            Dispersion, components and batched physics parameters.
+        """
         super().__init__(config, grid, model)
         self._time_dependent_potential = model.time_dependent_potential
         self._fft = self.xp.fft.fft if grid.ndim == 1 else self.xp.fft.fft2
@@ -66,6 +86,9 @@ class SplitStepFFTSolver(AbstractSolver):
                 * (self.config.solver.dt / 2)
                 / self.batch_physics.get("hbar")
             )
+        self._kinetic_propagator_half = self._kinetic_propagator_half.astype(
+            complex_dtype(self.xp, getattr(config.solver, "precision", "double"))
+        )
 
     def _kinetic_half_step_fft(
         self, psi: Union[np.ndarray, cp.ndarray]
@@ -94,14 +117,34 @@ class SplitStepFFTSolver(AbstractSolver):
         second = reservoir.get_derivatives(field[:, :1], pump, middle, rho=density)
         reservoir.set_state(tuple(value + dt * slope for value, slope in zip(state, second)))
 
-    def step(self, model, state, dt):
-        """Advance the solver by one time step."""
+    def step(self, model, state, dt=None):
+        """Apply reservoir, kinetic and local Strang substeps in order.
+
+        The local amplitude uses gain ``(R*nR - gamma_C)/2 + Im(V)/hbar``;
+        the phase rotates with negative sign under positive energy. The
+        configured dt is used, with second-order time and spectral space
+        accuracy on periodic grids.
+
+        Parameters
+        ----------
+        model : Model
+            Pump, reservoir, potential, dispersion and boundary action.
+        state : SimulationState
+            Mutable field ``(batch, component, *space)`` and time in ps.
+        dt : float, optional
+            Must be None or the configured interval in ps.
+
+        Returns
+        -------
+        StepReport
+            Accepted report after field, reservoir, time and tick advance.
+        """
+        dt = self.fixed_step_dt(dt)
         potential = model.potential
         pump = model.pump
         reservoir = model.reservoir
         boundary_condition = model.boundary
         self.batch_physics.check(state.field, getattr(state, "components", 1))
-        dt = self.config.solver.dt
         if self._time_dependent_potential:
             potential = model.potential_at(state.t + dt / 2)
         hbar = self.batch_physics.get("hbar")
@@ -121,28 +164,43 @@ class SplitStepFFTSolver(AbstractSolver):
 
         state.field = self._kinetic_half_step_fft(state.field)
 
+        local_dt = dt / 2 if model.terms else dt
         rho = self.xp.abs(state.field) ** 2
         gain_loss = (R * nR - gamma_C) / 2.0 + self.xp.imag(potential) / hbar
-        x = 2 * gain_loss * dt
+        x = 2 * gain_loss * local_dt
         small = self.xp.abs(x) < 1e-6
-        phase_time = dt * self.xp.where(
+        phase_time = local_dt * self.xp.where(
             small,
             1 + x / 2 + x * x / 6,
             self.xp.expm1(x) / self.xp.where(small, 1, x),
         )
         phase = (
-            (self.xp.real(potential) + g_R * nR + g_I * nI) * dt
+            (self.xp.real(potential) + g_R * nR + g_I * nI) * local_dt
             + g_C * rho * phase_time
         ) / hbar
         if self._spinor:
             other_phase_time = self.xp.broadcast_to(phase_time, rho.shape)[:, ::-1]
             phase = phase + self.batch_physics.get("alpha_2") * rho[:, ::-1] * other_phase_time / hbar
-        state.field = state.field * self.xp.exp(gain_loss * dt - 1j * phase)
+        state.field = state.field * self.xp.exp(gain_loss * local_dt - 1j * phase)
         if model.terms:
             extra_energy, extra_rate = model.extra_coefficients(
                 state.field, res_state, state.t + dt / 2
             )
+            half_field = state.field * self.xp.exp(
+                (extra_rate - 1j * extra_energy / hbar) * (dt / 2)
+            )
+            extra_energy, extra_rate = model.extra_coefficients(
+                half_field, res_state, state.t + dt / 2
+            )
             state.field = state.field * self.xp.exp((extra_rate - 1j * extra_energy / hbar) * dt)
+            rho = self.xp.abs(state.field) ** 2
+            phase = (
+                (self.xp.real(potential) + g_R * nR + g_I * nI) * local_dt
+                + g_C * rho * phase_time
+            ) / hbar
+            if self._spinor:
+                phase = phase + self.batch_physics.get("alpha_2") * rho[:, ::-1] * other_phase_time / hbar
+            state.field = state.field * self.xp.exp(gain_loss * local_dt - 1j * phase)
 
         if model.noise is not None:
             model.noise.apply_arrays(state.field, nR, state.step)

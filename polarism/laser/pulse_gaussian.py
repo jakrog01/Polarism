@@ -18,7 +18,29 @@ _VALID_POWER_DEFINITIONS = frozenset({"peak_amplitude", "pulse_energy"})
 
 @register_laser("pulse-gaussian")
 class PulseGaussian(AbstractLaser):
-    """Represent a pulse gaussian."""
+    """Use spatial and temporal Gaussian pulse profiles.
+
+    The spatial factor is exp(-r^2/(2*sigma_space^2)). Each temporal
+    factor is exp(-offset^2/(2*sigma_time^2)) within cutoff_sigma widths.
+    peak_amplitude uses P0 as the first pulse peak coefficient;
+    pulse_energy normalizes by spatial and truncated temporal integrals.
+
+    Attributes
+    ----------
+    sigma_space : float
+        Gaussian spatial width in um.
+    sigma_time, pulse_separation : float
+        Temporal width and pulse spacing in ps.
+    P0, Pmax : float
+        First pulse strength and every later pulse strength. Pmax defaults
+        to P0 and may be lower than P0 without changing the first pulse.
+    n_pulses : int
+        Positive pulse limit; nonpositive values permit unlimited pulses.
+    power_definition : str
+        peak_amplitude or pulse_energy.
+    spatial_integral, temporal_integral : float or None
+        Normalizations used only in pulse_energy mode.
+    """
     sigma_space: float
     Pmax: float
     sigma_time: float
@@ -32,33 +54,79 @@ class PulseGaussian(AbstractLaser):
 
     @classmethod
     def batch_power_coefficient(cls, lasers, times):
-        times = np.asarray(times, dtype=float)[:, None]
-        def parameter(name):
-            return np.asarray([getattr(laser, name) for laser in lasers])[None, :]
-        effective = times - parameter("delay")
-        separation = parameter("pulse_separation")
-        phase = parameter("phase")
-        index = np.maximum(0, np.rint((effective - phase) / separation)).astype(int)
-        pulses = parameter("n_pulses")
-        active = (times >= parameter("delay")) & ((pulses <= 0) | (index < pulses))
-        sigma = parameter("sigma_time")
-        offset = effective - index * separation - phase
-        active &= np.abs(offset) <= parameter("cutoff_sigma") * sigma
-        amplitude = np.minimum(parameter("P0") + index *
-                               (parameter("Pmax") - parameter("P0")), parameter("Pmax"))
-        temporal = np.exp(-0.5 * (offset / sigma) ** 2)
-        definitions = np.asarray([laser.power_definition == "pulse_energy"
-                                  for laser in lasers])[None, :]
-        integral = np.asarray([laser.temporal_integral or 1.0
-                               for laser in lasers])[None, :]
-        return np.where(active, amplitude * temporal /
-                        np.where(definitions, integral, 1.0), 0.0)
+        """Return summed pulse coefficients for each laser and time.
+
+        Parameters
+        ----------
+        lasers : sequence[PulseGaussian]
+            Pulsed lasers, one per coefficient column.
+        times : array_like
+            Evaluation times in ps, shape (n_times,).
+
+        Returns
+        -------
+        numpy.ndarray
+            Coefficient matrix of shape (n_times, n_lasers), in each
+            laser's configured peak or pulse-energy units.
+        """
+        times = np.asarray(times, dtype=float).reshape(-1, 1)
+        if not lasers:
+            return np.zeros((len(times), 0), dtype=float)
+        delay = np.asarray([laser.delay for laser in lasers], dtype=float)[None, :]
+        phase = np.asarray([laser.phase for laser in lasers], dtype=float)[None, :]
+        sigma = np.asarray([laser.sigma_time for laser in lasers], dtype=float)[None, :]
+        separation = np.asarray([laser.pulse_separation for laser in lasers], dtype=float)[None, :]
+        cutoff = np.asarray([laser.cutoff_sigma for laser in lasers], dtype=float)[None, :]
+        count = np.asarray([laser.n_pulses for laser in lasers], dtype=int)[None, :]
+        first_amplitude = np.asarray([laser.P0 for laser in lasers], dtype=float)[None, :]
+        max_amplitude = np.asarray([laser.Pmax for laser in lasers], dtype=float)[None, :]
+        normalization = np.asarray([
+            laser.temporal_integral if laser.power_definition == "pulse_energy" else 1.0
+            for laser in lasers
+        ], dtype=float)[None, :]
+        effective_time = times - delay
+        support = cutoff * sigma
+        nearest = np.maximum(0, np.rint((effective_time - phase) / separation)).astype(int)
+        first = np.maximum(0, np.ceil((effective_time - phase - support) / separation)).astype(int)
+        last = np.floor((effective_time - phase + support) / separation).astype(int)
+        max_offset = int(np.max(np.ceil(support / separation))) + 1
+        coefficients = np.zeros((len(times), len(lasers)), dtype=float)
+        for offset_index in range(-max_offset, max_offset + 1):
+            pulse_index = nearest + offset_index
+            displacement = effective_time - phase - pulse_index * separation
+            active = (
+                (times >= delay)
+                & (pulse_index >= first)
+                & (pulse_index <= last)
+                & ((count <= 0) | (pulse_index < count))
+            )
+            amplitude = np.where(pulse_index == 0, first_amplitude, max_amplitude)
+            coefficients += np.where(
+                active, amplitude * np.exp(-0.5 * (displacement / sigma) ** 2), 0.0,
+            )
+        return coefficients / normalization
 
     def __init__(self, laser_config: LaserParameters, X: Union[np.ndarray, cp.ndarray], Y: Union[np.ndarray, cp.ndarray], precision: str = "double"):
-        """Set up the pulse gaussian."""
+        """Set up the pulse gaussian.
+
+        Parameters
+        ----------
+        laser_config : LaserParameters
+            Laser profile, amplitude, width, delay in ps, and power_definition.
+        X : numpy.ndarray or cupy.ndarray
+            X coordinates in um, shape (nx,) or (ny, nx).
+        Y : numpy.ndarray or cupy.ndarray
+            Y coordinates in um; shape matches X, with zeros allowed in 1D.
+        precision : str
+            Floating precision, single or double.
+
+        Raises
+        ------
+        ValueError
+            If power_definition or pulse-energy normalization is invalid."""
         super().__init__(laser_config, X, Y, precision)
         self.sigma_space = laser_config.sigma_space
-        self.Pmax = laser_config.Pmax
+        self.Pmax = laser_config.P0 if laser_config.Pmax is None else laser_config.Pmax
         self.sigma_time = laser_config.sigma_time
         self.pulse_separation = laser_config.pulse_separation
         self.P0 = laser_config.P0
@@ -73,10 +141,15 @@ class PulseGaussian(AbstractLaser):
             )
 
         if self.power_definition == "pulse_energy":
-            dx = float(X[0, 1] - X[0, 0]) if X.shape[1] > 1 else 1.0
-            dy = float(Y[1, 0] - Y[0, 0]) if Y.shape[0] > 1 else 1.0
+            if X.ndim == 1:
+                dx = float(X[1] - X[0]) if X.shape[0] > 1 else 1.0
+                cell_volume = dx
+            else:
+                dx = float(X[0, 1] - X[0, 0]) if X.shape[1] > 1 else 1.0
+                dy = float(Y[1, 0] - Y[0, 0]) if Y.shape[0] > 1 else 1.0
+                cell_volume = dx * dy
             raw_space = self._P_space(X, Y).astype(self._real_dtype, copy=False)
-            self.spatial_integral = float(self.xp.sum(raw_space)) * dx * dy
+            self.spatial_integral = float(self.xp.sum(raw_space)) * cell_volume
             self.temporal_integral = (
                 math.sqrt(2.0 * math.pi) * self.sigma_time
                 * math.erf(self.cutoff_sigma / math.sqrt(2.0))
@@ -97,15 +170,20 @@ class PulseGaussian(AbstractLaser):
             self.temporal_integral = None
             self._finalize_spatial_envelope(X, Y)
 
-    def _pulse_index(self, t: float) -> int:
-        return max(0, round((t - self.phase) / self.pulse_separation))
-
     def _amplitude(self, t: float) -> float:
-        """Return the base laser amplitude at time t."""
-        n = self._pulse_index(t)
-        if self.n_pulses > 0 and n >= self.n_pulses:
-            return 0.0
-        return min(self.P0 + n * (self.Pmax - self.P0), self.Pmax)
+        """Return unity because the temporal profile includes pulse amplitudes.
+
+        Parameters
+        ----------
+        t : float
+            Time after laser delay in ps.
+
+        Returns
+        -------
+        float
+            Unit multiplier for the summed pulse profile.
+        """
+        return 1.0
 
     def _P_space(self, X: Union[np.ndarray, cp.ndarray], Y: Union[np.ndarray, cp.ndarray]) -> Union[np.ndarray, cp.ndarray]:
         """Return the unnormalized spatial Gaussian profile."""
@@ -113,26 +191,40 @@ class PulseGaussian(AbstractLaser):
         return self.xp.exp(-0.5 * r2 / self.sigma_space**2)
 
     def _P_time(self, t: float) -> float:
-        """Return the temporal pump envelope at time t.
+        """Sum all active pulse amplitudes at a time in ps.
 
-        In peak_amplitude mode returns the raw Gaussian value in [0, 1].
-        In pulse_energy mode returns the value divided by the temporal
-        integral so that integrating over one pulse gives unity.
+        Parameters
+        ----------
+        t : float
+            Time after laser delay in ps.
+
+        Returns
+        -------
+        float
+            Temporal coefficient in configured peak or pulse-energy units.
         """
-        n = self._pulse_index(t)
-        if self.n_pulses > 0 and n >= self.n_pulses:
-            return 0.0
-        dt = t - n * self.pulse_separation - self.phase
-        if abs(dt) > self.cutoff_sigma * self.sigma_time:
-            return 0.0
-        raw = math.exp(-0.5 * (dt / self.sigma_time) ** 2)
+        support = self.cutoff_sigma * self.sigma_time
+        first = max(0, math.ceil((t - self.phase - support) / self.pulse_separation))
+        last = math.floor((t - self.phase + support) / self.pulse_separation)
+        if self.n_pulses > 0:
+            last = min(last, self.n_pulses - 1)
+        coefficient = 0.0
+        for n in range(first, last + 1):
+            offset = t - n * self.pulse_separation - self.phase
+            amplitude = self.P0 if n == 0 else self.Pmax
+            coefficient += amplitude * math.exp(-0.5 * (offset / self.sigma_time) ** 2)
         if self.power_definition == "pulse_energy":
-            return raw / self.temporal_integral
-        return raw
+            return coefficient / self.temporal_integral
+        return coefficient
 
     @property
     def peak_amplitude_at_center(self) -> float:
-        """Peak source density at the Gaussian center for the first pulse."""
+        """Peak contribution of the first pulse at the Gaussian center.
+
+        Returns
+        -------
+        float
+            First-pulse contribution at the center, excluding overlapping pulses."""
         if self.power_definition == "pulse_energy":
             return self.P0 / (self.spatial_integral * self.temporal_integral)
         return self.P0

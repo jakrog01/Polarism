@@ -32,7 +32,9 @@ All listed reservoir combinations are declared quantitative. `rk4-fdm-fused` exc
 | `ifrk-fft-cuda` | yes | yes | parabolic | yes | yes | yes | yes |
 | `ifrk4-fft-cuda` | yes | yes | parabolic | yes | yes | yes | yes |
 
-All methods also accept `noise.stochastic: none`. `kinetic_relaxation_eta > 0` with a solver that does not implement it emits a warning: the term is ignored. On CUDA methods, a configured extra term needs a `CudaSnippet`, even when the capability table says terms are supported. Solvers using `{"*"}` for dispersion read any registered model; others accept only `parabolic`. Solver compatibility checks reject unsupported grid, component, reservoir, dispersion, term, coherent drive, potential envelope and noise combinations.
+All methods also accept `noise.stochastic: none`. A nonzero `kinetic_relaxation_eta` with a solver that does not implement it is rejected by the compatibility check. Fused CUDA term paths require a `CudaSnippet`; fixed-step IFRK requires one only when its fused GPU path is selected. Solvers using `{"*"}` for dispersion read any registered model; others accept only `parabolic`. Solver compatibility checks reject unsupported grid, component, reservoir, dispersion, term, coherent drive, nonzero potential, potential envelope and noise combinations.
+
+Wigner noise automatically includes separate contributions from plugin `rate` terms and kinetic relaxation. With nonzero eta, it requires a periodic grid. The eta noise follows each solver's Laplacian: five-point differences for `rk4-fdm`, `rk4-fdm-fused`, and `rk4-cuda` by default; isotropic nine-point differences for `rk4-cuda` when selected; spectral `k²` for `ip-rk4`, `ifrk-fft-cuda`, and `ifrk4-fft-cuda`. Its local density weighting matches the uniform vacuum exactly only for spatially constant active density; varying density is an approximation. Closed-interval eta remains available when stochastic noise is off.
 
 ## Accuracy and cost
 
@@ -40,13 +42,15 @@ All methods also accept `noise.stochastic: none`. `kinetic_relaxation_eta > 0` w
 | --- | --- | --- |
 | `rk4-fdm` | Fourth-order RK4, finite-difference Laplacian | Reference CPU baseline; four stage evaluations per step and a restrictive explicit `dt` on fine grids. |
 | `rk4-fdm-fused` | RK4, optimized finite differences | Lower overhead for scalar fields; fewer supported features. |
-| `rk4-cuda` | RK4, tiled finite differences | GPU path for periodic or closed-interval grids; explicit stability limit remains. |
+| `rk4-cuda` | RK4, finite differences in fused CUDA kernels | GPU path for periodic or closed-interval grids; explicit stability limit remains. Uses a whole-step shared-memory tile when it applies, otherwise staged kernels. |
 | `split-step-fft` | Second-order Strang splitting, FFT kinetic step | Periodic grid only; large steps can be efficient, but check splitting error. |
-| `split-step-fft-cuda` | Second-order Strang splitting, cuFFT | Fast GPU path on periodic grids; scalar path keeps ψ in Fourier space between steps. |
+| `split-step-fft-cuda` | Second-order Strang splitting, cuFFT | Fast GPU path on periodic grids; scalar and spinor paths keep ψ in Fourier space between steps. |
 | `etd-rk2` | Second-order exponential time differencing, FFT | Periodic grid; predictor-corrector reservoir coupling. |
 | `ip-rk4` | Interaction-picture RK4, FFT | Periodic grid, broad physics support. |
 | `ifrk-fft-cuda` | Lawson interaction-picture RK, FFT | Periodic grid; selectable order and adaptive substeps; more FFTs at higher stage counts. |
 | `ifrk4-fft-cuda` | Fixed Lawson RK4 alias | Equivalent to `ifrk-fft-cuda` with `tableau: rk4`. |
+
+With extra terms, split-step composes a built-in local half-step, an extra-term step with midpoint-evaluated coefficients, and another built-in local half-step. This symmetric local composition retains second order in `dt` when built-in and extra coefficients both depend on density.
 
 Spatial discretization and time integration contribute separate errors. Check convergence in `grid.nx`, `grid.ny` and `solver.dt` in ps on representative physics. White-noise initial fields contain high wave numbers and can reduce the observed order of spectral Lawson methods. The explicit FDM methods warn when `dt` may exceed kinetic, diffusion or relaxation stability estimates. For a closed-interval grid, choose an FDM method; spectral methods require periodic boundaries. A periodic grid with a complex absorbing potential can model an open region.
 
@@ -62,6 +66,11 @@ Spatial discretization and time integration contribute separate errors. Check co
 
 Only `ifrk-fft-cuda` declares adaptive stepping. Set `solver.adaptive = True` and choose an embedded tableau. `solver.dt` remains the sampling schedule tick in ps; the controller takes controlled substeps within it. Adaptive mode requires stochastic noise off, an absorption strategy with no after-step action, positive finite `rtol`, nonnegative finite `atol`, and a positive finite `dt_max` in ps when supplied. Single precision needs `rtol ≥ 1e-5`. Higher-order tableaus cost more stages and FFTs per step; they can save work for smooth fields and tight tolerances. Start with RK4 or the split-step method and measure convergence before choosing a larger tableau.
 
+The generic fixed-step spinor IFRK path caches one complex phase array of shape
+`(M, 2, 2, *S)` per distinct `(fraction, h)` tableau pair. The cache can hold
+up to 68 such arrays with `vern9`; include this cost in CPU or generic GPU
+memory estimates. Adaptive mode does not retain these phases.
+
 ## RK4 CUDA laplacian
 
 `rk4-cuda` reads `solver.laplacian`:
@@ -69,10 +78,10 @@ Only `ifrk-fft-cuda` declares adaptive stepping. Set `solver.adaptive = True` an
 | Value | Stencil | Requirement |
 | --- | --- | --- |
 | `five-point` | Three-point in 1D, five-point in 2D | Default. |
-| `isotropic-9pt` | Nine-point isotropic 2D Laplacian | Two dimensions and square cells, `dx = dy` in µm. |
+| `isotropic-9pt` | Nine-point isotropic 2D Laplacian | Two dimensions and square cells, `dx = dy` in µm. Spinor fields require a CUDA GPU. |
 
-The nine-point choice reduces direction-dependent spatial error. It represents the same kinetic operator. Compare grid convergence after changing the stencil. Other methods do not use this option.
+The nine-point choice reduces direction-dependent spatial error. It represents the same kinetic operator. Scalar fields support it on CPU and GPU; spinor fields support it on GPU only. Compare grid convergence after changing the stencil. Other methods reject this option.
 
 ## Batched runs
 
-All built-in solvers accept a leading member axis. `rk4-fdm` and `rk4-fdm-fused` apply stencils on the last spatial axes. `split-step-fft`, `ip-rk4` and `etd-rk2` use batched FFT and array operations. `rk4-cuda` uses staged CUDA kernels across members; `split-step-fft-cuda` and the Lawson CUDA solvers use batched cuFFT and fused paths for supported built-in reservoirs. Plugin or diffusive reservoirs may take a generic path. Shared potential and pump arrays have shape `S`; member-varying inputs have shape `(B,1,*S)`. See [Parameter sweeps](../user-guide/parameter-sweeps.md) for batch setup.
+All built-in solvers accept a leading member axis. `rk4-fdm` and `rk4-fdm-fused` apply stencils on the last spatial axes. `split-step-fft`, `ip-rk4` and `etd-rk2` use batched FFT and array operations. `rk4-cuda` runs all members in one launch, with the whole-step tiled kernel for scalar fields when it applies (single, double or quadratic-double reservoir, no plugin terms, drive or time-varying potential, single precision or a GPU with full-rate FP64, and a tile that fits in shared memory) and staged kernels otherwise; `split-step-fft-cuda` and the Lawson CUDA solvers use batched cuFFT and fused paths for supported built-in reservoirs. Plugin or diffusive reservoirs may take a generic path. Shared potential and pump arrays have shape `S`; member-varying inputs have shape `(B,1,*S)`. See [Parameter sweeps](../user-guide/parameter-sweeps.md) for batch setup.

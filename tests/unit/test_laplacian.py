@@ -10,8 +10,8 @@ from polarism.solver.rk4_cuda_solver import RK4CudaSolver
 from polarism.simulation_controller import SimulationController
 from tests.unit.conftest import small_config
 
-TOL_FDM_STENCIL = 3e-5  # Second-order stencil applied to a smooth field.
-TOL_ORDER_SLOPE = 0.15  # Log-log convergence-slope fit tolerance.
+TOL_FDM_STENCIL = 3e-5
+TOL_ORDER_SLOPE = 0.15
 
 
 def test_periodic_cosine_stencil() -> None:

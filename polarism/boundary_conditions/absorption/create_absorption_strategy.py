@@ -23,7 +23,21 @@ def create_absorption_strategy(
     boundary_conditions_config: BoundaryConditionParameters,
     physics_constants: PhysicsConstants,
 ) -> AbsorptionStrategy:
-    """Create absorption strategy."""
+    """Instantiate the strategy registered under the configured name.
+
+    Parameters
+    ----------
+    grid : SimulationGrid
+        Simulation grid with spatial axes (nx,) or (ny, nx), coordinates in um.
+    boundary_conditions_config : BoundaryConditionParameters
+        Absorption type, edge width, and strength in 1/ps.
+    physics_constants : PhysicsConstants
+        Physical constants including hbar in meV ps.
+
+    Returns
+    -------
+    AbsorptionStrategy
+        Configured strategy instance."""
     return available_absorptions.lookup(boundary_conditions_config.absorption)(
         grid, boundary_conditions_config, physics_constants
     )

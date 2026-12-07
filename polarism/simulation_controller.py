@@ -10,7 +10,6 @@ from pathlib import Path
 import signal
 import tempfile
 import threading
-import warnings
 
 import h5py
 import numpy as np
@@ -31,6 +30,7 @@ from polarism.model import CoherentDrive, Model
 from polarism.model_terms import available_terms
 from polarism.config.batch_physics import BatchPhysics
 from polarism.noise import NoiseApplier
+from polarism.noise.extra import ExtraVacuumNoise
 from polarism.noise.stochastic import draw_seed
 from polarism.plugins import load_plugins
 from polarism.potential.create_potential import create_potential
@@ -55,7 +55,6 @@ from polarism.solver.solver_compatibility import check_solver_compatibility
 
 if TYPE_CHECKING:
     import cupy as cp
-    import numpy as np
 
     from polarism.config.simulation_parameters import Config
 
@@ -113,12 +112,70 @@ def _compute_pump_field(**ctx):
     return ctx["P_total"]
 
 
+def _json_value(value):
+    if isinstance(value, np.generic):
+        return _json_value(value.item())
+    if isinstance(value, np.ndarray):
+        return _json_value(value.tolist())
+    if isinstance(value, complex):
+        return {"real": value.real, "imag": value.imag}
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): _json_value(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_json_value(item) for item in value]
+    return value
+
+
+def _config_signature(config):
+    data = _json_value(config)
+    for name in ("result", "checkpoint", "stop", "compute_engine", "sweep"):
+        data.pop(name, None)
+    data["solver"].pop("total_time", None)
+    return data
+
+
+def _differing_paths(saved, current, prefix=""):
+    if isinstance(saved, dict) and isinstance(current, dict):
+        keys = sorted(saved.keys() | current.keys())
+        return [path for key in keys
+                for path in ([f"{prefix}.{key}" if prefix else key]
+                             if key not in saved or key not in current else
+                             _differing_paths(saved[key], current[key],
+                                              f"{prefix}.{key}" if prefix else key))]
+    if isinstance(saved, list) and isinstance(current, list):
+        if len(saved) != len(current):
+            return [prefix]
+        return [path for index, (left, right) in enumerate(zip(saved, current))
+                for path in _differing_paths(left, right, f"{prefix}[{index}]")]
+    return [] if saved == current else [prefix]
+
+
 _fp64_notice_shown = False
 
 
 @dataclass(frozen=True)
 class RunEventView:
-    """Immutable event snapshot with read-only host arrays."""
+    """Provide an immutable snapshot to an event predicate.
+
+    Attributes
+    ----------
+    t : float
+        Snapshot time in ps.
+    step : int
+        Completed solver step count.
+    psi : numpy.ndarray
+        Read-only complex field in sqrt(1/um^2), with public state shape.
+    density : numpy.ndarray
+        Read-only |psi|^2 in 1/um^2, same shape as psi.
+    reservoir : tuple[numpy.ndarray, ...]
+        Read-only reservoir densities in 1/um^2, each with public axes.
+    batched : bool
+        Whether arrays include a leading batch axis.
+    batch_size : int
+        Number of sweep members.
+    """
     t: float
     step: int
     psi: np.ndarray
@@ -144,7 +201,39 @@ def _model_component(name: str) -> property:
 
 
 class SimulationController:
-    """Set up and run a full simulation."""
+    """Own a configured simulation and its output lifecycle.
+
+    Attributes
+    ----------
+    cfg : Config
+        Validated simulation settings.
+    grid : SimulationGrid
+        Spatial mesh, coordinates in um.
+    boundary_condition : BoundaryCondition
+        Solver boundary action and absorbing potential.
+    potential : ndarray
+        External and absorbing energy potential in meV, with grid axes.
+    pump_field : PumpField
+        Time-dependent reservoir injection in density per ps.
+    lasers : list
+        Configured incoherent pump sources.
+    reservoir : AbstractReservoir
+        Mutable reservoir densities in 1/um^2.
+    state : SimulationState
+        Condensate field and clock.
+    solver : AbstractSolver
+        Time integrator.
+    visualizer : RealTimeVisualization or None
+        Optional live field display.
+    next_viz_time : float
+        Next live display update time in ps.
+    results_manager : ResultsManager
+        Observable and result visitor coordinator.
+    storage_visitor : StorageVisitor or None
+        Optional persistent result writer.
+    animation_visitor : AnimationVisitor or None
+        Optional animation recorder.
+    """
     cfg: Config
     grid: SimulationGrid
     boundary_condition: BoundaryCondition = _model_component("boundary")
@@ -162,10 +251,26 @@ class SimulationController:
 
     def __init__(self, cfg: Config, members: list[dict] | None = None,
                  output_dir: str | Path | None = None, member_indices: list[int] | None = None):
-        """Set up the simulation from the config."""
+        """Assemble the configured mesh, model, solver, and result pipeline.
+
+        Parameters
+        ----------
+        cfg : Config
+            Simulation setup; lengths in um, times in ps, energies in meV.
+        members : list[dict] or None, default None
+            Nonempty per-member override mappings for a parameter sweep.
+        output_dir : str or pathlib.Path or None, default None
+            Optional output directory override.
+        member_indices : list[int] or None, default None
+            Original sweep indices corresponding to members.
+
+        Raises
+        ------
+        ValueError
+            If members is empty or result.view_member is outside the batch;
+            configuration and solver compatibility validation errors propagate.
+        """
         from polarism.sweep_config import apply_overrides
-        if members is not None:
-            load_plugins()
         if members is not None and len(members) == 0:
             raise ValueError("members must contain at least one override mapping")
         cfg = copy(cfg)
@@ -175,6 +280,11 @@ class SimulationController:
         if cfg.noise.seed is None:
             if cfg.checkpoint.resume_from is not None:
                 with h5py.File(cfg.checkpoint.resume_from, "r") as saved:
+                    version = saved.attrs.get("checkpoint_version")
+                    if version != 2:
+                        raise ValueError(f"checkpoint format v{version} is not supported by this Polarism version; supported: 2")
+                    if "config_json" not in saved.attrs:
+                        raise ValueError("checkpoint is missing config_json")
                     cfg.noise.seed = int(json.loads(saved.attrs["config_json"])["noise"]["seed"])
             else:
                 cfg.noise.seed = draw_seed()
@@ -189,6 +299,7 @@ class SimulationController:
         self.cfg = cfg
         self._batched = batched
         self._member_configs = member_configs
+        self._member_overrides = _json_value(members) if members is not None else None
         self._output_dir = Path(output_dir) if output_dir is not None else None
         self._member_indices = indices
         if member_configs is not None and cfg.result.view_member >= len(member_configs):
@@ -222,6 +333,7 @@ class SimulationController:
         self.grid = create_grid(cfg.grid)
         self._profile_y = self.xp.zeros_like(self.grid.X) if self.grid.ndim == 1 else self.grid.Y
         batch_physics = None
+        shared_physics = member_configs[0].physics if batched else cfg.physics
         if batched:
             from polarism.config.batch_physics import _FLOAT_FIELDS
             batch_physics = {
@@ -231,7 +343,7 @@ class SimulationController:
                        for member in member_configs[1:])
             }
         self.boundary_condition = BoundaryCondition(
-            self.grid, cfg.boundary_condition, cfg.physics, cfg.solver.dt,
+            self.grid, cfg.boundary_condition, shared_physics, cfg.solver.dt,
             batch_physics=batch_physics,
         )
         if batched:
@@ -244,7 +356,7 @@ class SimulationController:
                 self.grid) for member in member_configs]
             self.lasers = member_lasers[0]
             self.pump_field = BatchedPumpField(member_lasers, self.grid, cfg.solver.precision)
-            self.reservoir = create_reservoir(cfg.reservoir, cfg.physics, self.grid,
+            self.reservoir = create_reservoir(cfg.reservoir, shared_physics, self.grid,
                                               cfg.solver.precision, batch_size=len(member_configs),
                                               batch_physics=batch_physics)
             states = [SimulationState(
@@ -310,6 +422,7 @@ class SimulationController:
         self.results_manager = ResultsManager()
         self.storage_visitor = None
         self.animation_visitor = None
+        self._record_visitors: list[ResultVisitor] | None = None
         self._state_shape_explicit = batched
         self._stop_requested = False
         self._resumed = False
@@ -335,7 +448,8 @@ class SimulationController:
             self.run_directory = self.storage_visitor.output_dir
         elif (cfg.checkpoint.every or cfg.checkpoint.path is not None
               or cfg.checkpoint.resume_from is not None):
-            self.run_directory = create_run_directory(cfg.result.output_directory)
+            self.run_directory = self._output_dir or create_run_directory(cfg.result.output_directory)
+            self.run_directory.mkdir(parents=True, exist_ok=True)
 
         if cfg.result.animate:
             self._init_animation()
@@ -347,10 +461,10 @@ class SimulationController:
                   if self._batched else self.lasers)
         for laser in lasers:
             if hasattr(laser, "Pmax"):
-                max_power = max(max_power, laser.Pmax)
+                max_power = max(max_power, laser.P0, laser.Pmax if laser.Pmax is not None else laser.P0)
             elif hasattr(laser, "P0"):
                 max_power = max(max_power, laser.P0)
-        return max_power if max_power > 0 else self.cfg.laser.Pmax
+        return max_power if max_power > 0 else (self.cfg.laser.Pmax if self.cfg.laser.Pmax is not None else self.cfg.laser.P0)
 
     def _init_visualizer(self) -> None:
         """Set up live result plotting."""
@@ -426,42 +540,38 @@ class SimulationController:
             self.results_manager.nodes = self._build_result_nodes()
 
         rcfg = self.cfg.result
-        old_names = {"|ψ|²": "density", "N(t)": "norm", "Pump": "pump"}
-        wanted = None
-        if rcfg.animation_fields:
-            wanted = set()
-            for name in rcfg.animation_fields:
-                if name in old_names:
-                    warnings.warn(
-                        f"animation_fields name {name!r} is deprecated; use {old_names[name]!r}",
-                        DeprecationWarning, stacklevel=2,
-                    )
-                wanted.add(old_names.get(name, name))
+        wanted = set(rcfg.animation_fields) if rcfg.animation_fields else None
 
         panel_specs = [
             AnimationFieldSpec(
                 source=node.name,
                 label=node.label or node.name,
                 cmap=node.cmap,
-                transform=None,
                 clim=node.clim,
             )
             for node in self.results_manager.nodes
             if node.cmap is not None and (wanted is None or node.name in wanted)
         ]
+        if wanted is not None:
+            missing = wanted - {node.name for node in self.results_manager.nodes if node.cmap is not None}
+            if missing:
+                raise ValueError(f"Unknown animation panel source(s): {', '.join(sorted(missing))}")
         if not panel_specs:
-            return
+            raise ValueError("animation panel selection is empty")
 
-        import os
-        out_path = rcfg.animation_output or os.path.join(
-            rcfg.output_directory, "animation.mp4"
-        )
+        if self.run_directory is None:
+            self.run_directory = self._output_dir or create_run_directory(rcfg.output_directory)
+            self.run_directory.mkdir(parents=True, exist_ok=True)
+        out_path = Path(rcfg.animation_output or "animation.mp4")
+        if not out_path.is_absolute():
+            out_path = (self.run_directory / out_path).resolve()
+            if not out_path.is_relative_to(self.run_directory.resolve()):
+                raise ValueError("relative animation_output must stay inside the run directory")
 
         self.animation_visitor = AnimationVisitor(
             output_path=out_path,
             panel_specs=panel_specs,
             fps=rcfg.animation_fps,
-            target_seconds=rcfg.animation_target_seconds,
             backend=rcfg.animation_backend,
             encoder_name=rcfg.animation_encoder,
             member=rcfg.view_member if self._batched else None,
@@ -469,7 +579,13 @@ class SimulationController:
         self.add_visitor(self.animation_visitor)
 
     def add_visitor(self, visitor: ResultVisitor) -> None:
-        """Register a visitor and build result nodes if this is the first one."""
+        """Attach a result consumer, building nodes on first use.
+
+        Parameters
+        ----------
+        visitor : ResultVisitor
+            Consumer of recorded fields and observables.
+        """
         if not self.results_manager.nodes:
             self.results_manager.nodes = self._build_result_nodes()
         self.results_manager.add_visitor(visitor)
@@ -480,14 +596,13 @@ class SimulationController:
             ResultNode(
                 name="density",
                 label="|ψ|²",
+                units=f"µm^-{self.grid.ndim}",
                 compute_fn=_compute_density,
                 reduce_dim_fn=lambda f: float(f.sum()),
                 cmap="magma",
-                scaling=None,
                 clim=None,
                 expose=True,
                 save=True,
-                cut=None,
                 is_field=True,
             ),
             ResultNode(
@@ -496,28 +611,28 @@ class SimulationController:
                 compute_fn=_compute_total_norm,
                 reduce_dim_fn=lambda v: v,
                 cmap=None,
-                scaling=None,
                 clim=None,
                 expose=True,
                 save=True,
-                cut=None,
                 is_field=False,
             ),
         ]
         if self.state.components == 2:
             for name, component in (("density_plus", 0), ("density_minus", 1)):
                 nodes.append(ResultNode(
-                    name=name, label=name, compute_fn=lambda component=component, **ctx:
+                    name=name, label=name, units=f"µm^-{self.grid.ndim}", compute_fn=lambda component=component, **ctx:
                     self.xp.abs(ctx["state"].psi_plus if component == 0 else ctx["state"].psi_minus) ** 2,
-                    reduce_dim_fn=lambda f: float(f.sum()), cmap="magma", scaling=None,
-                    clim=None, expose=True, save=True, cut=None, is_field=True,
+                    reduce_dim_fn=lambda f: float(f.sum()), cmap="magma",
+                    clim=None, expose=True, save=True, is_field=True,
                 ))
             for name, compute in (("stokes", _compute_stokes),
                                   ("degree_of_polarization", _compute_degree_of_polarization)):
                 nodes.append(ResultNode(
-                    name=name, label=name, compute_fn=compute,
-                    reduce_dim_fn=lambda f: f, cmap=None, scaling=None,
-                    clim=None, expose=False, save=True, cut=None, is_field=True,
+                    name=name, label=name,
+                    units=f"µm^-{self.grid.ndim}" if name == "stokes" else None,
+                    compute_fn=compute,
+                    reduce_dim_fn=lambda f: f, cmap=None,
+                    clim=None, expose=False, save=True, is_field=True,
                 ))
         if hasattr(self.reservoir, "make_result_nodes"):
             nodes.extend(self.reservoir.make_result_nodes())
@@ -534,9 +649,9 @@ class SimulationController:
         if self.cfg.result.save_psi:
             nodes.append(
                 ResultNode(
-                    name="psi", compute_fn=_compute_psi, reduce_dim_fn=lambda f: f,
-                    cmap=None, scaling=None, clim=None, expose=False, save=True,
-                    cut=None, is_field=True,
+                    name="psi", units=f"µm^-{self.grid.ndim / 2:g}", compute_fn=_compute_psi, reduce_dim_fn=lambda f: f,
+                    cmap=None, clim=None, expose=False, save=True,
+                    is_field=True,
                 )
             )
 
@@ -550,13 +665,13 @@ class SimulationController:
                         float(f.max()) if hasattr(f, "max") else float(f)
                     ),
                     cmap="inferno",
-                    scaling=None,
                     clim=(0, self.max_laser_power),
                     expose=True,
                     save=True,
-                    cut=None,
                     is_field=True,
-                    static=all(laser.time_independent and laser.delay <= 0 for laser in self.lasers),
+                    static=all(laser.time_independent and laser.delay <= 0
+                               for lasers in (self.pump_field.member_lasers if self._batched else [self.lasers])
+                               for laser in lasers),
                 )
             )
 
@@ -566,8 +681,8 @@ class SimulationController:
                     name="drive", label="|F(r)|",
                     compute_fn=lambda **ctx: self._drive_result_field(),
                     reduce_dim_fn=lambda f: f.max(axis=tuple(range(-self.grid.ndim, 0))) if self._batched else float(f.max()),
-                    cmap="magma", scaling=None, clim=None, expose=True, save=True,
-                    cut=None, is_field=True, static=True,
+                    cmap="magma", clim=None, expose=True, save=True,
+                    is_field=True, static=True,
                 )
             )
 
@@ -594,55 +709,103 @@ class SimulationController:
         if self.cfg.checkpoint.path is not None:
             return Path(self.cfg.checkpoint.path)
         if self.run_directory is None:
-            self.run_directory = create_run_directory(self.cfg.result.output_directory)
+            self.run_directory = self._output_dir or create_run_directory(self.cfg.result.output_directory)
+            self.run_directory.mkdir(parents=True, exist_ok=True)
         return self.run_directory / "checkpoint.h5"
 
     def set_initial_state(self, psi, reservoir_state=None, t: float = 0.0) -> None:
-        """Set a real-space initial field and optional reservoir densities."""
-        shape = tuple(psi.shape)
+        """Replace the real-space field and optional reservoir state.
+
+        Parameters
+        ----------
+        psi : array_like
+            Complex field in sqrt(1/um^2), with spatial axes (nx,) or
+            (ny, nx), optional component axis of length 2, and optional
+            leading batch axis matching the configured member count. A
+            controller without members accepts only a single member.
+        reservoir_state : iterable[ndarray] or None, default None
+            Reservoir density fields in 1/um^2, matching model state
+            shapes and order.
+        t : float, default 0
+            Finite nonnegative starting time in ps.
+
+        Raises
+        ------
+        ValueError
+            If field shape, component count, batch length, time, or
+            reservoir state shape is incompatible.
+        """
+        dtype = complex_dtype(self.xp, self.cfg.solver.precision)
+        try:
+            array = self.xp.asarray(psi, dtype=dtype)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("psi must be a rectangular numeric array") from exc
+        shape = tuple(array.shape)
         spatial = self.grid.shape
-        public_rank = self.grid.ndim + (1 if self.state.components == 2 else 0)
-        if shape[-self.grid.ndim:] != spatial or len(shape) not in (public_rank, public_rank + 1):
-            raise ValueError(f"psi grid shape must end in {spatial}, got {shape}")
-        if self.state.components == 2 and shape[-self.grid.ndim - 1] != 2:
-            raise ValueError("psi component axis must have length 2")
-        if len(shape) == public_rank + 1 and shape[0] < 1:
-            raise ValueError("psi batch shape must have at least one member")
+        components = self.state.components
+        count = len(self._member_configs) if self._member_configs is not None else 1
+        if shape == spatial:
+            array = self.xp.broadcast_to(array, (count, components, *spatial))
+        elif shape == (components, *spatial):
+            array = self.xp.broadcast_to(array, (count, components, *spatial))
+        elif shape != (count, components, *spatial):
+            raise ValueError(
+                f"psi shape must be {spatial}, {(components, *spatial)}, or "
+                f"{(count, components, *spatial)}; got {shape}"
+            )
+        try:
+            t = float(t)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("t must be finite and nonnegative") from exc
         if not np.isfinite(t) or t < 0:
             raise ValueError("t must be finite and nonnegative")
-        dtype = complex_dtype(self.xp, self.cfg.solver.precision)
-        self.state.batch_size = shape[0] if len(shape) == public_rank + 1 else 1
-        self.state.batched = len(shape) == public_rank + 1
-        self.state.psi = self.xp.asarray(psi, dtype=dtype).copy()
+        batched = self._batched
+        if reservoir_state is not None:
+            try:
+                fields = tuple(self.xp.asarray(field, dtype=real_dtype(self.xp, self.cfg.solver.precision))
+                               for field in reservoir_state)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("reservoir state must contain rectangular numeric arrays") from exc
+            expected = self.reservoir.get_state()
+            reservoir_components = getattr(self.reservoir, "components", 1)
+            canonical = (count, reservoir_components, *spatial)
+            public = ((count, *spatial) if batched else spatial) if reservoir_components == 1 else (canonical if batched else canonical[1:])
+            if len(fields) != len(expected):
+                raise ValueError("reservoir state field count mismatch")
+            if any(field.shape not in (canonical, public) for field in fields):
+                raise ValueError("reservoir batch or grid shape mismatch")
+        self.state.batch_size = count
+        self.state.batched = batched
+        self.state.psi = array[:, 0].copy() if components == 1 and batched else (array[0, 0].copy() if components == 1 else (array.copy() if batched else array[0].copy()))
         self.state.t0 = float(t)
         self.state.t = float(t)
         self.state.step = 0
         self._state_shape_explicit = True
         self._reset_stop_state()
         if reservoir_state is not None:
-            fields = tuple(reservoir_state)
-            expected = self.reservoir.get_state()
-            if len(fields) != len(expected):
-                raise ValueError("reservoir state field count mismatch")
-            if self.state.components == 2:
-                expected_shape = (self.state.batch_size, getattr(self.reservoir, "components", 1), *spatial)
-                public_shape = ((self.state.batch_size, *spatial) if self.state.batched else spatial) if expected_shape[1] == 1 else (expected_shape if self.state.batched else expected_shape[1:])
-                if any(tuple(field.shape) not in (expected_shape, public_shape) for field in fields):
-                    raise ValueError("reservoir batch or grid shape mismatch")
-            elif any(tuple(field.shape) != shape for field in fields):
-                raise ValueError("reservoir batch or grid shape mismatch")
             self._restore_reservoir(fields)
         else:
             reset = getattr(self.reservoir, "reset", None)
             if callable(reset):
                 if self.state.batched:
-                    reset(shape[0])
+                    reset(count)
                 else:
                     reset()
             else:
                 zeros = tuple(self.xp.zeros(self.state.field.shape, dtype=field.dtype)
                               for field in self.reservoir.get_state())
                 self.reservoir.set_state(zeros)
+        self._accumulators = {
+            name: available_accumulators.lookup(name)(self, **params)
+            for name, params in self.cfg.result.accumulators.items()
+        }
+        self.accumulated = {}
+        self._resumed = False
+        self.next_viz_time = float(t)
+        if self.cfg.solver.adaptive:
+            from polarism.solver.step_controller import StepController
+
+            self.solver.step_controller = StepController(self.solver)
 
     def _restore_reservoir(self, fields, *, cast: bool = True) -> None:
         """Restore saved densities without changing valid bit patterns."""
@@ -672,7 +835,22 @@ class SimulationController:
         self._steady_density = None
 
     def add_event(self, callback, every: float) -> None:
-        """Call a predicate at every fixed-time interval in ps."""
+        """Schedule a stopping predicate at fixed step intervals.
+
+        Parameters
+        ----------
+        callback : callable
+            Predicate receiving a read-only RunEventView.
+        every : float
+            Positive interval in ps, an integer multiple of solver.dt.
+
+        Raises
+        ------
+        TypeError
+            If callback is not callable.
+        ConfigValidationError
+            Propagated when every is not a positive step multiple.
+        """
         if not callable(callback):
             raise TypeError("event callback must be callable")
         interval = _validate_time_multiple("event every", every, self.cfg.solver.dt)
@@ -734,7 +912,16 @@ class SimulationController:
         self._steady_last_step = self.state.step
 
     def save_checkpoint(self, path: str | os.PathLike) -> None:
-        """Atomically save the current state to an HDF5 checkpoint."""
+        """Write a version-two HDF5 snapshot with atomic replacement.
+
+        The file includes canonical condensate and reservoir fields,
+        configuration, time, and adaptive/accumulator state when present.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+            Checkpoint destination path; parent directories are created.
+        """
         from polarism import __version__
 
         target = Path(path)
@@ -761,7 +948,14 @@ class SimulationController:
                 h5.attrs["components"] = self.state.components
                 h5.attrs["batched"] = self.state.batched
                 h5.attrs["reservoir_type"] = self.cfg.reservoir.reservoir_type
-                h5.attrs["config_json"] = json.dumps(asdict(self.cfg))
+                h5.attrs["config_json"] = json.dumps(_json_value(asdict(self.cfg)))
+                h5.attrs["config_signature_json"] = json.dumps({
+                    "config": _config_signature(asdict(self.cfg)),
+                    "members": [_config_signature(asdict(member)) for member in self._member_configs]
+                    if self._member_configs is not None else None,
+                    "overrides": self._member_overrides,
+                }, sort_keys=True)
+                h5.attrs["member_count"] = self.state.batch_size
                 if self.cfg.solver.adaptive:
                     controller = self._step_controller()
                     saved_controller = h5.create_group("step_controller")
@@ -772,10 +966,10 @@ class SimulationController:
                     h5.attrs["steady_norm"] = self._steady_norm
                     h5.create_dataset("steady_density", data=compute_engine.to_cpu(self._steady_density))
                 if self._member_configs is not None:
-                    h5.attrs["member_configs_json"] = json.dumps([
+                    h5.attrs["member_configs_json"] = json.dumps(_json_value([
                         {name: asdict(member)[name] for name in ("physics", "laser", "potential", "drive", "noise")}
                         for member in self._member_configs
-                    ], sort_keys=True)
+                    ]), sort_keys=True)
                 h5.create_dataset("field", data=field)
                 if field_k is not None:
                     h5.create_dataset("field_k", data=compute_engine.to_cpu(field_k))
@@ -799,48 +993,59 @@ class SimulationController:
                 os.unlink(temporary)
 
     def load_checkpoint(self, path: str | os.PathLike) -> None:
-        """Validate and restore a checkpoint for the current configuration."""
+        """Restore a compatible version-two HDF5 snapshot.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+            Existing checkpoint path.
+
+        Raises
+        ------
+        ValueError
+            If format version, model settings, mesh, field shapes, or
+            persisted runtime state conflict with this controller.
+        """
         with h5py.File(path, "r") as h5:
             version = h5.attrs.get("checkpoint_version")
             if version != 2:
                 raise ValueError(f"checkpoint format v{version} is not supported by this Polarism version; supported: 2")
-            if h5.attrs["reservoir_type"] != self.cfg.reservoir.reservoir_type:
-                raise ValueError("reservoir type mismatch")
-            if h5.attrs["dt"] != self.cfg.solver.dt:
-                raise ValueError("checkpoint dt mismatch")
+            if "config_json" not in h5.attrs or "config_signature_json" not in h5.attrs:
+                raise ValueError("checkpoint is missing a config signature; create a new checkpoint with this Polarism version")
             saved_config = json.loads(h5.attrs["config_json"])
+            saved_signature = json.loads(h5.attrs["config_signature_json"])
+            saved_members = saved_signature["members"]
+            if (saved_members is None) != (self._member_configs is None):
+                raise ValueError("checkpoint scalar/batched member configuration mismatch")
+            if bool(h5.attrs["batched"]) != self._batched or int(h5.attrs.get("member_count", -1)) != self.state.batch_size:
+                raise ValueError("checkpoint scalar/batched member count mismatch")
+            if saved_members is not None and len(saved_members) != len(self._member_configs):
+                raise ValueError("checkpoint member count mismatch")
+            if self._seed_drawn:
+                drawn = self.cfg.noise.seed
+                self.cfg.noise.seed = saved_config["noise"]["seed"]
+                for member, saved in zip(self._member_configs or [], saved_members or []):
+                    if member.noise.seed == drawn:
+                        member.noise.seed = saved["noise"]["seed"]
+                self._seed_drawn = False
+            current_signature = {
+                "config": _config_signature(asdict(self.cfg)),
+                "members": [_config_signature(asdict(member)) for member in self._member_configs]
+                if self._member_configs is not None else None,
+                "overrides": self._member_overrides,
+            }
+            differences = _differing_paths(saved_signature["config"], current_signature["config"])
+            if saved_members is not None:
+                differences.extend(_differing_paths(saved_members, current_signature["members"], "members"))
+                differences.extend(_differing_paths(saved_signature["overrides"],
+                                                 current_signature["overrides"], "member_overrides"))
+            if differences:
+                raise ValueError("checkpoint configuration differs: " + ", ".join(differences))
             saved_adaptive = bool(saved_config["solver"].get("adaptive", False))
             if saved_adaptive != self.cfg.solver.adaptive or ("step_controller" in h5) != self.cfg.solver.adaptive:
                 raise ValueError("checkpoint adaptive mode mismatch")
             controller_state = dict(h5["step_controller"].attrs) if saved_adaptive else None
-            saved_noise = saved_config["noise"]
-            if saved_config.get("stop", asdict(self.cfg.stop)) != asdict(self.cfg.stop):
-                raise ValueError("checkpoint stop config mismatch")
-            if saved_config.get("result", {}).get("accumulators", {}) != self.cfg.result.accumulators:
-                raise ValueError("checkpoint accumulator config mismatch")
             accumulated = h5.get("accumulators")
-            if set(accumulated or ()) != set(self._accumulators):
-                raise ValueError("checkpoint accumulators mismatch")
-            if self._seed_drawn:
-                drawn = self.cfg.noise.seed
-                self.cfg.noise.seed = saved_noise["seed"]
-                saved_members = json.loads(h5.attrs.get("member_configs_json", "[]"))
-                for member, saved in zip(self._member_configs or [], saved_members):
-                    if member.noise.seed == drawn:
-                        member.noise.seed = saved["noise"]["seed"]
-                self._seed_drawn = False
-            relevant_noise = ("enabled", "seed", "stochastic", "stochastic_strength")
-            if (self._member_configs is None and any(
-                    saved_noise[name] != getattr(self.cfg.noise, name)
-                    for name in relevant_noise)):
-                raise ValueError("checkpoint noise config mismatch")
-            if self._member_configs is not None:
-                expected = json.dumps([
-                    {name: asdict(member)[name] for name in ("physics", "laser", "potential", "drive", "noise")}
-                    for member in self._member_configs
-                ], sort_keys=True)
-                if h5.attrs.get("member_configs_json") != expected:
-                    raise ValueError("checkpoint member physics, pump, potential or drive mismatch")
             field = h5["field"][:]
             shape = field.shape
             if int(h5.attrs["ndim"]) != self.grid.ndim or tuple(h5.attrs["shape"]) != self.grid.shape:
@@ -867,8 +1072,6 @@ class SimulationController:
             t0 = float(h5.attrs["t0"])
             if step < 0 or not np.isfinite(t) or not np.isfinite(t0) or t != t0 + step * self.cfg.solver.dt:
                 raise ValueError("checkpoint time and step mismatch")
-            source_precision = saved_config["solver"]["precision"]
-            precision_changed = source_precision != self.cfg.solver.precision
             field_k = h5["field_k"][:] if "field_k" in h5 else None
             if field_k is not None and field_k.shape != shape:
                 raise ValueError("checkpoint spectral batch shape mismatch")
@@ -888,23 +1091,22 @@ class SimulationController:
                 raise ValueError("checkpoint steady-state check step mismatch")
             accumulator_states = {}
             for name, group in (accumulated.items() if accumulated is not None else ()):
+                if name not in self._accumulators or saved_config.get("result", {}).get("accumulators", {}).get(name) != self.cfg.result.accumulators.get(name):
+                    continue
                 accumulator_states[name] = {
                     "samples": int(group.attrs["samples"]),
                     "t_first": None if np.isnan(group.attrs["t_first"]) else float(group.attrs["t_first"]),
                     "t_last": None if np.isnan(group.attrs["t_last"]) else float(group.attrs["t_last"]),
                     **{key: dataset[:] for key, dataset in group.items()},
                 }
-            if precision_changed:
-                warnings.warn("checkpoint precision differs; casting state", UserWarning, stacklevel=2)
-        dtype = complex_dtype(self.xp, self.cfg.solver.precision) if precision_changed else None
         self.state.batch_size = shape[0]
         self.state.batched = batched
-        self.state.field = self.xp.asarray(field, dtype=dtype).copy()
+        self.state.field = self.xp.asarray(field).copy()
         self.state.t = t
         self.state.t0 = t0
         self.state.step = step
         self._state_shape_explicit = True
-        self._restore_reservoir(fields, cast=precision_changed)
+        self._restore_reservoir(fields, cast=False)
         self.stop_times = stop_times.copy()
         self._steady_last_step = steady_last_step
         self._steady_norm = np.asarray(steady_norm).copy() if steady_norm is not None else None
@@ -913,7 +1115,7 @@ class SimulationController:
             self._accumulators[name].load_state_dict(values)
         self._resumed = True
         if field_k is not None:
-            self.state.field_k = self.xp.asarray(field_k, dtype=dtype).copy()
+            self.state.field_k = self.xp.asarray(field_k).copy()
         self.model = self._make_model()
         self.solver = create_solver(self.cfg, self.grid, self.model)
         if controller_state is not None:
@@ -924,7 +1126,14 @@ class SimulationController:
 
     @property
     def step_statistics(self):
-        """Return adaptive trial counts and accepted step sizes."""
+        """Access accepted step sizes and trial counts for adaptive runs.
+
+        Returns
+        -------
+        object or None
+            StepController statistics for an adaptive solver, or None for
+            fixed-step integration; time step values are in ps.
+        """
         return self._step_controller().statistics if self.cfg.solver.adaptive else None
 
     def _step_controller(self):
@@ -937,18 +1146,28 @@ class SimulationController:
     def _make_model(self) -> Model:
         """Collect solver inputs and optional stochastic noise."""
         cfg = self.cfg
-        physics = BatchPhysics(cfg.physics, self._batch_physics, self.xp,
-                               cfg.solver.precision, ndim=self.grid.ndim)
+        physics = BatchPhysics(
+            (self._member_configs or [cfg])[0].physics,
+            self._batch_physics, self.xp, cfg.solver.precision,
+            ndim=self.grid.ndim,
+            members=len(self._member_configs) if self._member_configs else None)
         noise = None
         if cfg.noise.enabled and cfg.noise.stochastic == "wigner" and any(
             member.noise.stochastic_strength > 0
             for member in (self._member_configs or [cfg])
         ):
-            noise = NoiseApplier(cfg, self.grid, self._member_configs)
+            noise = NoiseApplier(
+                cfg, self.grid, self._member_configs,
+                absorption_rate=self.boundary_condition.absorption.density_loss_rate(),
+            )
         terms = tuple(available_terms.lookup(name)(params, self.grid, physics)
                       for name, params in cfg.terms.items())
-        dispersion = available_dispersions.lookup(cfg.physics.dispersion)()
         members = self._member_configs or [cfg]
+        extra_noise = None
+        if noise is not None and (any(term.category == "rate" for term in terms)
+                                  or any(member.physics.kinetic_relaxation_eta != 0 for member in members)):
+            extra_noise = ExtraVacuumNoise(cfg, self.grid, members, terms)
+        dispersion = available_dispersions.lookup(cfg.physics.dispersion)()
         drive = None
         if cfg.drive.enabled:
             spatial = []
@@ -983,7 +1202,7 @@ class SimulationController:
                      self._potential_static if self._potential_dynamic else None,
                      self._potential_cap if self._potential_dynamic else None,
                      potential_envelope, pump_weights,
-                     getattr(self.reservoir, "components", 1))
+                     getattr(self.reservoir, "components", 1), extra_noise)
 
     def _member_envelope(self, specs):
         """Build one scalar envelope or a member-broadcast coefficient."""
@@ -995,10 +1214,20 @@ class SimulationController:
         return lambda t: self.xp.asarray([envelope(t) for envelope in envelopes], dtype=dtype).reshape(shape)
 
     def run(self) -> None:
-        """Run the simulation loop."""
+        """Advance the model through its configured duration.
+
+        The loop records scheduled results, evaluates stop conditions,
+        runs event predicates, and writes configured checkpoints.
+
+        Raises
+        ------
+        ValueError
+            If a restored step exceeds total_time; time-multiple
+            validation errors from schedule setup propagate.
+        """
         self.pump_field.lasers = self.lasers
         dt = self.cfg.solver.dt
-        n_steps = round(self.cfg.solver.total_time / dt)
+        n_steps = _validate_time_multiple("solver.total_time", self.cfg.solver.total_time, dt)
         if self.state.step > n_steps:
             raise ValueError("checkpoint step exceeds configured total_time")
         interval = (_validate_time_multiple("checkpoint.every", self.cfg.checkpoint.every, dt)
@@ -1069,13 +1298,13 @@ class SimulationController:
                 while step < n_steps and not self._stop_requested and not (stopping_active and np.isfinite(self.stop_times).all()):
                     recording = (
                         self.storage_visitor is not None
-                        or self.animation_visitor is not None
                         or any(
                             not isinstance(visitor, VisualizationVisitor)
+                            and id(visitor) not in self.results_manager._disabled_visitor_ids
                             for visitor in self.results_manager.visitors
                         )
                     )
-                    if self.visualizer is not None:
+                    if self.visualizer is not None and not self.visualizer._disabled:
                         end = step + 1
                     elif recording:
                         end = min(n_steps, ((step // save_steps) + 1) * save_steps)
@@ -1096,7 +1325,8 @@ class SimulationController:
                     t_after = self.state.t
                     should_save = recording and step % save_steps == 0
                     should_viz = (
-                        self.visualizer is not None and t_after >= self.next_viz_time
+                        self.visualizer is not None and not self.visualizer._disabled
+                        and t_after >= self.next_viz_time
                     )
 
                     if self.visualizer is not None and self.visualizer._closed:
@@ -1108,6 +1338,7 @@ class SimulationController:
 
                     should_animate = (
                         self.animation_visitor is not None
+                        and id(self.animation_visitor) not in self.results_manager._disabled_visitor_ids
                         and step % save_steps == 0
                     )
 
@@ -1121,8 +1352,19 @@ class SimulationController:
                     if steady_interval and step % steady_interval == 0 and self._steady_last_step != step:
                         self._check_steady_state()
                     stopped = stopping_active and np.isfinite(self.stop_times).all()
-                    if should_save or should_viz or should_animate or stopped and recording:
-                        self._record_results(t_after)
+                    if should_save or should_viz or should_animate or (stopped and recording):
+                        save_due = should_save or (stopped and recording)
+                        self._record_visitors = [
+                            visitor for visitor in self.results_manager.visitors
+                            if (isinstance(visitor, VisualizationVisitor) and should_viz)
+                            or (visitor is self.animation_visitor and should_animate)
+                            or (visitor is not self.animation_visitor
+                                and not isinstance(visitor, VisualizationVisitor) and save_due)
+                        ]
+                        try:
+                            self._record_results(t_after)
+                        finally:
+                            self._record_visitors = None
                         if should_viz:
                             self.next_viz_time += self.cfg.result.real_time_refresh_interval
                     if interval and step % interval == 0:
@@ -1183,13 +1425,14 @@ class SimulationController:
     def _record_results(self, t: float) -> None:
         """Evaluate the pump and send the current state to result visitors."""
         P_total = self._compute_total_pump(t)
-        if self._batched and P_total.ndim == 4:
+        if self._batched and P_total.shape == (self.state.batch_size, 1, *self.grid.shape):
             P_total = P_total[:, 0]
         scalar_groups = self._get_scalar_groups()
         if self._batched:
             self.pump_field.last_components = []
         self.results_manager.step(
             t,
+            visitors=self._record_visitors,
             state=self.state,
             grid=self.grid,
             P_total=P_total,

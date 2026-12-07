@@ -552,9 +552,9 @@ def test_unbatched_cuda_kernel_sources_match_release():
     hashes = [hashlib.sha256(source.encode()).hexdigest() for source in
               build_kernel_source_1d("periodic", "double", "single")]
     assert hashes == [
-        "aec7bb2786cf538bee940716e68dde05ff49eeba75a633d67d9dc21a6105eb14",
-        "a1af56182692411167496467438de2d585ae5ccb57113db12572856bd5c07476",
-        "0ccb24f0c4ce9d7cbcbbf667055a06d4ac9eb291dfc44e427b3dcf118232995a",
+        "2d7dc2e6b527cf58b358fa5482190aac23107c9c01e9e68d4e5c2482cb398c1e",
+        "c8a86744a79c9d7713ce72ce1fa35375ad08238c43bc707454cce8fd2c4c5930",
+        "b287952c51b74d2c050e80f994500300df387c03e1df053099c15b01b4492819",
     ]
     tiled_hashes = [hashlib.sha256(build_tiled_kernel_source(
         "periodic", "double", "single", "five-point", 16, 16, True,

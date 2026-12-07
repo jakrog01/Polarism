@@ -202,7 +202,7 @@ def test_sweep_member_and_weighted_mean(tmp_path):
         np.testing.assert_allclose(g2(results.mean("density_mean"),
                                       results.mean("density_squared_mean")),
                                    g2(np.mean(values, axis=0), results.mean("density_squared_mean")))
-        assert g1(results.mean("momentum_distribution")).shape == values[0].shape
+        assert g1(results.mean("momentum_distribution"), ndim=2).shape == values[0].shape
 
 
 @pytest.mark.parametrize("name,params", [

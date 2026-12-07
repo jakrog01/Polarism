@@ -17,7 +17,8 @@ class MySolver(AbstractSolver):
     capabilities = SolverCapabilities(ndim={1, 2}, kinetic_relaxation=True,
                                       description="Example solver")
 
-    def step(self, model, state, dt):
+    def step(self, model, state, dt=None):
+        dt = self.fixed_step_dt(dt)
         rate, reservoir_rates = model.rhs(
             state.field, model.reservoir.get_state(), state.t
         )
@@ -36,11 +37,14 @@ class MySolver(AbstractSolver):
 `SolverClass(config, grid, model)`. `model.physics` is `BatchPhysics`, whose
 `get(name)` returns a scalar or an array broadcast across batch members.
 
-`step(model, state, dt)` returns a frozen `StepReport`. Fixed-step solvers return
+`step(model, state, dt=None)` returns a frozen `StepReport`. Fixed-step solvers
+must call `self.fixed_step_dt(dt)` before touching the state or reservoir. It
+returns `config.solver.dt` for `None` or an equal value, and raises `ValueError`
+for any other value. Fixed-step solvers return
 the shared `ACCEPTED` object. An accepted step updates `state.step` and sets
 `state.t = state.t0 + state.step * dt`; this keeps stage times stable through
 chunked runs and checkpoint resume. `state.field` and reservoir fields use
-`(B, 1, *S)` arrays, with `S=(nx,)` or `(ny, nx)`. Assigning `state.field`
+`(B, C, *S)` arrays, with `C` equal to 1 or 2 and `S=(nx,)` or `(ny, nx)`. Assigning `state.field`
 invalidates its spectral cache.
 
 Adaptive solvers declare `capabilities.adaptive=True` and provide an embedded
@@ -53,17 +57,29 @@ finite normalized error and optionally a proposed next trial size. When
 driver counts schedule ticks and sets the final tick time. Adaptive solvers
 must route `advance` through that driver.
 
+An overflowing IFRK adaptive trial reports a finite rejection error of
+`1e300` and leaves the state unchanged. The controller clamps the next trial
+factor to its minimum for this value.
+
 The inherited `advance(model, state, n_steps)` calls `step` and applies
-`model.noise` after each accepted step. Override `advance` only when a solver
-can combine multiple steps efficiently. The override owns the same time and
-step updates, and must apply stochastic noise at the end of each completed
-step. Pump samples come from `model.pump(t)` at the method's stage times.
+`model.noise` after each accepted step unless the solver sets
+`injects_noise = True`. That flag means `step` or an overridden `advance`
+inserts noise at the solver's defined point within every completed step.
+An override owns the time and step updates. Pump samples come from
+`model.pump(t)` at the method's stage times.
 
 `model.rhs(field, reservoir_fields, t, out=None)` is the finite difference
 reference derivative. It includes the configured potential, interactions,
-reservoir blueshifts and gain, decay, kinetic relaxation, configured extra
-[terms](terms.md), and reservoir rates. A simple plugin can use it directly. A solver with fused kernels can
+reservoir blueshifts and gain, decay, kinetic relaxation, coherent drive and its
+rotating-frame energy, configured extra [terms](terms.md), and reservoir rates.
+For spinors it also includes opposite-spin interactions, Zeeman splitting, and
+TE–TM coupling. A simple plugin can use it directly. A solver with fused kernels can
 read model components and use its own stage implementation.
+
+CUDA solver device caches may retain converted potential and pump arrays by
+object identity across `advance` calls. Replace the model's potential or pump
+array object to change its values; do not modify those arrays in place between
+calls.
 
 ## Capabilities
 
@@ -71,22 +87,25 @@ The controller checks `SolverClass.capabilities` during validation. The frozen
 `SolverCapabilities` fields describe component counts, dimensions, grid
 boundaries, built-in reservoirs, plugin reservoir support, potential, kinetic
 relaxation, dispersion, stochastic noise, adaptive stepping, coherent drive,
-quantitative reservoir support, and a description. Every field has a
+time-dependent potential, CUDA optimization, quantitative reservoir support,
+and a description. Every field has a
 conservative default (one component, 2D, periodic grid, all built-in
 reservoirs through the generic interface, parabolic dispersion, both noise
-modes, no kinetic relaxation), so declare only what differs. Set-valued
-fields accept plain sets. Declare only modes that your solver actually
+modes, no kinetic relaxation, no coherent drive, and no time-dependent
+potential), so declare only what differs. Set-valued fields accept plain sets
+but reject bare strings. Declare only modes that your solver actually
 implements. A plugin with no declaration receives a
 warning and conservative defaults: one component, 2D periodic grid, generic
 reservoir interface, parabolic dispersion, no kinetic relaxation.
 
-`terms` (default `True`) says whether the solver adds the [extra
+`cuda` (default `False`) marks an optimized CUDA solver and controls GPU selection warnings. `time_dependent_potential` (default `False`) declares support for a nonconstant potential envelope. `terms` (default `True`) says whether the solver adds the [extra
 terms](terms.md) from `cfg.terms`; a solver that integrates with `model.rhs`
 gets them automatically, and a solver with its own kernels declares
 `terms=False` until it implements them. `dispersion` lists the
 [dispersion](dispersion.md) names the solver accepts, or `{"*"}` when it builds
 its kinetic propagator from `model.dispersion.energy(grid, model.physics)` for
-every registered kind. Validation rejects a configuration outside either
+scalar fields and `model.dispersion.matrix(grid, model.physics, 2)` for spinor
+fields, for every registered kind. Validation rejects a configuration outside either
 declaration.
 
 `custom_reservoirs` is `"quantitative"`, `"diagnostic"`, or `"unsupported"`.

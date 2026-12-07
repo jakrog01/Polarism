@@ -15,7 +15,24 @@ if TYPE_CHECKING:
 
 @register_grid("periodic")
 class PeriodicGrid:
-    """Store a periodic one- or two-dimensional simulation grid."""
+    """Store centered coordinates on a periodic grid.
+
+    The periodic endpoint is excluded; spatial operators wrap across
+    opposite edges.
+
+    Attributes
+    ----------
+    shape : tuple[int, ...]
+        Spatial shape (nx,) or (ny, nx).
+    X, Y : numpy.ndarray or cupy.ndarray
+        Coordinates in um; Y exists in 2D.
+    dx, dy : float
+        Grid spacings in um; dy exists in 2D.
+    kx, ky, KX, KY : numpy.ndarray or cupy.ndarray
+        Fourier frequency coordinates in 1/um; y arrays exist in 2D.
+    k_squared : numpy.ndarray or cupy.ndarray
+        Squared frequency magnitude in 1/um^2.
+    """
     boundary = "periodic"
     nx: int
     ny: int
@@ -33,13 +50,20 @@ class PeriodicGrid:
     k_squared: Union["np.ndarray", "cp.ndarray"]
 
     def __init__(self, cfg: GridParameters):
-        """Set up coordinates and Fourier frequencies."""
+        """Set up coordinates and Fourier frequencies.
+
+        Uses the configured model and grid state.
+
+        Parameters
+        ----------
+        cfg : GridParameters
+            Configuration values for this grid or potential."""
         xp = compute_engine.xp
 
         self.ndim = cfg.ndim
         self.nx = cfg.nx
         self.lx = cfg.lx
-        self.grid_type = "periodic"
+        self.grid_type = cfg.grid_type
 
         self.dx = self.lx / self.nx
         if self.ndim == 1:

@@ -1,6 +1,7 @@
 """CUDA RK4 solver kernels and driver code."""
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Callable, Union
 
 from polarism.compute_engine import has_full_rate_fp64
@@ -41,7 +42,7 @@ _PERIODIC_NEIGHBORS = """
 """
 
 _KERNEL_RHS_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs(
+extern "C" __global__ void gpe_rhs(
     const {REAL}* __restrict__ psi,
     const {REAL}* __restrict__ nR,
     const {REAL}* __restrict__ V_re,
@@ -87,7 +88,7 @@ extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs(
 """
 
 _KERNEL_FUSED_STAGE_RHS_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void {KERNEL_NAME}(
+extern "C" __global__ void {KERNEL_NAME}(
     const {REAL}* __restrict__ psi0,
     const {REAL}* __restrict__ k_psi,
     const {REAL}* __restrict__ nR0,
@@ -154,7 +155,7 @@ extern "C" __global__ {LAUNCH_BOUNDS} void {KERNEL_NAME}(
 """
 
 _KERNEL_RHS_DOUBLE_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs_double(
+extern "C" __global__ void gpe_rhs_double(
     const {REAL}* __restrict__ psi,
     const {REAL}* __restrict__ nA,
     const {REAL}* __restrict__ nI,
@@ -206,7 +207,7 @@ extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs_double(
 """
 
 _KERNEL_FUSED_STAGE_RHS_DOUBLE_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void {KERNEL_NAME}(
+extern "C" __global__ void {KERNEL_NAME}(
     const {REAL}* __restrict__ psi0,
     const {REAL}* __restrict__ k_psi,
     const {REAL}* __restrict__ nA0,
@@ -286,7 +287,7 @@ extern "C" __global__ {LAUNCH_BOUNDS} void {KERNEL_NAME}(
 """
 
 _KERNEL_RHS_QDOUBLE_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs_qdouble(
+extern "C" __global__ void gpe_rhs_qdouble(
     const {REAL}* __restrict__ psi,
     const {REAL}* __restrict__ nR,
     const {REAL}* __restrict__ nI,
@@ -338,7 +339,7 @@ extern "C" __global__ {LAUNCH_BOUNDS} void gpe_rhs_qdouble(
 """
 
 _KERNEL_FUSED_STAGE_RHS_QDOUBLE_TEMPLATE = r"""
-extern "C" __global__ {LAUNCH_BOUNDS} void {KERNEL_NAME}(
+extern "C" __global__ void {KERNEL_NAME}(
     const {REAL}* __restrict__ psi0,
     const {REAL}* __restrict__ k_psi,
     const {REAL}* __restrict__ nR0,
@@ -458,7 +459,7 @@ def _core_cuda_snippets(reservoir_type: str, real_type: str):
     return " + ".join(energy), rate, relax
 
 
-def _wigner_arguments(real_type: str, graph: bool) -> str:
+def _wigner_arguments(real_type: str, graph: bool, absorption: bool = False) -> str:
     """Return the inputs shared by flat and tiled Wigner kernels."""
     step_decl = ("const unsigned long long* __restrict__ noise_step_base, "
                  "const unsigned int noise_step_offset" if graph else
@@ -469,11 +470,13 @@ def _wigner_arguments(real_type: str, graph: bool) -> str:
         f"const {real_type}* __restrict__ noise_scattering, "
         f"const {real_type}* __restrict__ noise_strength, "
         f"const {real_type} noise_dt_over_4v, {step_decl}"
+        + (f", const {real_type}* __restrict__ noise_absorption_rate" if absorption else "")
     )
 
 
 def _wigner_increment(real_type: str, active: str, member: str, cell: str,
-                      output_index: str, graph: bool, tiled: bool = False) -> str:
+                      output_index: str, graph: bool, tiled: bool = False,
+                      absorption: bool = False) -> str:
     """Generate the same Philox and Box-Muller increment for either RK4 path."""
     precision = "single" if real_type == "float" else "double"
     step = ("noise_step_base[0] + noise_step_offset" if graph else "noise_step")
@@ -493,6 +496,7 @@ def _wigner_increment(real_type: str, active: str, member: str, cell: str,
                  if tiled else f"psi_out[2*{output_index}] +=")
     output_im = (f"psi_out[2*{output_index}+1] = psi_final_im +"
                  if tiled else f"psi_out[2*{output_index}+1] +=")
+    rate = (f" + noise_absorption_rate[{cell}]" if absorption else "")
     return f"""
     const int noise_member = {member};
     const unsigned long long seed = noise_seeds[noise_member];
@@ -508,7 +512,7 @@ def _wigner_increment(real_type: str, active: str, member: str, cell: str,
     {real_type} sn, cs;
     {sincos_fn}(angle, &sn, &cs);
     {real_type} sigma = {sqrt_fn}(noise_strength[noise_member] *
-        (noise_gamma[noise_member] + noise_scattering[noise_member] * {active})
+        (noise_gamma[noise_member]{rate} + noise_scattering[noise_member] * {active})
         * noise_dt_over_4v);
     {output_re} sigma * radius * cs;
     {output_im} sigma * radius * sn;
@@ -516,24 +520,25 @@ def _wigner_increment(real_type: str, active: str, member: str, cell: str,
 
 
 def _fused_noise_source(source: str, real_type: str, reservoir_type: str,
-                        batched: bool, graph: bool) -> str:
+                        batched: bool, graph: bool, absorption: bool = False) -> str:
     """Append the Philox Wigner increment to a final-stage flat kernel."""
     from polarism.noise.philox import cuda_source
 
     precision = "single" if real_type == "float" else "double"
     philox = cuda_source(precision).split('extern "C" __global__ void philox_words', 1)[0]
     header, body = source.split(") {", 1)
-    header += ", " + _wigner_arguments(real_type, graph)
+    header += ", " + _wigner_arguments(real_type, graph, absorption)
     active = {"single": "nR_out[tid]", "double": "nA_out[tid]",
               "quadratic-double": "nR_out[tid]", "none": f"({real_type})0"}[reservoir_type]
     member = "member" if batched else "0"
     cell = "spatial" if batched else "tid"
-    increment = _wigner_increment(real_type, active, member, cell, "tid", graph)
+    increment = _wigner_increment(real_type, active, member, cell, "tid", graph,
+                                  absorption=absorption)
     return philox + header + ") {" + body.rsplit("\n}", 1)[0] + increment + "}\n"
 
 
 def _tiled_wigner_source(source: str, real_type: str, reservoir_type: str,
-                         batched: bool, graph: bool) -> str:
+                         batched: bool, graph: bool, absorption: bool = False) -> str:
     """Fuse a Wigner increment into each final tiled cell write."""
     import re
 
@@ -543,7 +548,7 @@ def _tiled_wigner_source(source: str, real_type: str, reservoir_type: str,
     philox = cuda_source(precision).split('extern "C" __global__ void philox_words', 1)[0]
     start = source.index('extern "C" __global__ void tiled_step')
     header, body = source[start:].split(") {", 1)
-    header += ", " + _wigner_arguments(real_type, graph)
+    header += ", " + _wigner_arguments(real_type, graph, absorption)
     for suffix, variable in (("", "re"), ("+1", "im")):
         pattern = rf"(?m)^(\s*)psi_out\[2\*gid{re.escape(suffix)}\] = (.*);$"
         replacement = rf"\1{real_type} psi_final_{variable} = \2;"
@@ -558,7 +563,7 @@ def _tiled_wigner_source(source: str, real_type: str, reservoir_type: str,
         raise ValueError("tiled reservoir final write not found")
     increment = _wigner_increment(real_type, active,
                                   "member" if batched else "0", "gid", "gid",
-                                  graph, tiled=True)
+                                  graph, tiled=True, absorption=absorption)
     body = body[:anchor.end()] + increment + body[anchor.end():]
     return philox + source[:start] + header + ") {" + body
 
@@ -637,6 +642,7 @@ def _extend_cuda_source(source: str, real_type: str, reservoir_type: str,
                                    f"{declaration_name}[{position}];\n")
     header, body = source.split(") {", 1)
     header += ", " + ", ".join(declarations)
+    inv_hbar = "inv_hbar_member" if re.search(r"\binv_hbar_member\b", body) else "inv_hbar"
     values_index = "(feature_index*feature_members+member)*3"
     locals_ = (
         f"    const int cell = {cell};\n"
@@ -663,8 +669,11 @@ def _extend_cuda_source(source: str, real_type: str, reservoir_type: str,
             value = value.replace(f"V_re[{index}]",
                                   f"(V_re[{index}] * potential_scale + V_cap_re[{index}])")
         if category == "rate" and varying_potential:
-            value = value.replace(f"v_im_scale * V_im[{index}] * inv_hbar",
-                                  f"(V_im[{index}] * potential_scale + V_cap_im[{index}]) * inv_hbar")
+            static_rate = f"v_im_scale * V_im[{index}] * {inv_hbar}"
+            if static_rate not in value:
+                raise ValueError("CUDA potential rate expression not found")
+            value = value.replace(static_rate,
+                                  f"(V_im[{index}] * potential_scale + V_cap_im[{index}]) * {inv_hbar}")
         if category == "energy" and drive:
             value += " - drive_energy[tid]"
         chosen = energy_terms if category == "energy" else rate_terms
@@ -682,10 +691,12 @@ def _extend_cuda_source(source: str, real_type: str, reservoir_type: str,
         if count != 1:
             raise ValueError(f"CUDA {name} expression not found")
     if drive:
-        body = body.replace("relax * lap_re;",
-                            "relax * lap_re + inv_hbar * drive_scale * drive_im[tid];")
-        body = body.replace("relax * lap_im;",
-                            "relax * lap_im - inv_hbar * drive_scale * drive_re[tid];")
+        for part, sign, source_part in (("re", "+", "im"), ("im", "-", "re")):
+            marker = f"relax * lap_{part};"
+            if body.count(marker) != 1:
+                raise ValueError("CUDA drive insertion point not found")
+            body = body.replace(marker, f"relax * lap_{part} {sign} {inv_hbar} * drive_scale"
+                                        f" * drive_{source_part}[tid];")
     return header + ") {" + body
 
 
@@ -775,18 +786,60 @@ def _build_laplacian_code(
     )
 
 
+def _replace_once(source: str, old: str, new: str) -> str:
+    """Replace a template marker that must occur exactly once.
+
+    Raises
+    ------
+    ValueError
+        If ``old`` does not occur exactly once in ``source``.
+    """
+    if source.count(old) != 1:
+        raise ValueError(f"CUDA template marker not found exactly once: {old.strip()!r}")
+    return source.replace(old, new)
+
+
+def _spinor_nine_point_expression(centre, dn, up, rt, lt, ul, ur, dl, dr):
+    """Render the scalar nine-point operation order for a spinor tile."""
+    return (f"((real)4.0*({dn}+{up}+{rt}+{lt})"
+            f"+{ul}+{ur}+{dl}+{dr}-(real)20.0*{centre})*inv_6h2")
+
+
 def build_kernel_source_1d(
     bc_type: str,
     real_type: str = "double",
     reservoir_type: str = "single",
     laplacian_type: str = "five-point",
-    preamble: str = PREAMBLE_1D,
-    combine_preamble: str = "",
-    launch_bounds: str = "",
     batched: bool = False,
     physics_fields=(),
 ) -> tuple[str, str, str]:
-    """Build the RHS, intermediate stage, and final stage CUDA sources."""
+    """Build the RHS, intermediate stage, and final stage CUDA sources.
+
+    The third source evaluates stage four and writes the final state.
+    Pump scaling uses an explicitly rounded multiplication to match
+    the array produced by the laser without fused multiply-add contraction.
+
+    Parameters
+    ----------
+    bc_type : str
+        Boundary type, ``"periodic"`` or ``"closed-interval"``.
+    real_type : str, optional
+        CUDA scalar type, ``"double"`` or ``"float"``.
+    reservoir_type : str, optional
+        Reservoir template, ``"single"``, ``"double"``, or
+        ``"quadratic-double"``.
+    laplacian_type : str, optional
+        Finite-difference stencil selection.
+    batched : bool, optional
+        Whether generated indexing includes a batch axis.
+    physics_fields : iterable, optional
+        Physical constants supplied per batch member.
+
+    Returns
+    -------
+    tuple of str
+        Three CUDA source strings in RHS, stage, final-stage order.
+    """
     neighbor_code = (
         _NEUMANN_NEIGHBORS if bc_type == "closed-interval" else _PERIODIC_NEIGHBORS
     )
@@ -830,16 +883,13 @@ def build_kernel_source_1d(
         RESERVOIR_RHS=_reservoir_cuda_snippet(reservoir_type, real_type),
         REAL=real_type,
         NEIGHBOR_CODE=neighbor_code,
-        PREAMBLE=preamble,
-        LAUNCH_BOUNDS=launch_bounds,
+        PREAMBLE=PREAMBLE_1D,
         DIAG_NEIGHBORS=diag_neighbors,
         EXTRA_PSI_DIAG=extra_psi_diag,
         LAP_BLOCK_RHS=lap_block_rhs,
         LAP_BLOCK_FUSED=lap_block_fused,
     )
-    # Keep the former combine_preamble argument for positional callers. The
-    # third returned source now computes stage 4 and writes the final state.
-    _ = combine_preamble
+
     output_names = {"PSI_OUTPUT": "dpsi"}
     final_output_names = {"PSI_OUTPUT": "psi_out"}
     stage_reservoir = []
@@ -881,8 +931,8 @@ def build_kernel_source_1d(
                      ),
                      RESERVOIR_EPILOGUE="\n    ".join(final_reservoir),
                      **final_output_names)
-    # Round the pump product on its own (no FMA contraction) so the scaled
-    # envelope is bitwise equal to the pump array computed by the laser.
+
+
     mul = "__fmul_rn" if real_type == "float" else "__dmul_rn"
     sources = (rhs_tmpl.format(**fmt), fused_tmpl.format(**stage_fmt), fused_tmpl.format(**final_fmt))
     sources = tuple(s.replace("pump_scale * pump[tid]", f"{mul}(pump_scale, pump[tid])") for s in sources)
@@ -894,7 +944,32 @@ def build_kernel_source_1d(
 
 def build_flat_1d_sources(bc_type, real_type="double", reservoir_type="single",
                           batched=False, physics_fields=()):
-    """Generate flat one-dimensional kernels from the staged RK4 templates."""
+    """Flatten staged RK4 CUDA templates for a one-dimensional grid.
+
+    Parameters
+    ----------
+    bc_type : str
+        ``'periodic'`` or ``'closed-interval'`` stencil boundary.
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    reservoir_type : str
+        ``'single'``, ``'double'`` or ``'quadratic-double'`` model.
+    batched : bool
+        Whether to include per-member indexing.
+    physics_fields : tuple of str
+        Physics coefficients loaded separately for each batch member.
+
+    Returns
+    -------
+    tuple of str
+        Flat CUDA source for RHS, intermediate and final RK4 stages.
+
+    Raises
+    ------
+    ValueError
+        If expected template preamble or neighbors are absent, or a
+        two-dimensional access remains after flattening.
+    """
     import re
 
     sources = build_kernel_source_1d(
@@ -1021,35 +1096,6 @@ def _batch_staged_source(source, real_type, bc_type, laplacian_type,
     return head + ") {" + body
 
 
-def _tile_index(index: int, size: int, bc_type: str) -> int:
-    """Map a virtual halo coordinate to a grid coordinate."""
-    if bc_type == "periodic":
-        return index % size
-    period = 2 * (size - 1)
-    folded = index % period
-    return min(folded, period - folded)
-
-
-def _tile_halo_indices(nx: int, ny: int, tile_x: int, tile_y: int,
-                       block_x: int, block_y: int, bc_type: str):
-    """Emulate the grid indices loaded by a tile and its four-cell halo."""
-    import numpy as np
-
-    x = np.array([_tile_index(block_x * tile_x + i - 4, nx, bc_type)
-                  for i in range(tile_x + 8)])
-    y = np.array([_tile_index(block_y * tile_y + i - 4, ny, bc_type)
-                  for i in range(tile_y + 8)])
-    return y[:, None] * nx + x[None, :]
-
-
-def _tile_halo_indices_1d(nx: int, tile_x: int, block_x: int, bc_type: str):
-    """Emulate the grid indices loaded by a one-dimensional tile."""
-    import numpy as np
-
-    return np.array([_tile_index(block_x * tile_x + i - 4, nx, bc_type)
-                     for i in range(tile_x + 8)])
-
-
 def _tile_shared_bytes_1d(tile_x: int, real_type: str,
                           reservoir_type: str) -> int:
     fields = 3 if reservoir_type == "single" else 4
@@ -1099,9 +1145,42 @@ def build_tiled_1d_kernel_source(bc_type: str, real_type: str,
                                  reservoir_type: str, tile_x: int,
                                  complex_potential: bool, graph: bool = False,
                                  batched: bool = False, physics_fields=()) -> str:
-    """Build a whole-step one-dimensional kernel from the flat RHS."""
+    """Fuse all scalar RK4 stages into a tiled one-dimensional CUDA kernel.
+
+    Parameters
+    ----------
+    bc_type : str
+        ``'periodic'`` or ``'closed-interval'`` boundary.
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    reservoir_type : str
+        ``'single'``, ``'double'`` or ``'quadratic-double'`` model.
+    tile_x : int
+        Interior cells processed per CUDA block.
+    complex_potential : bool
+        Whether to load an imaginary potential contribution.
+    graph : bool
+        Whether coefficients are addressed through graph-friendly buffers.
+    batched : bool
+        Whether field and coefficients have a batch axis.
+    physics_fields : tuple of str
+        Per-member physics coefficient names.
+
+    Returns
+    -------
+    str
+        Whole-step CUDA kernel source with a shared-memory halo.
+
+    Raises
+    ------
+    ValueError
+        If the reservoir type has no tiled kernel, or expected flat RHS
+        preamble or neighbor expressions are absent.
+    """
     import re
 
+    if reservoir_type not in ("single", "double", "quadratic-double"):
+        raise ValueError(f"Tiled rk4-cuda kernels do not support reservoir_type={reservoir_type!r}")
     rhs_source = build_flat_1d_sources(bc_type, real_type, reservoir_type)[0]
     fields = ("nR",) if reservoir_type == "single" else (
         ("nA", "nI") if reservoir_type == "double" else ("nR", "nI")
@@ -1297,9 +1376,45 @@ def build_tiled_kernel_source(bc_type: str, real_type: str, reservoir_type: str,
                               laplacian_type: str, tile_x: int, tile_y: int,
                               complex_potential: bool, graph: bool = False,
                               batched: bool = False, physics_fields=()) -> str:
-    """Build a whole-step kernel from the staged RHS expressions."""
+    """Fuse scalar RK4 stages into a tiled two-dimensional CUDA kernel.
+
+    Parameters
+    ----------
+    bc_type : str
+        ``'periodic'`` or ``'closed-interval'`` stencil boundary.
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    reservoir_type : str
+        Built-in single, double or quadratic-double reservoir key.
+    laplacian_type : str
+        Configured finite-difference Laplacian stencil variant.
+    tile_x : int
+        Interior tile width in x cells.
+    tile_y : int
+        Interior tile height in y cells.
+    complex_potential : bool
+        Whether the potential has an imaginary gain/loss part.
+    graph : bool
+        Whether graph replay supplies coefficient buffers.
+    batched : bool
+        Whether state and coefficients carry a member axis.
+    physics_fields : tuple of str
+        Per-member physics coefficient names.
+
+    Returns
+    -------
+    str
+        Whole-step CUDA source with shared-memory tile and halo.
+
+    Raises
+    ------
+    ValueError
+        If the reservoir type has no tiled kernel.
+    """
     import re
 
+    if reservoir_type not in ("single", "double", "quadratic-double"):
+        raise ValueError(f"Tiled rk4-cuda kernels do not support reservoir_type={reservoir_type!r}")
     rhs_source = build_kernel_source_1d(
         bc_type, real_type, reservoir_type, laplacian_type
     )[0]
@@ -1536,7 +1651,28 @@ def _batch_tiled_source(source, real_type, physics_fields, parameter_names):
     return device + 'extern "C" __global__ void tiled_step' + header + marker + body
 
 
-def _auto_tune_block_size(kern_rhs, _N: int) -> int:
+def _require_int32_indexing(shape) -> None:
+    """Reject fields whose interleaved real index exceeds a signed 32-bit int.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        Complex field shape ``(batch, component, *space)``.
+
+    Raises
+    ------
+    ValueError
+        If ``2 * prod(shape)`` does not fit in a signed 32-bit index.
+    """
+    size = 1
+    for length in shape:
+        size *= int(length)
+    if 2 * size >= 2 ** 31:
+        raise ValueError(f"rk4-cuda kernels use 32-bit indices; field shape "
+                         f"{tuple(shape)} has too many cells")
+
+
+def _auto_tune_block_size(kern_rhs) -> int:
     """Pick a CUDA block size for the kernel."""
     candidates = [128, 256, 512]
     best_block = 256
@@ -1554,9 +1690,38 @@ def _auto_tune_block_size(kern_rhs, _N: int) -> int:
 
 
 def build_spinor_tiled_rhs_source(real_type: str, boundary: str,
-                                  tile_x: int, tile_y: int, terms=()) -> str:
-    """Build a two-field shared-memory stencil with corner halo samples."""
-    if real_type not in ("float", "double") or boundary not in ("periodic", "closed-interval"):
+                                  tile_x: int, tile_y: int, terms=(),
+                                  laplacian_type="five-point") -> str:
+    """Render a paired-field finite-difference RHS with corner halo cells.
+
+    Parameters
+    ----------
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    boundary : str
+        ``'periodic'`` wrap or ``'closed-interval'`` mirror boundary.
+    tile_x : int
+        Interior tile width in x cells.
+    tile_y : int
+        Interior tile height in y cells.
+    terms : sequence of ModelTerm
+        Optional local terms with CUDA argument snippets.
+    laplacian_type : str
+        Five-point or isotropic nine-point stencil.
+
+    Returns
+    -------
+    str
+        Spinor RHS CUDA source, including centered spatial stencils.
+
+    Raises
+    ------
+    ValueError
+        If the type or boundary is invalid, or a term requires an array
+        where a non-array CUDA argument was supplied.
+    """
+    if (real_type not in ("float", "double") or boundary not in ("periodic", "closed-interval")
+            or laplacian_type not in ("five-point", "isotropic-9pt")):
         raise ValueError("Invalid spinor CUDA stencil variant")
     periodic = 1 if boundary == "periodic" else 0
     source = f'''typedef {real_type} real;
@@ -1639,6 +1804,17 @@ extern "C" __global__ void spinor_tiled_rhs(
     }}
 }}
 '''
+    if laplacian_type == "isotropic-9pt":
+        value = _spinor_nine_point_expression(
+            "centre", *(f"scratch[plane+p{offset}]" for offset in
+                        ("+pitch", "-pitch", "+1", "-1", "-pitch-1",
+                         "-pitch+1", "+pitch-1", "+pitch+1")))
+        source = _replace_once(source, "    real lap[2][2], dif[2][2], crs[2][2];",
+                                "    const real inv_6h2 = inv_dx2 / (real)6.0;\n"
+                                "    real lap[2][2], dif[2][2], crs[2][2];")
+        source = _replace_once(source, "                crs[c][part] = (scratch[plane+p+pitch+1]",
+                                f"                lap[c][part] = {value};\n"
+                                "                crs[c][part] = (scratch[plane+p+pitch+1]")
     if not terms:
         return source
     import re
@@ -1671,7 +1847,7 @@ extern "C" __global__ void spinor_tiled_rhs(
                             "real inv_dx2, real inv_dy2, real inv_4dxdy, "
                             + ", ".join(declarations) + ") {")
     local = ("        real rho = densities[c], n_active = nr, n_inactive = ni;\n"
-             "        real psi_re = re, psi_im = im;\n"
+             "        real pre = re, pim = im, psi_re = re, psi_im = im;\n"
              "        real x = x_coords[cell], y = y_coords[cell];\n")
     if loads:
         local += "\n".join(loads) + "\n"
@@ -1688,9 +1864,38 @@ extern "C" __global__ void spinor_tiled_rhs(
 
 def build_spinor_tiled_stage_source(real_type, boundary, tile_x, tile_y,
                                      terms=(), graph=False,
-                                     varying_potential=False, drive=False):
-    """Build one paired field and reservoir RK derivative stage."""
-    source = build_spinor_tiled_rhs_source(real_type, boundary, tile_x, tile_y, terms)
+                                     varying_potential=False, drive=False,
+                                     laplacian_type="five-point"):
+    """Extend the paired-field RHS into one coupled RK4 derivative stage.
+
+    Parameters
+    ----------
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    boundary : str
+        Periodic wrap or closed-interval mirror convention.
+    tile_x : int
+        Interior shared-memory tile width in cells.
+    tile_y : int
+        Interior shared-memory tile height in cells.
+    terms : sequence of ModelTerm
+        Optional local CUDA term snippets.
+    graph : bool
+        Whether to read time coefficients from graph-replay buffers.
+    varying_potential : bool
+        Whether to load time-dependent potential values.
+    drive : bool
+        Whether to add the coherent drive contribution.
+    laplacian_type : str
+        Five-point or isotropic nine-point stencil.
+
+    Returns
+    -------
+    str
+        CUDA source for one field and reservoir derivative stage.
+    """
+    source = build_spinor_tiled_rhs_source(real_type, boundary, tile_x, tile_y, terms,
+                                           laplacian_type)
     source = source.replace("void spinor_tiled_rhs(", "void spinor_tiled_stage(")
     source = source.replace(
         "const real* field, const real* active, const real* inactive,",
@@ -1779,7 +1984,19 @@ def build_spinor_tiled_stage_source(real_type, boundary, tile_x, tile_y,
 
 
 def build_spinor_finish_source(real_type):
-    """Combine four paired field and reservoir derivatives."""
+    """Render the fourth-order weighted field and reservoir combination.
+
+    Parameters
+    ----------
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` scalar type.
+
+    Returns
+    -------
+    str
+        CUDA source applying weights ``(1, 2, 2, 1) / 6`` and clamping
+        completed reservoir densities to nonnegative values.
+    """
     return f'''typedef {real_type} real;
 extern "C" __global__ void spinor_finish(
     const real* field0, const real* k0, const real* k1, const real* k2, const real* k3,
@@ -1808,7 +2025,20 @@ _SPINOR_STEP_STAGES = {"whole": (0, 4), "first": (0, 2), "second": (2, 4)}
 
 
 def spinor_step_planes(reservoir_model: int, res_components: int) -> int:
-    """Count the shared-memory planes of one spinor state bank."""
+    """Size one shared-memory bank for paired field and reservoirs.
+
+    Parameters
+    ----------
+    reservoir_model : int
+        Built-in model identifier 0 through 3; 3 means no reservoir.
+    res_components : int
+        Number of separate reservoir components per field point.
+
+    Returns
+    -------
+    int
+        Four real/imaginary field planes plus reservoir density planes.
+    """
     return 4 + _SPINOR_STEP_RESERVOIR_PLANES[reservoir_model] * (
         res_components if reservoir_model != 3 else 0)
 
@@ -1819,7 +2049,28 @@ def _spinor_step_bytes(tile_x, tile_y, two_d, planes, real_type, halo):
 
 
 def choose_spinor_step_tile(real_type, two_d, planes, block_limit, sm_limit, halo):
-    """Pick the largest spinor step tile that fits shared memory."""
+    """Select the first candidate tile fitting device shared-memory limits.
+
+    Parameters
+    ----------
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` storage.
+    two_d : bool
+        Whether tiles include a y axis.
+    planes : int
+        Number of real shared-memory planes per state bank.
+    block_limit : int
+        Maximum shared-memory bytes per block.
+    sm_limit : int
+        Maximum shared-memory bytes per multiprocessor.
+    halo : int
+        Number of stencil halo cells on each side.
+
+    Returns
+    -------
+    tuple[int, int] or None
+        Tile dimensions in x and y cells, or None if none fits.
+    """
     candidates = ((32, 16), (32, 8), (16, 16), (16, 8), (8, 8)) if two_d else (
         (256, 1), (128, 1), (64, 1))
     for tile in candidates:
@@ -1835,7 +2086,7 @@ def choose_spinor_step_tile(real_type, two_d, planes, block_limit, sm_limit, hal
 def build_spinor_step_source(real_type, tile_x, tile_y, two_d, reservoir_model,
                              res_components, terms=(), graph=False,
                              varying_potential=False, drive=False, phase="whole",
-                             relaxation=True):
+                             relaxation=True, laplacian_type="five-point"):
     """Build a periodic spinor RK4 kernel covering stages of one step.
 
     ``whole`` runs all four stages with a four-cell tile halo. ``first`` runs
@@ -1846,10 +2097,53 @@ def build_spinor_step_source(real_type, tile_x, tile_y, two_d, reservoir_model,
     including the unread final store of ``first``. Guarding that store with
     the stage index made NVRTC 12.9 emit FP64 code that read unwritten shared
     memory when a thread covers more than one tile cell.
+
+    Parameters
+    ----------
+    real_type : str
+        CUDA ``'float'`` or ``'double'`` arithmetic.
+    tile_x : int
+        Interior tile width in x cells.
+    tile_y : int
+        Interior tile height in y cells.
+    two_d : bool
+        Whether to include y-axis halo and derivatives.
+    reservoir_model : int
+        Built-in reservoir model identifier 0 through 3.
+    res_components : int
+        Number of separately evolved reservoir components.
+    terms : sequence of ModelTerm
+        Optional extra CUDA local terms.
+    graph : bool
+        Whether replay buffers provide time-dependent coefficients.
+    varying_potential : bool
+        Whether to sample a time-varying potential.
+    drive : bool
+        Whether to include a coherent drive.
+    phase : str
+        ``'whole'``, ``'first'`` or ``'second'`` RK stage range.
+    relaxation : bool
+        Whether to include kinetic relaxation in field derivatives.
+    laplacian_type : str
+        Five-point or isotropic nine-point stencil.
+
+    Returns
+    -------
+    str
+        CUDA source for the selected whole or partial RK4 stage sequence.
+
+    Raises
+    ------
+    ValueError
+        If the type, reservoir model or phase is invalid, or a CUDA term has an invalid
+        array argument layout.
     """
     import re
 
-    if real_type not in ("float", "double") or phase not in _SPINOR_STEP_STAGES:
+    if (real_type not in ("float", "double") or phase not in _SPINOR_STEP_STAGES
+            or reservoir_model not in _SPINOR_STEP_RESERVOIR_PLANES
+            or laplacian_type not in ("five-point", "isotropic-9pt")
+            or (laplacian_type == "isotropic-9pt" and not two_d)):
         raise ValueError("Invalid spinor CUDA step variant")
     begin, end = _SPINOR_STEP_STAGES[phase]
     halo = end - begin
@@ -1886,6 +2180,17 @@ def build_spinor_step_source(real_type, tile_x, tile_y, two_d, reservoir_model,
             "+kinetic_y*sums_y[c][1]+beta_y*sums_y[other][1]" if two_d else ""))
         operator_im = ("-kinetic_x*sums_x[c][0]+beta_x*sums_x[other][0]" + (
             "-kinetic_y*sums_y[c][0]-beta_y*sums_y[other][0]" if two_d else ""))
+    if laplacian_type == "isotropic-9pt":
+        operator_definitions = (
+            "                const real lap_re = lap9[c][0], lap_im = lap9[c][1];\n"
+            "                const real diff_re = inv_dx2*sums_x[other][0]"
+            "-inv_dy2*sums_y[other][0];\n"
+            "                const real diff_im = inv_dx2*sums_x[other][1]"
+            "-inv_dy2*sums_y[other][1];\n")
+        relaxed = "+relaxed*lap_re" if relaxation else ""
+        operator_re = f"kinetic_h*lap_im{relaxed}-beta_h*diff_im"
+        operator_im = ("-kinetic_h*lap_re"
+                       + ("+relaxed*lap_im" if relaxation else "") + "+beta_h*diff_re")
     cross_definition = ("                const real cross_term = "
                         "c == 0 ? cross_coupling : -cross_coupling;\n" if two_d else "")
     cross_re = "+cross_term*crs[other][0]" if two_d else ""
@@ -1973,7 +2278,7 @@ def build_spinor_step_source(real_type, tile_x, tile_y, two_d, reservoir_model,
     extra_energy = extra_rate = ""
     if terms:
         extra = ("                const real rho = densities[c], n_active = nr, n_inactive = ni;\n"
-                 "                const real psi_re = re, psi_im = im;\n"
+                 "                const real pre = re, pim = im, psi_re = re, psi_im = im;\n"
                  "                const real x = x_coords[cell], y = y_coords[cell];\n")
         if loads:
             extra += "\n".join(loads) + "\n"
@@ -2191,17 +2496,49 @@ extern "C" __global__ void __launch_bounds__(256, 2) spinor_tiled_step(
         if stripped.startswith("for (int ") and "#pragma" not in unrolled[-1]:
             unrolled.append(line[:len(line) - len(stripped)] + "#pragma unroll")
         unrolled.append(line)
-    return "\n".join(unrolled)
+    rendered = "\n".join(unrolled)
+    if laplacian_type == "isotropic-9pt":
+        value = _spinor_nine_point_expression(
+            "centre", *(cell("plane", offset) for offset in
+                        ("+pitch", "-pitch", "+1", "-1", "-pitch-1",
+                         "-pitch+1", "+pitch-1", "+pitch+1")))
+        rendered = _replace_once(rendered, "    const real kinetic_x = kinetic_h*inv_dx2,",
+                                    "    const real inv_6h2 = inv_dx2 / (real)6.0;\n"
+                                    "    const real kinetic_x = kinetic_h*inv_dx2,")
+        rendered = _replace_once(rendered, "real sums_x[2][2], sums_y[2][2], crs[2][2];",
+                                    "real sums_x[2][2], sums_y[2][2], crs[2][2], lap9[2][2];")
+        rendered = _replace_once(rendered, "                    crs[c][part] = ",
+                                    f"                    lap9[c][part] = {value};\n"
+                                    "                    crs[c][part] = ")
+    return rendered
 
 
 @register_solver("rk4-cuda")
 class RK4CudaSolver(AbstractSolver):
-    """Generic fused RK4 CUDA solver with overridable kernel and launch hooks."""
+    """Integrate field and built-in reservoirs with fused CUDA RK4 kernels.
+
+    The scheme couples all four field and reservoir stages, giving fourth
+    order in time and centered second-order finite differences in space.
+    Scalar and spinor fields on 1D or 2D periodic or closed-interval grids
+    are supported. Steps advance field, reservoir state, time and tick.
+
+    Attributes
+    ----------
+    ndim : int
+        Number of spatial grid axes for scalar kernels.
+    nx, ny : int or None
+        Grid dimensions; ``ny`` is absent in 1D.
+    N : int
+        Number of spatial cells per member.
+    grid_type : str
+        ``'periodic'`` or ``'closed-interval'`` boundary.
+    """
     capabilities = SolverCapabilities(
         components=frozenset({1, 2}), ndim=frozenset({1, 2}),
         grid_types=frozenset({"periodic", "closed-interval"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
         custom_reservoirs="unsupported", potential=True,
         kinetic_relaxation=True, dispersion=frozenset({"parabolic"}), terms=True,
+        cuda=True,
         coherent_drive=True, time_dependent_potential=True,
         noise=frozenset({"none", "wigner"}),
         quantitative_reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -2209,8 +2546,41 @@ class RK4CudaSolver(AbstractSolver):
     )
 
     def __init__(self, config: Config, grid: SimulationGrid, model):
-        """Set up the rk 4 cuda solver."""
+        """Choose scalar or spinor CUDA kernels for the configured grid.
+
+        Parameters
+        ----------
+        config : Config
+            Solver precision, CUDA options, reservoir model and dt in ps.
+        grid : SimulationGrid
+            1D or 2D finite-difference grid with spacing in um.
+        model : Model
+            GPE model, component count and batched physics.
+
+        Raises
+        ------
+        ValueError
+            If reservoir or stencil configuration lacks a CUDA variant.
+        """
         super().__init__(config, grid, model)
+        laplacian = getattr(config.solver, "laplacian", "five-point")
+        if laplacian not in ("five-point", "isotropic-9pt"):
+            raise ValueError(
+                f"solver.laplacian='{laplacian}' is not recognised. "
+                "Valid values: 'five-point', 'isotropic-9pt'."
+            )
+        if laplacian == "isotropic-9pt" and grid.ndim == 1:
+            raise ValueError("solver.laplacian='isotropic-9pt' is not supported in 1D")
+        if laplacian == "isotropic-9pt":
+            rel_diff = abs(grid.dx - grid.dy) / max(grid.dx, grid.dy)
+            if rel_diff > 1e-8:
+                raise ValueError(
+                    f"solver.laplacian='isotropic-9pt' requires dx == dy, "
+                    f"got dx={grid.dx}, dy={grid.dy} (relative difference {rel_diff:.2e})."
+                )
+            if model.components == 2 and not hasattr(self.xp, "cuda"):
+                raise ValueError("solver.laplacian='isotropic-9pt' requires CUDA for spinor fields")
+        self._laplacian_type = laplacian
         self._spinor = model.components == 2
         if self._spinor:
             self._init_spinor(config, grid, model)
@@ -2256,43 +2626,13 @@ class RK4CudaSolver(AbstractSolver):
         self._g_I = self.batch_physics.get("g_I")
         self._R = self.batch_physics.get("R")
         self._gamma_C = self.batch_physics.get("gamma_C")
-        self._gamma_R = self.batch_physics.get("gamma_R")
         self._dt = config.solver.dt
         self._kinetic_relaxation_eta = self.batch_physics.get("kinetic_relaxation_eta")
-        self._reservoir_diffusion_I = self.batch_physics.get("reservoir_diffusion_I")
-        self._reservoir_diffusion_A = self.batch_physics.get("reservoir_diffusion_A")
-        self._reservoir_diffusion_R = self.batch_physics.get("reservoir_diffusion_R")
-
-        if self._reservoir_type == "double":
-            self._gamma_I = self.batch_physics.get("gamma_I")
-            self._gamma_A = self.batch_physics.get("gamma_A")
-            self._R_IA = self.batch_physics.get("R_IA")
-            self._R_AI = self.batch_physics.get("R_AI")
-        elif self._reservoir_type == "quadratic-double":
-            self._gamma_I = self.batch_physics.get("gamma_I")
-            self._kappa = self.batch_physics.get("kappa")
 
         self._inv_dx2 = 1.0 / (grid.dx ** 2)
         self._inv_dy2 = 1.0 / (grid.dy ** 2) if grid.ndim == 2 else 0.0
         self._neg_hbar2_over_2m = -(self._hbar ** 2) / (2.0 * self._m_eff)
         self._inv_hbar = 1.0 / self._hbar
-
-        laplacian = getattr(config.solver, "laplacian", "five-point")
-        if laplacian not in ("five-point", "isotropic-9pt"):
-            raise ValueError(
-                f"solver.laplacian='{laplacian}' is not recognised. "
-                "Valid values: 'five-point', 'isotropic-9pt'."
-            )
-        if laplacian == "isotropic-9pt" and grid.ndim == 1:
-            raise ValueError("solver.laplacian='isotropic-9pt' is not supported in 1D")
-        if laplacian == "isotropic-9pt":
-            rel_diff = abs(grid.dx - grid.dy) / max(grid.dx, grid.dy)
-            if rel_diff > 1e-8:
-                raise ValueError(
-                    f"solver.laplacian='isotropic-9pt' requires dx == dy, "
-                    f"got dx={grid.dx}, dy={grid.dy} (relative difference {rel_diff:.2e})."
-                )
-        self._laplacian_type = laplacian
 
         self._use_gpu = hasattr(self.xp, "cuda")
         self._reference_features = self._extended and not self._use_gpu
@@ -2344,7 +2684,6 @@ class RK4CudaSolver(AbstractSolver):
                 self._k_kappa = _cast(base.kappa)
 
             self._compile_kernels()
-            self._init_gpu_buffers()
 
             common = (
                 self._k_inv_dx2, self._k_inv_dy2,
@@ -2378,6 +2717,7 @@ class RK4CudaSolver(AbstractSolver):
             ))
             self._tiled_kernels = {}
             self._tile_shape = (self._select_tile_shape() if self._use_tiled else None)
+            self._init_gpu_buffers()
             self._graph_cache = {}
             self._graph_signature = None
             self._graphs_failed = False
@@ -2388,6 +2728,7 @@ class RK4CudaSolver(AbstractSolver):
             return
         import numpy as np
 
+        _require_int32_indexing(shape)
         self._batch_ready = False
         self._graph_cache.clear()
         self._graph_signature = None
@@ -2437,9 +2778,7 @@ class RK4CudaSolver(AbstractSolver):
         import numpy as np
 
         self._spinor_grid = grid
-        self._spinor_dt = config.solver.dt
         self._spinor_real = np.float32 if config.solver.precision == "single" else np.float64
-        self._spinor_complex = self.xp.complex64 if config.solver.precision == "single" else self.xp.complex128
         self._spinor_kernel = None
         self._spinor_tile_shape = None
         self._spinor_term_codegen = False
@@ -2448,7 +2787,7 @@ class RK4CudaSolver(AbstractSolver):
         self._spinor_graphs_failed = False
         if not hasattr(self.xp, "cuda"):
             return
-        members = self.batch_physics.size or 1
+        members = self.batch_physics.members or 1
         names = ("hbar", "m_eff", "g_C", "alpha_2", "zeeman", "te_tm",
                  "g_R", "g_I", "R", "gamma_C", "kinetic_relaxation_eta")
         columns = [np.asarray(self.batch_physics.host.get(
@@ -2526,19 +2865,19 @@ class RK4CudaSolver(AbstractSolver):
             self._spinor_term_arguments = tuple(arguments)
         source = build_spinor_tiled_rhs_source(
             real_type, grid.boundary, tile_x, tile_y,
-            model.terms if self._spinor_term_codegen else ())
+            model.terms if self._spinor_term_codegen else (), self._laplacian_type)
         self._spinor_kernel = self.xp.RawKernel(source, "spinor_tiled_rhs")
         stage_source = build_spinor_tiled_stage_source(
             real_type, grid.boundary, tile_x, tile_y,
             model.terms if self._spinor_term_codegen else (),
             varying_potential=model.time_dependent_potential,
-            drive=model.drive is not None)
+            drive=model.drive is not None, laplacian_type=self._laplacian_type)
         self._spinor_stage_kernel = self.xp.RawKernel(stage_source, "spinor_tiled_stage")
         self._spinor_graph_stage_kernel = self.xp.RawKernel(
             build_spinor_tiled_stage_source(real_type, grid.boundary, tile_x, tile_y,
                 model.terms if self._spinor_term_codegen else (), graph=True,
                 varying_potential=model.time_dependent_potential,
-                drive=model.drive is not None),
+                drive=model.drive is not None, laplacian_type=self._laplacian_type),
             "spinor_tiled_stage")
         self._spinor_finish_kernel = self.xp.RawKernel(
             build_spinor_finish_source(real_type), "spinor_finish")
@@ -2566,11 +2905,11 @@ class RK4CudaSolver(AbstractSolver):
                             reservoir_model, model.reservoir_components,
                             model.terms if self._spinor_term_codegen else (), graph,
                             model.time_dependent_potential, model.drive is not None, phase,
-                            relaxation),
+                            relaxation, self._laplacian_type),
                             "spinor_tiled_step")
                         if shared > props["sharedMemPerBlock"]:
                             kernel.max_dynamic_shared_size_bytes = shared
-                        self._spinor_step_kernels[(phase, graph)] = (
+                        self._spinor_step_kernels[(phase, graph, self._laplacian_type)] = (
                             kernel, (tile_x_step, tile_y_step), shared)
         self._spinor_buffers = None
         self._spinor_static_potential = None
@@ -2578,23 +2917,10 @@ class RK4CudaSolver(AbstractSolver):
         if model.noise is not None and model.noise.active:
             from polarism.noise.philox import cuda_source
 
-            noise_source = cuda_source(config.solver.precision)
-            noise_source = noise_source.replace(
-                "int member = j / spatial_n;",
-                "int member = j / (2*spatial_n); int component = (j / spatial_n) % 2;")
-            noise_source = noise_source.replace(
-                "unsigned int d = 1U;", "unsigned int d = 1U + (unsigned int)component;")
-            noise_source = noise_source.replace("0x1p-24f", "5.960464477539063e-8f")
-            noise_source = noise_source.replace("0x1p-53", "1.1102230246251565e-16")
-            noise_source = noise_source.replace("active[j]",
-                f"active[(member*{model.reservoir_components}+(component*({model.reservoir_components}==2)))*spatial_n+j%spatial_n]")
-            noise_source = noise_source.replace(
-                "unsigned long long step, int spatial_n, int total_n,",
-                "const unsigned long long* step_base, unsigned int step_offset, int spatial_n, int total_n,")
-            noise_source = noise_source.replace(
-                "    unsigned int b = (unsigned int)step;",
-                "    unsigned long long step = step_base[0] + step_offset;\n"
-                "    unsigned int b = (unsigned int)step;")
+            noise_source = cuda_source(config.solver.precision,
+                                       model.noise.absorption_rate is not None,
+                                       spinor=True, graph=True,
+                                       reservoir_components=model.reservoir_components)
             self._spinor_noise_graph_kernel = self.xp.RawKernel(
                 noise_source, f"add_wigner_{config.solver.precision}")
             self._spinor_noise_base = self.xp.zeros(1, dtype=self.xp.uint64)
@@ -2650,6 +2976,9 @@ class RK4CudaSolver(AbstractSolver):
 
     def _step_spinor(self, model, state, dt):
         self.batch_physics.check(state.field, 2)
+        if hasattr(self.xp, "cuda"):
+            self._check_spinor_members(state)
+            _require_int32_indexing(state.field.shape)
         if self._spinor_fast_supported(model, state):
             return self._spinor_fast_step(model, state, dt)
         reservoir = model.reservoir
@@ -2673,6 +3002,12 @@ class RK4CudaSolver(AbstractSolver):
         state.t = state.t0 + state.step * dt
         return ACCEPTED
 
+    def _check_spinor_members(self, state):
+        members = self.batch_physics.members or 1
+        if state.field.shape[0] != members:
+            raise ValueError(f"Spinor state has {state.field.shape[0]} members; "
+                             f"CUDA constants were allocated for {members}")
+
     def _spinor_fast_supported(self, model, state):
         import numpy as np
 
@@ -2695,7 +3030,7 @@ class RK4CudaSolver(AbstractSolver):
     def _spinor_feature_samples(self, model, times):
         import numpy as np
 
-        members = self.batch_physics.size or 1
+        members = self.batch_physics.members or 1
         result = np.empty((len(times), members, 3), dtype=self._spinor_real)
         def sample(value):
             host = np.asarray(value.get() if hasattr(value, "get") else value)
@@ -2724,6 +3059,8 @@ class RK4CudaSolver(AbstractSolver):
             reservoir_shape = (field.shape[0], res_components, *grid.shape)
             zero_field = xp.zeros_like(field)
             zero_res = xp.zeros(reservoir_shape, dtype=self._spinor_real)
+            unused_res_output = xp.empty(1, dtype=self._spinor_real)
+            unused_res_partial = xp.empty(1, dtype=self._spinor_real)
             staged = not self._spinor_step_phases
             field_derivatives = tuple(xp.empty_like(field) for _ in range(4 if staged else 0))
             res_derivatives = tuple(tuple(xp.empty(reservoir_shape, dtype=self._spinor_real)
@@ -2735,28 +3072,37 @@ class RK4CudaSolver(AbstractSolver):
                               for _ in range(2)) if self._spinor_step_phases == ("first", "second")
                         else ())
             self._spinor_buffers = (shape_key, zero_field, zero_res,
+                                    unused_res_output, unused_res_partial,
                                     field_derivatives, res_derivatives, field_out, res_out,
                                     partials)
             self._spinor_graphs.clear()
-        _, zero_field, zero_res, k, dr, outputs, reservoir_outputs, partials = self._spinor_buffers
-        output_index = int(field.data.ptr == outputs[0].data.ptr)
-        out = outputs[output_index]
-        out_res = reservoir_outputs[output_index]
+        (_, zero_field, zero_res, unused_res_output, unused_res_partial,
+         k, dr, outputs, reservoir_outputs, partials) = self._spinor_buffers
+        if graph_scales is None:
+            out = xp.empty_like(field)
+            out_res = tuple(xp.empty_like(item) for item in initial)
+        else:
+            output_index = int(field.data.ptr == outputs[0].data.ptr)
+            out = outputs[output_index]
+            out_res = reservoir_outputs[output_index]
         potential_source = (model.potential_static if model.time_dependent_potential
                             else model.potential)
-        potential_key = (id(potential_source), field.shape)
-        if self._spinor_static_potential is None or self._spinor_static_potential[0] != potential_key:
+        if (self._spinor_static_potential is None or
+                self._spinor_static_potential[0] is not potential_source or
+                self._spinor_static_potential[1] != field.shape):
             potential = xp.broadcast_to(potential_source, field.shape)
             vr = xp.ascontiguousarray(xp.real(potential), dtype=self._spinor_real).ravel()
             vi = xp.ascontiguousarray(xp.imag(potential), dtype=self._spinor_real).ravel()
-            self._spinor_static_potential = (potential_key, vr, vi)
-        _, vr, vi = self._spinor_static_potential
+            self._spinor_static_potential = (potential_source, field.shape, vr, vi)
+            self._spinor_graphs.clear()
+        _, _, vr, vi = self._spinor_static_potential
         terms = model.pump.separable_terms()
         if terms:
             envelope, coefficient = terms[0]
             if self._spinor_pump_cache is None or self._spinor_pump_cache[0] is not envelope:
                 self._spinor_pump_cache = (
                     envelope, xp.ascontiguousarray(envelope, dtype=self._spinor_real).ravel())
+                self._spinor_graphs.clear()
             pump = self._spinor_pump_cache[1]
             scales = tuple(self._spinor_real(coefficient(t)) for t in
                            (state.t, state.t + dt / 2, state.t + dt))
@@ -2778,22 +3124,25 @@ class RK4CudaSolver(AbstractSolver):
         if self._spinor_step_phases:
             self._spinor_fused_step(model, state, dt, field, field_view, a0, b0, out,
                                     out_res, partials, vr, vi, pump, scales, graph_scales,
-                                    graph_times, graph_offset, has_features, zero_res)
+                                    graph_times, graph_offset, has_features, zero_res,
+                                    unused_res_output, unused_res_partial)
         else:
             self._spinor_staged_step(model, state, dt, field, field_view, a0, b0, k, dr,
                                      out, out_res, vr, vi, pump, scales, graph_scales,
                                      graph_times, graph_offset, spatial_n, model_id,
-                                     has_features, zero_field, zero_res)
+                                     has_features, zero_field, zero_res, unused_res_output)
         field_n = field.size
         if graph_scales is not None and model.noise is not None and model.noise.active:
             noise = model.noise
-            self._spinor_noise_graph_kernel(((field_n + 255) // 256,), (256,),
-                (out.view(field.real.dtype).ravel(),
+            noise_args = (out.view(field.real.dtype).ravel(),
                  out_res[0].ravel() if initial else zero_res.ravel(),
                  noise._device_seeds, noise._device_gamma, noise._device_scattering,
                  noise._device_strength, self._spinor_noise_base,
                  np.uint32(graph_offset), np.int32(spatial_n), np.int32(field_n),
-                 real(noise.dt / (4.0 * noise.volume))))
+                 real(noise.dt / (4.0 * noise.volume)))
+            if noise.absorption_rate is not None:
+                noise_args += (noise._device_absorption_rate,)
+            self._spinor_noise_graph_kernel(((field_n + 255) // 256,), (256,), noise_args)
         state.field = model.boundary.after_step_action(out)
         for name, value in zip(reservoir.state_names, out_res):
             setattr(reservoir, name, value)
@@ -2803,7 +3152,8 @@ class RK4CudaSolver(AbstractSolver):
 
     def _spinor_fused_step(self, model, state, dt, field, field_view, a0, b0, out,
                            out_res, partials, vr, vi, pump, scales, graph_scales,
-                           graph_times, graph_offset, has_features, zero_res):
+                           graph_times, graph_offset, has_features, zero_res,
+                           unused_res_output, unused_res_partial):
         import numpy as np
 
         grid = self._spinor_grid
@@ -2811,12 +3161,14 @@ class RK4CudaSolver(AbstractSolver):
         two_d = grid.ndim == 2
         initial = model.reservoir.get_state()
         graph = graph_scales is not None
-        reservoir_arrays = lambda items: (
-            items[0].ravel() if initial else zero_res.ravel(),
-            items[1].ravel() if len(initial) > 1 else zero_res.ravel())
-        outputs = (out.view(field.real.dtype).ravel(), *reservoir_arrays(out_res))
+        reservoir_arrays = lambda items, unused: (
+            items[0].ravel() if initial else unused.ravel(),
+            items[1].ravel() if len(initial) > 1 else unused.ravel())
+        outputs = (out.view(field.real.dtype).ravel(),
+                   *reservoir_arrays(out_res, unused_res_output))
         partial_arrays = tuple(
-            (partial.view(field.real.dtype).ravel(), *reservoir_arrays(items))
+            (partial.view(field.real.dtype).ravel(),
+             *reservoir_arrays(items, unused_res_partial))
             for partial, items in partials)
         common = (field_view, a0, b0, vr, vi, self._spinor_stage_constants, pump,
                   np.int32(pump.size), self._spinor_weights)
@@ -2836,7 +3188,8 @@ class RK4CudaSolver(AbstractSolver):
                 tail += (graph_times, np.int32(graph_offset * 3))
             tail += self._spinor_term_arguments
         for phase in self._spinor_step_phases:
-            kernel, (tile_x, tile_y), shared = self._spinor_step_kernels[(phase, graph)]
+            kernel, (tile_x, tile_y), shared = self._spinor_step_kernels[
+                (phase, graph, self._laplacian_type)]
             produced = (outputs if phase == "whole" else
                         sum(partial_arrays, outputs if phase == "second" else ()))
             kernel(((grid.nx + tile_x - 1) // tile_x,
@@ -2846,7 +3199,7 @@ class RK4CudaSolver(AbstractSolver):
     def _spinor_staged_step(self, model, state, dt, field, field_view, a0, b0, k, dr,
                             out, out_res, vr, vi, pump, scales, graph_scales,
                             graph_times, graph_offset, spatial_n, model_id, has_features,
-                            zero_field, zero_res):
+                            zero_field, zero_res, unused_res_output):
         import numpy as np
 
         real = self._spinor_real
@@ -2864,8 +3217,9 @@ class RK4CudaSolver(AbstractSolver):
             prev_active = dr[prior][0].ravel() if stage and initial else zero_res.ravel()
             prev_inactive = (dr[prior][1].ravel() if stage and len(initial) > 1
                              else zero_res.ravel())
-            active_out = dr[stage][0].ravel() if initial else zero_res.ravel()
-            inactive_out = dr[stage][1].ravel() if len(initial) > 1 else zero_res.ravel()
+            active_out = dr[stage][0].ravel() if initial else unused_res_output.ravel()
+            inactive_out = (dr[stage][1].ravel() if len(initial) > 1
+                            else unused_res_output.ravel())
             factor = real((0, dt / 2, dt / 2, dt)[stage])
             args = (field_view, prev_field, a0, b0, prev_active, prev_inactive,
                     vr, vi, self._spinor_stage_constants,
@@ -2906,8 +3260,8 @@ class RK4CudaSolver(AbstractSolver):
         self._spinor_finish_kernel(((2 * field_n + 255) // 256,), (256,),
             (field_view, *(item.view(field.real.dtype).ravel() for item in k),
              a0, *a, b0, *b, out.view(field.real.dtype).ravel(),
-             out_res[0].ravel() if initial else zero_res.ravel(),
-             out_res[1].ravel() if len(initial) > 1 else zero_res.ravel(),
+             out_res[0].ravel() if initial else unused_res_output.ravel(),
+             out_res[1].ravel() if len(initial) > 1 else unused_res_output.ravel(),
              np.int32(field_n), np.int32(reservoir_n), np.int32(model_id), real(dt / 6)))
 
     def _advance_spinor_graph(self, model, state, n_steps):
@@ -2940,9 +3294,44 @@ class RK4CudaSolver(AbstractSolver):
             while remaining:
                 length = min(64, remaining)
                 reservoir = model.reservoir
+                (_, zero_field, zero_res, unused_res_output, unused_res_partial,
+                 derivatives, res_derivatives, fields, reservoirs, partials) = self._spinor_buffers
+                xp.copyto(fields[0], state.field)
+                for target, source in zip(reservoirs[0], reservoir.get_state()):
+                    xp.copyto(target, source)
+                state.field = fields[0]
+                for name, value in zip(reservoir.state_names, reservoirs[0]):
+                    setattr(reservoir, name, value)
                 initial = reservoir.get_state()
-                key = (length, state.field.data.ptr,
-                       tuple(item.data.ptr for item in initial))
+                _, _, vr, vi = self._spinor_static_potential
+                pump = (self._spinor_pump_cache[1] if self._spinor_pump_cache is not None
+                        else self._spinor_zero_pump)
+                static_arrays = (vr, vi, pump, self._spinor_stage_constants,
+                                 self._spinor_weights, *self._spinor_feature_arrays,
+                                 *self._spinor_term_arguments, self._spinor_graph_scales,
+                                 self._spinor_graph_times)
+                if self._spinor_feature_arrays:
+                    static_arrays += (self._spinor_feature_values,)
+                if self._spinor_term_codegen:
+                    static_arrays += (self._spinor_x_coords, self._spinor_y_coords)
+                if model.noise is not None and model.noise.active:
+                    noise = model.noise
+                    static_arrays += (self._spinor_noise_base, noise._device_seeds,
+                                      noise._device_gamma, noise._device_scattering,
+                                      noise._device_strength)
+                    if noise.absorption_rate is not None:
+                        static_arrays += (noise._device_absorption_rate,)
+                key = (self._laplacian_type, length,
+                       tuple(int(item.data.ptr) if hasattr(item, "data") and
+                                     hasattr(item.data, "ptr") else item
+                                     for item in static_arrays),
+                       tuple(item.data.ptr for item in fields),
+                       tuple(item.data.ptr for group in reservoirs for item in group),
+                       tuple(item.data.ptr for item in (zero_field, zero_res,
+                           unused_res_output, unused_res_partial,
+                           *derivatives, *(item for group in res_derivatives for item in group),
+                           *(item for group in partials for item in
+                             (group[0], *group[1])))))
                 if key not in self._spinor_graphs:
                     start_step, start_time = state.step, state.t
                     start_field = state.field
@@ -2993,8 +3382,9 @@ class RK4CudaSolver(AbstractSolver):
                     pending_hosts.append(step_base)
                 graph, final_field, final_reservoir = self._spinor_graphs[key]
                 graph.launch(stream=stream)
-                state.field = final_field
+                state.field = final_field.copy()
                 for name, value in zip(reservoir.state_names, final_reservoir):
+                    value = value.copy()
                     setattr(reservoir, name, value)
                 state.step += length
                 state.t = state.t0 + state.step * dt
@@ -3027,7 +3417,7 @@ class RK4CudaSolver(AbstractSolver):
 
     def _select_block_size(self) -> int:
         """Pick the CUDA block size."""
-        return _auto_tune_block_size(self._kern_rhs, self.N * self._members)
+        return _auto_tune_block_size(self._kern_rhs)
 
     def _make_launch_dims(self, block_size: int) -> None:
         """Set the CUDA launch dimensions."""
@@ -3064,7 +3454,8 @@ class RK4CudaSolver(AbstractSolver):
             suffix = {"single": "", "double": "_double",
                       "quadratic-double": "_qdouble", "none": "_none"}[self._reservoir_type]
             source = _fused_noise_source(final_src, self._real_type,
-                                         self._reservoir_type, self._batched, False)
+                                         self._reservoir_type, self._batched, False,
+                                         self._noise.absorption_rate is not None)
             self._kern_final_noise = cp.RawKernel(source, "fused_final_stage" + suffix)
 
         block = self._select_block_size()
@@ -3105,7 +3496,7 @@ class RK4CudaSolver(AbstractSolver):
             if noise:
                 source = _tiled_wigner_source(source, self._real_type,
                                               self._reservoir_type, self._batched,
-                                              graph)
+                                              graph, self._noise.absorption_rate is not None)
             suffix = {"single": "", "double": "_double",
                       "quadratic-double": "_qdouble"}[self._reservoir_type]
             name = "tiled_step_1d" if self.ndim == 1 else "tiled_step"
@@ -3122,6 +3513,18 @@ class RK4CudaSolver(AbstractSolver):
             self._tiled_kernels[key] = (kernel, shared_bytes)
         return self._tiled_kernels[key]
 
+    def _ensure_stage_buffers(self) -> None:
+        """Allocate staged RK4 derivative buffers when a staged launch can run."""
+        if (self._use_tiled and self._tile_shape is not None) or self._k_psi is not None:
+            return
+        xp = self.xp
+        N = self.N * self._members
+        n_fields = 0 if self._reservoir_type == "none" else (1 if self._reservoir_type == "single" else 2)
+        k_reservoir = tuple(tuple(xp.empty(N, dtype=self._real_dtype) for _ in range(n_fields))
+                            for _ in range(3))
+        self._k_psi = tuple(xp.empty(N, dtype=self._complex_dtype) for _ in range(3))
+        self._k_reservoir = k_reservoir
+
     def _init_gpu_buffers(self) -> None:
         """Allocate three RK4 derivative stages and constant potential buffer."""
         xp = self.xp
@@ -3129,12 +3532,8 @@ class RK4CudaSolver(AbstractSolver):
 
         self._complex_dtype = xp.complex64 if self._precision == "single" else xp.complex128
         self._real_dtype = xp.float32 if self._precision == "single" else xp.float64
-        n_fields = 0 if self._reservoir_type == "none" else (1 if self._reservoir_type == "single" else 2)
-        self._k_psi = tuple(xp.empty(N, dtype=self._complex_dtype) for _ in range(3))
-        self._k_reservoir = tuple(
-            tuple(xp.empty(N, dtype=self._real_dtype) for _ in range(n_fields))
-            for _ in range(3)
-        )
+        self._k_psi = None
+        self._k_reservoir = None
 
         self._potential_cached = None
         self._V_re_flat = None
@@ -3271,7 +3670,9 @@ class RK4CudaSolver(AbstractSolver):
                        self._noise._device_scattering, self._noise._device_strength,
                        self._np_real(self._noise.dt / (4.0 * self._noise.volume)),
                        *((self._noise_step_base, self._k_int(noise_graph_offset))
-                         if scale_buffer is not None else (self.xp.uint64(noise_step),)))
+                         if scale_buffer is not None else (self.xp.uint64(noise_step),)),
+                       *((self._noise._device_absorption_rate,)
+                         if self._noise.absorption_rate is not None else ()))
                       if apply_noise else ())
         if self._use_tiled and self._tile_shape is not None:
             kernel, shared_bytes = self._tiled_kernel(bool(v_im_scale),
@@ -3370,7 +3771,8 @@ class RK4CudaSolver(AbstractSolver):
             source = re.sub(r"\bpump_scale\b", "pump_scales[pump_index]", source)
             if name == "fused_final_stage" and self._fused_noise:
                 source = _fused_noise_source(source, self._real_type,
-                                             self._reservoir_type, self._batched, True)
+                                             self._reservoir_type, self._batched, True,
+                                             self._noise.absorption_rate is not None)
             kernel = self.xp.RawKernel(source, name + suffix)
             kernel.compile()
             kernels.append(kernel)
@@ -3387,11 +3789,11 @@ class RK4CudaSolver(AbstractSolver):
                     for _ in range(2))
         graph_scales = xp.empty(64 * 3, self._real_dtype)
         advance_stream = xp.cuda.Stream(non_blocking=True)
-        self._advance_buffers = (psi, res)
-        self._graph_scales = graph_scales
         if getattr(self, "_fused_noise", False):
             self._noise_step_base = xp.zeros(1, dtype=xp.uint64)
+        self._graph_scales = graph_scales
         self._advance_stream = advance_stream
+        self._advance_buffers = (psi, res)
 
     def _graph_for(self, length, potential, envelope, pump_flat, v_im_scale,
                    combiner=None):
@@ -3449,28 +3851,51 @@ class RK4CudaSolver(AbstractSolver):
         return graph
 
     def advance(self, model, state, n_steps: int) -> None:
-        """Run CUDA chunks; custom reservoirs or boundary actions need individual steps."""
+        """Run coupled RK4 steps using CUDA chunks or individual launches.
+
+        Eligible scalar runs replay even CUDA graph chunks of up to 64 steps;
+        an odd remainder runs as a single step. Eligible spinor runs replay
+        graph chunks after an initial single step. Other runs use individual
+        steps. Each accepted interval updates field, reservoir, time and tick.
+
+        Parameters
+        ----------
+        model : Model
+            Pump, potential, boundary and built-in reservoir.
+        state : SimulationState
+            Mutable field ``(batch, component, *space)`` and time in ps.
+        n_steps : int
+            Number of configured time intervals to advance.
+        """
         if self._spinor:
+            if hasattr(self.xp, "cuda"):
+                self._check_spinor_members(state)
             if (self.config.solver.cuda_graphs and not self._spinor_graphs_failed and
                     getattr(model.boundary.absorption, "after_step_is_noop", False) and
                     self._spinor_fast_supported(model, state)):
-                field_backup = state.field.copy()
-                reservoir_backup = tuple(value.copy() for value in model.reservoir.get_state())
+                field_backup = state.field
+                reservoir_backup = model.reservoir.get_state()
                 start_step, start_time = state.step, state.t
                 try:
                     return self._advance_spinor_graph(model, state, n_steps)
                 except Exception as exc:
-                    import sys
-
-                    self._spinor_graphs_failed = True
-                    self._spinor_graphs.clear()
-                    print(f"rk4-cuda: spinor CUDA graphs unavailable ({exc}); using regular launches.",
-                          file=sys.stderr)
                     self.xp.cuda.get_current_stream().synchronize()
+                    if hasattr(self, "_spinor_graph_stream"):
+                        self._spinor_graph_stream.synchronize()
                     state.field = field_backup
                     for name, value in zip(model.reservoir.state_names, reservoir_backup):
                         setattr(model.reservoir, name, value)
                     state.step, state.t = start_step, start_time
+                    from cupy.cuda.runtime import CUDARuntimeError
+                    from cupy.cuda.compiler import CompileException
+                    from cupy.cuda import driver
+                    if not isinstance(exc, (CUDARuntimeError, driver.CUDADriverError,
+                                            CompileException)):
+                        raise
+                    self._spinor_graphs_failed = True
+                    self._spinor_graphs.clear()
+                    warnings.warn(f"rk4-cuda: spinor CUDA graphs unavailable ({exc}); "
+                                  "using regular launches.", RuntimeWarning)
                     return super().advance(model, state, n_steps)
             return super().advance(model, state, n_steps)
         potential = model.potential
@@ -3484,6 +3909,7 @@ class RK4CudaSolver(AbstractSolver):
         if not self._use_gpu or self._reference_features:
             return super().advance(model, state, n_steps)
         self._activate_batch(state.field.shape, state.batched)
+        self._ensure_stage_buffers()
         from polarism.reservoir.single_reservoir import SingleReservoir
         from polarism.reservoir.double_reservoir import DoubleReservoir
         from polarism.reservoir.quadratic_double_reservoir import QuadraticDoubleReservoir
@@ -3589,13 +4015,18 @@ class RK4CudaSolver(AbstractSolver):
                             stream.synchronize()
                             pending_hosts.clear()
                 except Exception as exc:
-                    import sys
+                    stream.synchronize()
+                    from cupy.cuda.runtime import CUDARuntimeError
+                    from cupy.cuda.compiler import CompileException
+                    from cupy.cuda import driver
+                    if not isinstance(exc, (CUDARuntimeError, driver.CUDADriverError,
+                                            CompileException)):
+                        raise
                     self._graphs_failed = True
                     self._graph_cache.clear()
                     self._graph_signature = None
-                    print(f"rk4-cuda: CUDA graphs unavailable ({exc}); using regular launches.",
-                          file=sys.stderr)
-                    stream.synchronize()
+                    warnings.warn(f"rk4-cuda: CUDA graphs unavailable ({exc}); "
+                                  "using regular launches.", RuntimeWarning)
                     xp.copyto(work_psi[0], current_psi)
                     for target, source in zip(work_res[0], current_res):
                         xp.copyto(target, source)
@@ -3790,8 +4221,30 @@ class RK4CudaSolver(AbstractSolver):
             for r0, r1, r2, r3, r4 in zip(res0, k1r, k2r, k3r, k4r)
         ))
 
-    def step(self, model, state, dt):
-        """Advance with CUDA kernels or CuPy stages for a custom reservoir model."""
+    def step(self, model, state, dt=None):
+        """Advance the coupled state by one RK4 step on the current CUDA stream.
+
+        Producers, RK4 kernels, and consumers share the caller's current
+        stream. A reservoir whose type does not match the built-in type uses
+        the CPU-style RK4 fallback, which omits terms, drive, and time-dependent
+        potential. Configuration validation rejects custom reservoirs for this
+        solver, so that fallback is unreachable for a validated configuration.
+
+        Parameters
+        ----------
+        model : Model
+            Field and reservoir equations and pump source.
+        state : SimulationState
+            Mutable field and reservoir state with batch and spatial axes.
+        dt : float, optional
+            Must be None or the configured interval in ps.
+
+        Returns
+        -------
+        StepReport
+            ``ACCEPTED`` after the state and time are advanced.
+        """
+        dt = self.fixed_step_dt(dt)
         if self._spinor:
             return self._step_spinor(model, state, dt)
         potential = model.potential
@@ -3820,6 +4273,7 @@ class RK4CudaSolver(AbstractSolver):
             state.t = state.t0 + state.step * dt
             return ACCEPTED
         self._activate_batch(state.field.shape, state.batched)
+        self._ensure_stage_buffers()
 
         shape = state.field.shape
         self._prepare_feature_buffers(shape)
@@ -3827,7 +4281,6 @@ class RK4CudaSolver(AbstractSolver):
                                  if self._extended and model.time_dependent_potential
                                  else self._prepare_potential_buffers(potential))
         t = state.t
-        dt = self._dt
         stage_times = (t, t + 0.5 * dt, t + dt)
         if self._extended:
             self._feature_host = self._feature_values(stage_times,
@@ -3879,7 +4332,7 @@ class RK4CudaSolver(AbstractSolver):
             for _ in reservoir0
         )
 
-        # All producers, RK4 kernels, and consumers use the caller's current stream.
+
         self._step_gpu(
             psi0, reservoir0, V_re_flat, V_im_flat, pumps, pump_scales,
             v_im_scale, psi_out, reservoir_out

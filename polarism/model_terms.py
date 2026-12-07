@@ -13,7 +13,16 @@ available_terms: Registry[type["Term"]] = Registry("term")
 
 @dataclass(frozen=True)
 class CudaSnippet:
-    """A CUDA local coefficient expression and its typed kernel arguments."""
+    """Describe a CUDA coefficient expression and its kernel bindings.
+
+    Attributes
+    ----------
+    expression : str
+        CUDA source expression for a local real coefficient.
+    arguments : tuple[tuple[str, str] | tuple[str, str, str], ...]
+        Type/name pairs, optionally with layout "shared", "batched", or
+        "raw"; default empty tuple.
+    """
 
     expression: str
     arguments: tuple[tuple[str, str] | tuple[str, str, str], ...] = ()
@@ -27,7 +36,18 @@ class CudaSnippet:
 
 
 def register_term(name: str) -> Callable[[type["Term"]], type["Term"]]:
-    """Return a decorator that registers a term under ``name``."""
+    """Create a registration decorator for a condensate term.
+
+    Parameters
+    ----------
+    name : str
+        Unique name used in the configuration terms mapping.
+
+    Returns
+    -------
+    callable
+        Decorator accepting and returning a Term subclass.
+    """
     return available_terms.register(name)
 
 
@@ -37,24 +57,83 @@ class Term(ABC):
     An ``"energy"`` term adds ``(-i/hbar) * E * psi`` to ``d psi / dt`` and a
     ``"rate"`` term adds ``G * psi``. ``coefficient`` returns the real array
     ``E`` or ``G`` evaluated from the current stage values.
+
+    Attributes
+    ----------
+    category : str
+        "energy" for a meV coefficient or "rate" for a 1/ps coefficient.
+    cuda : CudaSnippet or None
+        Optional CUDA implementation description; default None.
+    params : dict
+        Configured term parameters.
+    grid : SimulationGrid
+        Spatial mesh, with x as the last array axis.
+    physics : PhysicsConstants or BatchPhysics
+        Model coefficients, including optional per-member values.
     """
 
     category: ClassVar[str]
     cuda: ClassVar[CudaSnippet | None] = None
 
     def __init__(self, params, grid, physics):
-        """Store the term parameters, grid, and batched physics."""
-        if self.category not in ("energy", "rate"):
-            raise ValueError(f"Term category must be 'energy' or 'rate', got {self.category!r}")
+        """Bind a configured term to the mesh and physics constants.
+
+        Parameters
+        ----------
+        params : dict
+            Term-specific parameter values and physical units.
+        grid : SimulationGrid
+            Spatial mesh with shape (nx,) or (ny, nx).
+        physics : PhysicsConstants or BatchPhysics
+            Scalar or batched model coefficients.
+
+        Raises
+        ------
+        ValueError
+            If category is neither "energy" nor "rate".
+        """
+        category = getattr(type(self), "category", None)
+        if category not in ("energy", "rate"):
+            raise ValueError(f"Term category must be 'energy' or 'rate', got {category!r}")
         self.params = params
         self.grid = grid
         self.physics = physics
 
     def cuda_values(self):
-        """Return argument values keyed by the names in ``cuda.arguments``."""
+        """Expose configured values for CUDA kernel binding.
+
+        Returns
+        -------
+        dict
+            Parameter names to values in each parameter's configured units.
+        """
         return self.params
 
     @abstractmethod
     def coefficient(self, field, reservoir, reservoir_fields, t):
-        """Return a real array broadcastable to ``field``."""
+        """Evaluate the term's local real coefficient at a solver stage.
+
+        Parameters
+        ----------
+        field : ndarray
+            Condensate field, shape (batch, component, nx) or
+            (batch, component, ny, nx), in sqrt(1/um^2).
+        reservoir : AbstractReservoir
+            Reservoir model providing density access.
+        reservoir_fields : tuple[ndarray, ...]
+            Current reservoir stage fields, each with canonical spatial axes.
+        t : float
+            Stage time in ps.
+
+        Returns
+        -------
+        ndarray
+            Real coefficient broadcastable to field, in meV for an energy
+            term or 1/ps for a rate term.
+
+        Raises
+        ------
+        NotImplementedError
+            The abstract base has no coefficient implementation.
+        """
         raise NotImplementedError

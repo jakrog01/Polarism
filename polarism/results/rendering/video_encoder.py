@@ -1,13 +1,10 @@
 """Video encoder abstraction for online animation streaming.
 
-Backend selection priority:
-  1. PyNvVideoCodec  (if importable and ``backend="auto"`` or ``"pynvvideocodec"``)
-  2. FFmpeg subprocess with the requested NVENC/CPU encoder
-  3. CPU libx264 fallback with a logged warning
+FFmpeg streams raw RGB frames to the selected encoder. An unusable H.264
+NVENC encoder falls back to a supported CPU encoder after a frame-size probe.
 
 stderr is never read via subprocess.PIPE during streaming to avoid deadlock;
-a TemporaryFile is used instead and its tail is surfaced on encoder failure.
-"""
+a TemporaryFile is used instead and its tail is surfaced on encoder failure."""
 from __future__ import annotations
 
 import logging
@@ -15,6 +12,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import warnings
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -52,11 +50,27 @@ class VideoEncoder(ABC):
 
     @abstractmethod
     def open(self, width: int, height: int, fps: int, output_path: str) -> None:
-        """Open the encoder for writing frames of the given shape."""
+        """Open the encoder for writing frames of the given shape.
+
+        Parameters
+        ----------
+        width : int
+            int; encoded frame width in pixels.
+        height : int
+            int; encoded frame height in pixels.
+        fps : int
+            int; output frame rate in frames per second.
+        output_path : str
+            str; destination video file path."""
 
     @abstractmethod
     def write_frame(self, frame: Any) -> None:
-        """Write one uint8 RGB frame (NumPy or CuPy array, shape H×W×3)."""
+        """Write one uint8 RGB frame (NumPy or CuPy array, shape H×W×3).
+
+        Parameters
+        ----------
+        frame : Any
+            array; RGB uint8 pixels with shape (height, width, 3)."""
 
     @abstractmethod
     def close(self) -> None:
@@ -66,8 +80,7 @@ class VideoEncoder(ABC):
         """Force-close the encoder without checking exit status.
 
         Called after a streaming failure to ensure the subprocess is
-        terminated.  Implementations must not raise.
-        """
+        terminated.  Implementations must not raise."""
 
 
 class FFmpegRawVideoEncoder(VideoEncoder):
@@ -75,10 +88,17 @@ class FFmpegRawVideoEncoder(VideoEncoder):
 
     Pinned host memory is allocated when CuPy is active so that D2H copies
     use DMA rather than pageable transfer.  ``stderr`` is routed to a
-    TemporaryFile to prevent pipe-buffer deadlocks during long writes.
-    """
+    TemporaryFile to prevent pipe-buffer deadlocks during long writes."""
 
     def __init__(self, encoder_name: str, ffmpeg_bin: str) -> None:
+        """Initialize public state and configure result processing.
+
+        Parameters
+        ----------
+        encoder_name : str
+            str; FFmpeg encoder identifier, such as h264_nvenc or libx264.
+        ffmpeg_bin : str
+            FFmpeg executable path."""
         self._encoder_name = encoder_name
         self._ffmpeg = ffmpeg_bin
         self._proc: subprocess.Popen | None = None
@@ -88,6 +108,18 @@ class FFmpegRawVideoEncoder(VideoEncoder):
         self._output_path = ""
 
     def open(self, width: int, height: int, fps: int, output_path: str) -> None:
+        """Start FFmpeg raw RGB streaming to the destination video.
+
+        Parameters
+        ----------
+        width : int
+            int; encoded frame width in pixels.
+        height : int
+            int; encoded frame height in pixels.
+        fps : int
+            int; output frame rate in frames per second.
+        output_path : str
+            str; destination video file path."""
         self._output_path = output_path
         flags = _ENCODER_FLAGS.get(
             self._encoder_name,
@@ -118,6 +150,17 @@ class FFmpegRawVideoEncoder(VideoEncoder):
             self._pinned_registered = False
 
     def write_frame(self, frame: Any) -> None:
+        """Stream one RGB frame to the active encoder.
+
+        Parameters
+        ----------
+        frame : Any
+            array; RGB uint8 pixels with shape (height, width, 3).
+
+        Raises
+        ------
+        RuntimeError
+            When the encoder cannot start or complete the requested operation."""
         if self._proc is None:
             raise RuntimeError("Encoder not opened")
         if hasattr(frame, "get"):
@@ -140,6 +183,12 @@ class FFmpegRawVideoEncoder(VideoEncoder):
             )
 
     def close(self) -> None:
+        """Wait for FFmpeg to finish and release encoder resources.
+
+        Raises
+        ------
+        RuntimeError
+            If FFmpeg exits unsuccessfully."""
         if self._proc is None:
             return
         if self._pinned_registered and self._pinned_buf is not None:
@@ -162,6 +211,7 @@ class FFmpegRawVideoEncoder(VideoEncoder):
             )
 
     def abort(self) -> None:
+        """Stop an active encoder after a streaming failure."""
         if self._proc is None:
             return
         if self._pinned_registered and self._pinned_buf is not None:
@@ -226,7 +276,17 @@ def _available_encoders(ffmpeg_bin: str) -> set[str]:
 
 
 def output_extension_for(encoder_name: str) -> str:
-    """Return the recommended file extension for *encoder_name*."""
+    """Return the recommended file extension for *encoder_name*.
+
+    Parameters
+    ----------
+    encoder_name : str
+        str; FFmpeg encoder identifier, such as h264_nvenc or libx264.
+
+    Returns
+    -------
+    str
+        recommended video suffix, default .mp4."""
     return _ENCODER_EXTENSION.get(encoder_name, ".mp4")
 
 
@@ -235,31 +295,35 @@ def create_encoder(
     encoder_name: str = "h264_nvenc",
     ffmpeg_bin: str | None = None,
 ) -> tuple[VideoEncoder, str]:
-    """Select and instantiate the best available video encoder.
+    """Select and instantiate an available FFmpeg encoder.
 
     Parameters
     ----------
     backend : str
-        ``"auto"``, ``"pynvvideocodec"``, or ``"ffmpeg"``.
+        ``"auto"`` or ``"ffmpeg"``.
     encoder_name : str
-        Preferred encoder for the ffmpeg backend (e.g. ``"h264_nvenc"``).
-    ffmpeg_bin : str or None
-        Explicit path to ffmpeg; resolved via ``FFMPEG_BIN`` env var or
-        ``PATH`` when ``None``.
+        str; FFmpeg encoder identifier, such as h264_nvenc or libx264.
+    ffmpeg_bin : str | None
+        str or None; FFmpeg executable path; None resolves FFMPEG_BIN or PATH.
 
     Returns
     -------
     tuple[VideoEncoder, str]
-        The encoder instance and the resolved encoder name (which may differ
-        from the requested name when a fallback was selected).
-    """
+        encoder instance and selected FFmpeg encoder name.
+
+    Raises
+    ------
+    RuntimeError
+        If FFmpeg is unavailable or has no supported encoder.
+    ValueError
+        If the backend name is unknown."""
     if backend == "pynvvideocodec":
         raise RuntimeError(
             "Animation backend 'pynvvideocodec' is not yet implemented. "
             "Use backend='auto' or backend='ffmpeg'."
         )
-    if backend == "auto":
-        pass
+    if backend not in {"auto", "ffmpeg"}:
+        raise ValueError(f"Unknown animation backend: {backend!r}")
 
     resolved_ffmpeg = ffmpeg_bin or _resolve_ffmpeg()
     available = _available_encoders(resolved_ffmpeg)
@@ -278,7 +342,6 @@ def create_encoder(
             "Encoder '%s' not available in ffmpeg; falling back to '%s'.",
             encoder_name, chosen,
         )
-        import warnings
         warnings.warn(
             f"Animation encoder '{encoder_name}' not available; "
             f"falling back to '{chosen}' (CPU encoding, slower).",
@@ -287,3 +350,39 @@ def create_encoder(
         )
 
     return FFmpegRawVideoEncoder(chosen, resolved_ffmpeg), chosen
+
+
+def probe_nvenc_with_fallback(
+    encoder: VideoEncoder, name: str, width: int, height: int, fps: int,
+) -> tuple[VideoEncoder, str]:
+    """Probe H.264 NVENC at the output size and select a working CPU fallback."""
+    if name != "h264_nvenc" or not isinstance(encoder, FFmpegRawVideoEncoder):
+        return encoder, name
+    ffmpeg_bin = encoder._ffmpeg
+    available = _available_encoders(ffmpeg_bin)
+
+    def probe(candidate: str) -> bool:
+        command = [
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
+            "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps),
+            "-i", "pipe:0", "-frames:v", "1", *_ENCODER_FLAGS[candidate],
+            "-f", "null", "-",
+        ]
+        result = subprocess.run(
+            command, input=bytes(width * height * 3), capture_output=True,
+            check=False,
+        )
+        return result.returncode == 0
+
+    if probe(name):
+        return encoder, name
+    for candidate in _CPU_FALLBACK_ORDER:
+        if candidate in available and probe(candidate):
+            logger.warning("Encoder '%s' failed the frame-size probe; falling back to '%s'.", name, candidate)
+            warnings.warn(
+                f"Animation encoder '{name}' failed the frame-size probe; "
+                f"falling back to '{candidate}' (CPU encoding, slower).",
+                RuntimeWarning, stacklevel=2,
+            )
+            return FFmpegRawVideoEncoder(candidate, ffmpeg_bin), candidate
+    raise RuntimeError(f"No usable CPU encoder available after {name} probe failed")

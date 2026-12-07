@@ -9,7 +9,7 @@ from polarism.config.validation import validate_config
 from polarism.grid.closed_interval_grid import ClosedIntervalGrid
 from polarism.grid.create_grid import create_grid
 
-TOL_MACHINE_F64 = 1e-12  # Exact algebraic identity in float64.
+TOL_MACHINE_F64 = 1e-12
 
 
 @pytest.mark.parametrize("nx", [5, 8, 33, 64])

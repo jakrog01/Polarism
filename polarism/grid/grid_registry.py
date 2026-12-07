@@ -15,7 +15,20 @@ available_grids: Registry[type[SimulationGrid]] = Registry("grid")
 
 
 def register_grid(name: str) -> Callable[[type[SimulationGrid]], type[SimulationGrid]]:
-    """Return a decorator that registers a grid under ``name``."""
+    """Return a decorator that registers a grid under ``name``.
+
+    The class must declare a supported boundary convention; its instance
+    receives the registered name through the grid configuration.
+
+    Parameters
+    ----------
+    name : str
+        Registry key selecting this implementation.
+
+    Returns
+    -------
+    Callable
+        Decorator validating and registering a grid class."""
     def decorator(cls: type[SimulationGrid]) -> type[SimulationGrid]:
         boundary = getattr(cls, "boundary", None)
         if boundary not in GRID_BOUNDARIES:

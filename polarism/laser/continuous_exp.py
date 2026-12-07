@@ -3,10 +3,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Union
 
-import numpy as np
-
 from polarism.config.simulation_parameters import LaserParameters
-from polarism.laser.abstract_laser import AbstractLaser
+from polarism.laser.abstract_laser import ConstantLaser
 from polarism.laser.laser_registry import register_laser
 
 if TYPE_CHECKING:
@@ -15,20 +13,22 @@ if TYPE_CHECKING:
 
 
 @register_laser("continuous-exp")
-class ContinuousExponentialPump(AbstractLaser):
-    """Represent a continuous exponential pump."""
+class ContinuousExponentialPump(ConstantLaser):
+    """Use a delayed exponential spatial pump.
+
+    For t >= delay the field is P0*exp(-r/sigma_space^2), where r is
+    distance from (x0, y0) in um; it is zero before delay.
+
+    Attributes
+    ----------
+    w : float
+        sigma_space parameter used through its square in the exponent.
+    P : numpy.ndarray or cupy.ndarray
+        Last evaluated pump field.
+    """
     time_independent = True
 
-    @classmethod
-    def batch_power_coefficient(cls, lasers, times):
-        times = np.asarray(times)[:, None]
-        power = np.asarray([laser.P0 for laser in lasers])[None, :]
-        delay = np.asarray([laser.delay for laser in lasers])[None, :]
-        return np.broadcast_to(np.where(times < delay, 0.0, power),
-                               (len(times), len(lasers))).copy()
-
     w: float
-    cutoff_sigma: float
 
     def __init__(
         self,
@@ -37,10 +37,20 @@ class ContinuousExponentialPump(AbstractLaser):
         Y: Union[np.ndarray, cp.ndarray],
         precision: str = "double",
     ):
-        """Set up the continuous exponential pump."""
+        """Set up the continuous exponential pump.
+
+        Parameters
+        ----------
+        laser_config : LaserParameters
+            Laser profile, amplitude, width, delay in ps, and power_definition.
+        X : numpy.ndarray or cupy.ndarray
+            X coordinates in um, shape (nx,) or (ny, nx).
+        Y : numpy.ndarray or cupy.ndarray
+            Y coordinates in um; shape matches X, with zeros allowed in 1D.
+        precision : str
+            Floating precision, single or double."""
         super().__init__(laser_config, X, Y, precision)
         self.w = laser_config.sigma_space
-        self.cutoff_sigma = laser_config.cutoff_sigma
         self._finalize_spatial_envelope(X, Y)
 
     def _amplitude(self, t: float) -> float:

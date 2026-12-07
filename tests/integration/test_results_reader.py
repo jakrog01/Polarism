@@ -18,7 +18,7 @@ def test_hdf5_and_npy_round_trip_with_lazy_fields(tmp_path):
     controller.run()
     run_dir = controller.storage_visitor.output_dir
     with ps.load_results(run_dir) as result:
-        assert set(("density", "psi", "N_R")) <= set(result.fields)
+        assert set(("density", "psi", "nR")) <= set(result.fields)
         assert "norm" in result.scalars
         assert "pump" in result.static
         assert np.array_equal(result.x, controller.grid.X[0, :])
@@ -60,20 +60,11 @@ def test_v2_hdf5_is_rejected(tmp_path):
         ps.load_results(path)
 
 
-def test_old_animation_field_names_warn_and_select_new_nodes(tmp_path, monkeypatch):
+def test_old_animation_field_names_are_rejected(tmp_path):
     cfg = small_config(result__animation_fields=("|ψ|²", "Pump"))
     controller = SimulationController(cfg)
-    class Recorder:
-        def __init__(self, **kwargs):
-            self.specs = kwargs["panel_specs"]
-
-    monkeypatch.setattr("polarism.simulation_controller.AnimationVisitor", Recorder)
-    with pytest.warns(DeprecationWarning) as warnings:
+    with pytest.raises(ValueError, match="Unknown animation panel source"):
         controller._init_animation()
-    assert len(warnings) == 2
-    assert [(spec.source, spec.label) for spec in controller.animation_visitor.specs] == [
-        ("density", "|ψ|²"), ("pump", "Pump")
-    ]
 
 
 def test_animation_renders_display_labels(tmp_path, monkeypatch):

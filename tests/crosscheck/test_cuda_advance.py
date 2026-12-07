@@ -190,8 +190,8 @@ def test_multiple_graph_lengths_and_odd_remainder_match_steps(method, precision)
         for field, other in zip(fast.reservoir.get_state(), old.reservoir.get_state()):
             _assert_matches_steps(field, other, method, precision, long_run=True)
         assert fast.state.t == old.state.t
-    if not fast.solver._graphs_failed:
-        assert {64, 22, 36}.issubset(fast.solver._graph_cache)
+    assert not fast.solver._graphs_failed
+    assert {64, 22, 36}.issubset(fast.solver._graph_cache)
 
 
 @pytest.mark.gpu

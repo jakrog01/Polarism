@@ -79,8 +79,8 @@ def test_observable_factory_selected(monkeypatch) -> None:
     def factory(controller):
         return ResultNode(
             name="test_scalar", compute_fn=lambda **context: np.array(2.0),
-            reduce_dim_fn=lambda value: value, cmap=None, scaling=None,
-            clim=None, expose=False, save=True, cut=None, is_field=False,
+            reduce_dim_fn=lambda value: value, cmap=None, 
+            clim=None, expose=False, save=True, is_field=False,
         )
 
     cfg = small_config()

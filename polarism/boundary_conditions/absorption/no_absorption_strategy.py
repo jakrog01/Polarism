@@ -32,15 +32,39 @@ class NoAbsorptionStrategy(AbsorptionStrategy):
         absorption_cfg: BoundaryConditionParameters | None,
         physics_constants: PhysicsConstants | None,
     ):
-        """Set up the no absorption strategy."""
+        """Accept the factory arguments without creating boundary state.
+
+        Parameters
+        ----------
+        grid : SimulationGrid | None
+            Unused grid supplied by the factory.
+        absorption_cfg : BoundaryConditionParameters | None
+            Unused absorption configuration supplied by the factory.
+        physics_constants : PhysicsConstants | None
+            Unused physics constants supplied by the factory."""
         super().__init__()
 
     def get_potential_distribution(self) -> Union[np.ndarray, cp.ndarray]:
-        """Return potential distribution."""
+        """Return zero because no edge potential is applied.
+
+        Returns
+        -------
+        float
+            Zero potential in meV."""
         return 0.0
 
     def apply_absorption(
         self, psi: Union[np.ndarray, cp.ndarray]
     ) -> Union[np.ndarray, cp.ndarray]:
-        """Apply absorption."""
+        """Return psi unchanged.
+
+        Parameters
+        ----------
+        psi : numpy.ndarray or cupy.ndarray
+            Complex field shaped (batch, component, nx) or (batch, component, ny, nx).
+
+        Returns
+        -------
+        array_like
+            The same psi object."""
         return psi

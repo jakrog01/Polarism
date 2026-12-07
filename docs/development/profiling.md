@@ -16,4 +16,4 @@ For a short device-specific check, `polarism-bench --help` lists the installed C
 
 ## Trace CUDA work
 
-Nsight Systems can show launch gaps, transfers, and synchronization. Use `--profile` with the benchmark to mark the timed interval, then capture its CUDA profiler API range with `nsys`. Nsight Compute can inspect a selected kernel's achieved occupancy and memory throughput with `ncu`. Full metric collection slows execution; use the ordinary benchmark for elapsed-time comparisons. Neither Nsight tool is installed by the Python package.
+Nsight Systems can show launch gaps, transfers, and synchronization. Use `--profile` with `scripts/bench_gpu_solvers.py` to mark the timed interval, then capture its CUDA profiler API range with `nsys`. `polarism-bench` does not accept `--profile`. Nsight Compute can inspect a selected kernel's achieved occupancy and memory throughput with `ncu`. Full metric collection slows execution; use the ordinary benchmark for elapsed-time comparisons. Neither Nsight tool is installed by the Python package.

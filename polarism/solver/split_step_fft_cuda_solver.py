@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import re
+import warnings
 
 from polarism.compute_engine import compute_engine
 from polarism.config.dtype_utils import complex_dtype, real_dtype
@@ -21,7 +22,23 @@ if TYPE_CHECKING:
 
 
 def spinor_matrix_kernel_source(precision: str) -> str:
-    """Render a batched two-spectrum complex matrix product."""
+    """Render a batched two-spectrum complex matrix product.
+
+    Parameters
+    ----------
+    precision : str
+        CUDA precision, ``"single"`` or ``"double"``.
+
+    Returns
+    -------
+    str
+        CUDA source for the spinor matrix product.
+
+    Raises
+    ------
+    ValueError
+        If ``precision`` has another value.
+    """
     if precision not in ("single", "double"):
         raise ValueError("Invalid spinor spectral precision")
     real = "float" if precision == "single" else "double"
@@ -49,7 +66,25 @@ extern "C" __global__ void spinor_matrix_product(
 
 
 def apply_spinor_matrix_cuda(kernel, matrix, field, xp):
-    """Apply a contiguous 2×2 Fourier-space matrix to two components."""
+    """Multiply a two-component Fourier field by a spectral matrix on CUDA.
+
+    Parameters
+    ----------
+    kernel : cupy.RawKernel
+        Compiled matrix-product CUDA kernel.
+    matrix : cupy.ndarray
+        Complex matrix, axes ``(batch, 2, 2, *space)``.
+    field : cupy.ndarray
+        Complex field, axes ``(batch, 2, *space)``.
+    xp : module
+        CuPy backend used for contiguous arrays and output allocation.
+
+    Returns
+    -------
+    cupy.ndarray
+        Transformed field with the input shape and units if the matrix is
+        dimensionless; dtype is cast to the matrix dtype.
+    """
     field = field.astype(matrix.dtype, copy=False)
     spatial_n = int(np.prod(field.shape[2:]))
     total_n = field.shape[0] * spatial_n
@@ -64,7 +99,26 @@ def apply_spinor_matrix_cuda(kernel, matrix, field, xp):
 
 
 def spinor_spectral_kernel_source(precision: str) -> str:
-    """Render a two-spectrum Hermitian propagator built from compact (eps, z, u) planes."""
+    """Render the Hermitian two-component spectral propagation kernel.
+
+    The compact planes hold mean energy, half splitting and complex
+    off-diagonal coupling; the kernel applies exp(-i H dt / hbar).
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` or ``'double'`` CUDA arithmetic.
+
+    Returns
+    -------
+    str
+        CUDA source for the two-component spectral step.
+
+    Raises
+    ------
+    ValueError
+        If precision is not ``'single'`` or ``'double'``.
+    """
     if precision not in ("single", "double"):
         raise ValueError("Invalid spinor spectral precision")
     real = "float" if precision == "single" else "double"
@@ -101,8 +155,6 @@ extern "C" __global__ void spinor_spectral_step(
 '''
 
 
-# The same source is also compiled directly by the CPU-only NVRTC smoke test.
-# Reservoir state order is (active, inactive) for both two-field models.
 _LOCAL_KERNEL = r"""
 typedef {real} real;
 #define MODEL {model}
@@ -186,7 +238,30 @@ extern "C" __global__ void local_step(
 
 def kernel_source(precision: str, model: str, batched: bool = False,
                   physics_fields=()) -> str:
-    """Render a precision and reservoir CUDA variant for RawKernel or NVRTC."""
+    """Specialize scalar local Strang dynamics for precision and reservoir.
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` or ``'double'`` arithmetic.
+    model : str
+        ``'single'``, ``'double'``, ``'quadratic-double'``, ``'nonlinear'``
+        or ``'none'`` reservoir selector.
+    batched : bool
+        Whether source indexes per-member state and pump values.
+    physics_fields : tuple of str
+        Physics coefficients loaded separately for each member.
+
+    Returns
+    -------
+    str
+        CUDA source for exact local gain, phase and reservoir substeps.
+
+    Raises
+    ------
+    ValueError
+        If precision or reservoir selector is invalid.
+    """
     models = {"single": 0, "double": 1, "quadratic-double": 2,
               "nonlinear": 3, "none": 3}
     if precision not in {"single", "double"} or model not in models:
@@ -199,6 +274,16 @@ def kernel_source(precision: str, model: str, batched: bool = False,
         p1_index="j % p1_n" if batched else "j",
         p2_index="j % p2_n" if batched else "j",
     )
+    if batched and not physics_fields:
+        marker = "real gammaR, real gammaI, real gammaA, real ria, real rai, real kappa) {\n    int j"
+        if source.count(marker) != 1:
+            raise ValueError("Expected one scalar kernel signature")
+        source = source.replace(marker, "real gammaR, real gammaI, real gammaA, real ria, real rai, real kappa,\n"
+                                "    int potential_n) {\n    int j")
+        for marker in ("vr[j % spatial_n]", "vi[j % spatial_n]"):
+            if source.count(marker) != 1:
+                raise ValueError(f"Expected one potential read: {marker}")
+            source = source.replace(marker, marker.replace("spatial_n", "potential_n"))
     if model == "none":
         source = source.replace("    real a = a0[j], b = MODEL == 0 ? (real)0 : b0[j];",
                                 "    real a = (real)0, b = (real)0;")
@@ -208,13 +293,18 @@ def kernel_source(precision: str, model: str, batched: bool = False,
              "R": "R", "gamma_C": "gammaC", "gamma_R": "gammaR",
              "gamma_I": "gammaI", "gamma_A": "gammaA", "R_IA": "ria",
              "R_AI": "rai", "kappa": "kappa"}
+    marker = "real gammaR, real gammaI, real gammaA, real ria, real rai, real kappa) {\n    int j"
+    if source.count(marker) != 1:
+        raise ValueError("Expected one scalar kernel signature")
     source = source.replace(
-        "real gammaR, real gammaI, real gammaA, real ria, real rai, real kappa) {\n    int j",
+        marker,
         "real gammaR, real gammaI, real gammaA, real ria, real rai, real kappa,\n"
         "    int potential_n, const real* batch_constants) {\n    int j",
     )
-    source = source.replace("vr[j % spatial_n]", "vr[j % potential_n]")
-    source = source.replace("vi[j % spatial_n]", "vi[j % potential_n]")
+    for marker in ("vr[j % spatial_n]", "vi[j % spatial_n]") if batched else ():
+        if source.count(marker) != 1:
+            raise ValueError(f"Expected one potential read: {marker}")
+        source = source.replace(marker, marker.replace("spatial_n", "potential_n"))
     head, body = source.split("    if (j >= n) return;", 1)
     for field in physics_fields:
         name = names[field]
@@ -228,10 +318,42 @@ def kernel_source(precision: str, model: str, batched: bool = False,
 
 def spinor_local_source(precision: str, model: str, graph: bool = False,
                         noise: bool = False, terms=(), varying_potential=False,
-                        drive=False, complex_potential=True) -> str:
-    """Render a paired local update with component and shared reservoirs."""
+                        drive=False, complex_potential=True,
+                        absorption: bool = False) -> str:
+    """Render paired local Strang dynamics and optional physics features.
+
+    Parameters
+    ----------
+    precision : str
+        ``'single'`` or ``'double'`` CUDA arithmetic.
+    model : str
+        Built-in reservoir selector accepted by ``kernel_source``.
+    graph : bool
+        Whether graph-replay buffers hold sampled coefficients.
+    noise : bool
+        Whether to include a Wigner increment.
+    terms : sequence of ModelTerm
+        Extra CUDA local energy and rate snippets.
+    varying_potential : bool
+        Whether to sample a time-varying complex potential.
+    drive : bool
+        Whether to include coherent drive in the rotating frame.
+    complex_potential : bool
+        Whether the potential has an imaginary gain/loss part.
+    absorption : bool
+        Include a spatial absorber density loss rate in 1/ps.
+
+    Returns
+    -------
+    str
+        CUDA source for the paired field and reservoir local step.
+    """
     real = "float" if precision == "single" else "double"
     prefix = kernel_source(precision, model).split('extern "C" __global__ void local_step(', 1)[0]
+    marker = "__device__ __forceinline__ void nonlinear("
+    if prefix.count(marker) != 1:
+        raise ValueError("Expected one unused scalar nonlinear helper")
+    prefix = prefix.split(marker, 1)[0]
     scale_args = ("const real* scales, int scale_index" if graph else
                   "real scale1, real scale2")
     scale1 = "scales[scale_index]" if graph else "scale1"
@@ -241,17 +363,16 @@ def spinor_local_source(precision: str, model: str, graph: bool = False,
     step = "noise_step_base[0] + noise_step_offset" if graph else "noise_step"
     noise_args = (f", const unsigned long long* noise_seeds, const {real}* noise_gamma, "
                   f"const {real}* noise_scattering, const {real}* noise_strength, "
-                  f"{step_args}, {real} noise_scale") if noise else ""
+                  f"{step_args}, {real} noise_scale"
+                  + (f", const {real}* noise_absorption_rate" if absorption else "")) if noise else ""
     noise_body = (f"""
         wigner_add(&re[c], &im[c], noise_seeds[member], (unsigned int)cell, (unsigned int)c,
             {step}, noise_strength[member], noise_gamma[member],
-            noise_scattering[member], active[c], noise_scale);
+            noise_scattering[member], active[c], noise_scale{', noise_absorption_rate[cell]' if absorption else ''});
 """) if noise else ""
     if noise:
         from polarism.noise.philox import device_source
-        prefix += device_source(precision).replace(
-            "unsigned int cell,", "unsigned int cell, unsigned int component,").replace(
-            "unsigned int d = 1U;", "unsigned int d = 1U + component;")
+        prefix += device_source(precision, absorption, spinor=True)
     body = r'''
 extern "C" __global__ void local_step(
     const real* psi, const real* a0, const real* b0,
@@ -393,6 +514,13 @@ extern "C" __global__ void local_step(
                 "        im[c]-=(real)0.5*dt*inv_hbar*drive_scale*drive_re[k];\n"
                 "        rho[c]=re[c]*re[c]+im[c]*im[c];")
         if terms:
+            local_start = body.index("        real x=(real)2*gain[c]*dt;")
+            local_end = body.index("    MIDDLE", local_start)
+            body = (body[:local_start] +
+                    re.sub(r"\bdt\b", "(dt*(real)0.5)", body[local_start:local_end]) +
+                    body[local_end:])
+            phase_start = body.index("    for (int c=0; c<2; ++c) {", local_start)
+            phase_loop = body[phase_start:body.index("    MIDDLE", phase_start)]
             middle = ("    for (int c=0; c<2; ++c) {\n"
                       "        int k=(member*2+c)*spatial_n+cell;\n"
                       "        real pre=re[c], pim=im[c], rho=pre*pre+pim*pim;\n"
@@ -400,16 +528,30 @@ extern "C" __global__ void local_step(
                       "        real psi_re=pre, psi_im=pim;\n"
                       "        real x=x_coords[cell], y=y_coords[cell];\n")
             middle += "\n".join(loads) + ("\n" if loads else "")
-            middle += ("        real extra_energy=" +
-                       ("+".join(energy_terms) or "(real)0") + ";\n"
-                       "        real extra_rate=" +
-                       ("+".join(rate_terms) or "(real)0") + ";\n"
+            energy_expr = "+".join(energy_terms) or "(real)0"
+            rate_expr = "+".join(rate_terms) or "(real)0"
+            middle += ("        real extra_energy=" + energy_expr + ";\n"
+                       "        real extra_rate=" + rate_expr + ";\n"
+                       "        real half_sn, half_cs;\n"
+                       "        sincos(extra_energy*inv_hbar*dt*(real)0.5,&half_sn,&half_cs);\n"
+                       "        real half_amp=exp(extra_rate*dt*(real)0.5);\n"
+                       "        real half_re=half_amp*(pre*half_cs+pim*half_sn);\n"
+                       "        real half_im=half_amp*(pim*half_cs-pre*half_sn);\n"
+                       "        {\n"
+                       "            real pre=half_re, pim=half_im, rho=pre*pre+pim*pim;\n"
+                       "            real psi_re=pre, psi_im=pim;\n"
+                       "            extra_energy=" + energy_expr + ";\n"
+                       "            extra_rate=" + rate_expr + ";\n"
+                       "        }\n"
                        "        real sn, cs;\n"
                        "        sincos(extra_energy*inv_hbar*dt,&sn,&cs);\n"
                        "        real amp=exp(extra_rate*dt);\n"
                        "        re[c]=amp*(pre*cs+pim*sn);\n"
                        "        im[c]=amp*(pim*cs-pre*sn);\n"
                        "    }\n")
+            middle += ("    for (int c=0; c<2; ++c) {\n"
+                       "        rho[c]=re[c]*re[c]+im[c]*im[c];\n"
+                       "    }\n" + phase_loop)
         if drive:
             middle += ("    for (int c=0; c<2; ++c) {\n"
                        "        int k=(member*2+c)*spatial_n+cell;\n"
@@ -420,6 +562,7 @@ extern "C" __global__ void local_step(
 
 
 def _feature_source(source, real, batched, terms, varying_potential, drive):
+    inv_hbar = "inv_hbar_member" if "real inv_hbar_member =" in source else "inv_hbar"
     declarations = []
     if varying_potential:
         declarations.extend(("const real* cap_re", "const real* cap_im"))
@@ -443,7 +586,10 @@ def _feature_source(source, real, batched, terms, varying_potential, drive):
                 loads.append(f"    {value_type} {name_in_kernel} = {name_in_kernel}_arg[{index}];\n")
     declarations.extend(("const real* feature_values", "int feature_index",
                          "int feature_members", "int feature_vr_n"))
-    start = source.index('extern "C" __global__ void local_step(')
+    signature = 'extern "C" __global__ void local_step('
+    if source.count(signature) != 1:
+        raise ValueError("Expected one scalar local kernel signature")
+    start = source.index(signature)
     end = source.index(") {", start)
     source = source[:end] + ",\n    " + ", ".join(declarations) + source[end:]
     local = ("    int cell = j % spatial_n;\n"
@@ -464,16 +610,25 @@ def _feature_source(source, real, batched, terms, varying_potential, drive):
                   "    local_vi = local_vi*potential_scale + cap_im[j];\n")
     if drive:
         local += "    local_vr -= drive_energy[j];\n"
-        local += ("    re += (real)0.5*dt*inv_hbar*drive_scale*drive_im[j];\n"
-                  "    im -= (real)0.5*dt*inv_hbar*drive_scale*drive_re[j];\n")
+        local += (f"    re += (real)0.5*dt*{inv_hbar}*drive_scale*drive_im[j];\n"
+                  f"    im -= (real)0.5*dt*{inv_hbar}*drive_scale*drive_re[j];\n")
     anchor = "    nonlinear(&re, &im, a, b, "
+    if source.count(anchor) != 1:
+        raise ValueError("Expected one nonlinear call")
     start = source.index(anchor)
     end = source.index(";", start) + 1
-    source = source[:start] + local + ("    nonlinear(&re, &im, a, b, local_vr, local_vi, "
-              "vi_scale, dt,\n        inv_hbar, gC, gR, gI, R, gammaC);") + source[end:]
+    call, count = re.subn(r"vr\[[^]]+\], vi\[[^]]+\]", "local_vr, local_vi",
+                          source[start:end])
+    if count != 1:
+        raise ValueError("Expected one nonlinear potential pair")
+    if terms:
+        call = call.replace("vi_scale, dt,", "vi_scale, dt*(real)0.5,")
+    source = source[:start] + local + call + source[end:]
     insert = ""
     if terms:
-        insert += "    real pre = re, pim = im, rho = pre*pre+pim*pim;\n"
+        insert += ("    real pre = re, pim = im, rho = pre*pre+pim*pim;\n"
+                   "    real psi_re = pre, psi_im = pim;\n")
+        expressions_by_category = {}
         for category in ("energy", "rate"):
             expressions = []
             for number, term in enumerate(terms):
@@ -485,28 +640,57 @@ def _feature_source(source, real, batched, terms, varying_potential, drive):
                                         f"term_{number}_{argument[1]}", expression)
                 expressions.append(f"({expression})")
             if expressions:
-                insert += f"    real extra_{category} = " + " + ".join(expressions) + ";\n"
+                expressions_by_category[category] = " + ".join(expressions)
+                insert += f"    real extra_{category} = " + expressions_by_category[category] + ";\n"
         energy = "extra_energy" if any(term.category == "energy" for term in terms) else "(real)0"
         rate = "extra_rate" if any(term.category == "rate" for term in terms) else "(real)0"
-        insert += (f"    real extra_amp = exp({rate}*dt);\n"
-                   f"    real extra_phase = {energy}*inv_hbar*dt;\n"
+        insert += (f"    real half_amp = exp({rate}*dt*(real)0.5);\n"
+                   f"    real half_phase = {energy}*{inv_hbar}*dt*(real)0.5;\n"
+                   "    real half_s, half_c;\n"
+                   "    sincos(half_phase, &half_s, &half_c);\n"
+                   "    real half_re = half_amp*(pre*half_c+pim*half_s);\n"
+                   "    real half_im = half_amp*(pim*half_c-pre*half_s);\n"
+                   "    {\n"
+                   "        real pre = half_re, pim = half_im, rho = pre*pre+pim*pim;\n"
+                   "        real psi_re = pre, psi_im = pim;\n")
+        for category, expression in expressions_by_category.items():
+            insert += f"        extra_{category} = {expression};\n"
+        insert += ("    }\n"
+                   f"    real extra_amp = exp({rate}*dt);\n"
+                   f"    real extra_phase = {energy}*{inv_hbar}*dt;\n"
                    "    real extra_s, extra_c;\n"
                    "    sincos(extra_phase, &extra_s, &extra_c);\n"
                    "    re = extra_amp*(pre*extra_c+pim*extra_s);\n"
                    "    im = extra_amp*(pim*extra_c-pre*extra_s);\n")
+        insert += call + "\n"
     if drive:
-        insert += ("    re += (real)0.5*dt*inv_hbar*drive_scale*drive_im[j];\n"
-                   "    im -= (real)0.5*dt*inv_hbar*drive_scale*drive_re[j];\n")
-    location = source.index("\n#if MODEL != 3\n    half_step", source.index("    nonlinear(&re"))
+        insert += (f"    re += (real)0.5*dt*{inv_hbar}*drive_scale*drive_im[j];\n"
+                   f"    im -= (real)0.5*dt*{inv_hbar}*drive_scale*drive_re[j];\n")
+    tail = source[source.index("    nonlinear(&re"):]
+    marker = "\n#if MODEL != 3\n    half_step"
+    if tail.count(marker) != 1:
+        raise ValueError("Expected one second reservoir half-step")
+    location = len(source) - len(tail) + tail.index(marker)
     return source[:location] + "\n" + insert.rstrip() + source[location:]
 
 
 @register_solver("split-step-fft-cuda")
 class SplitStepFFTCudaSolver(AbstractSolver):
-    """K-outer Strang split with two planned cuFFT transforms per step.
+    """K/2, R/2, N, R/2, K/2 split with planned cuFFT transforms.
 
     The Wigner increment is added inside the local kernel, after the second
     reservoir half-step and before the second kinetic half-step.
+    FFT plans are created from contiguous templates because input fields may
+    be strided views. The spectral product is consumed by the inverse FFT
+    before the local kernel writes its output, so those operations share one
+    buffer.
+    Strang splitting is second order in time and Fourier spectral in space
+    on 1D or 2D periodic grids. Scalar and spinor fields with built-in or
+    quantitative plugin reservoirs are supported. Each step advances field,
+    reservoir state, time and tick.
+
+    Extra plugin terms use a local exponential midpoint predictor, retaining
+    second-order time accuracy for density-dependent coefficients.
     """
     injects_noise = True
     capabilities = SolverCapabilities(
@@ -514,6 +698,7 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         grid_types=frozenset({"periodic"}), reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
         custom_reservoirs="quantitative", potential=True,
         kinetic_relaxation=False, dispersion=frozenset({"parabolic"}), terms=True,
+        cuda=True,
         coherent_drive=True, time_dependent_potential=True,
         noise=frozenset({"none", "wigner"}),
         quantitative_reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
@@ -521,6 +706,24 @@ class SplitStepFFTCudaSolver(AbstractSolver):
     )
 
     def __init__(self, config: Config, grid: SimulationGrid, model) -> None:
+        """Prepare CUDA spectral plans and local kernels for a periodic grid.
+
+        Parameters
+        ----------
+        config : Config
+            Solver precision, GPU selection and time interval in ps.
+        grid : SimulationGrid
+            1D or 2D periodic FFT grid with wavevectors in 1/um.
+        model : Model
+            Component count, dispersion, reservoir and batched physics.
+
+        Raises
+        ------
+        RuntimeError
+            If no active CuPy GPU backend is selected.
+        ValueError
+            If the grid is nonperiodic or kinetic relaxation is enabled.
+        """
         super().__init__(config, grid, model)
         if not compute_engine.use_gpu or getattr(self.xp, "__name__", "") != "cupy":
             raise RuntimeError("split-step-fft-cuda requires CuPy and an active CUDA GPU; use split-step-fft on CPU")
@@ -538,7 +741,7 @@ class SplitStepFFTCudaSolver(AbstractSolver):
             self._spinor_delegate._kinetic_half_step_fft = self._spinor_half_step_fft
             self._init_spinor_spectral(model, grid, config)
             self._spinor_res_components = model.reservoir_components
-            members = self.batch_physics.size or 1
+            members = self.batch_physics.members
             constants = ("hbar", "g_C", "alpha_2", "g_R", "g_I", "R", "gamma_C",
                          "gamma_R", "gamma_I", "gamma_A", "R_IA", "R_AI", "kappa")
             columns = [np.asarray(self.batch_physics.host.get(
@@ -565,16 +768,13 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         self._model_features = model
         self._has_features = bool(model.terms or model.drive is not None or
                                   model.time_dependent_potential)
-        self._spinor_reference_features = self._spinor and any(
-            term.cuda is None for term in model.terms)
         for term in model.terms:
-            if term.cuda is None and not self._spinor:
+            if term.cuda is None:
                 raise ValueError(f"Term {type(term).__name__} has no CUDA snippet")
         self._feature_static = ()
         self._feature_buffer = None
         self._noise = model.noise if model.noise is not None and model.noise.active else None
         self._noise_step_base = None
-        self._launch_step = 0
         kernel_fields = ("hbar", "g_C", "g_R", "g_I", "R", "gamma_C", "gamma_R",
                          "gamma_I", "gamma_A", "R_IA", "R_AI", "kappa")
         self._physics_fields = tuple(name for name in kernel_fields
@@ -625,7 +825,7 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         self._graph_signature = None
         self._graphs_failed = False
         self._zero_res = self.xp.zeros(self._shape, self._real_dtype)
-        if self._has_features and not self._spinor_reference_features:
+        if self._has_features:
             self._prepare_features()
         if self._noise is not None:
             self._noise_step_base = self.xp.zeros(1, dtype=self.xp.uint64)
@@ -680,6 +880,11 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         return delegate._ifft(evolved)
 
     def _step_spinor(self, model, state, dt):
+        checked_field = state.field_k if state._field is None else state.field
+        self.batch_physics.check(checked_field, 2)
+        if checked_field.shape[0] != self.batch_physics.members:
+            raise ValueError(f"Spinor state batch size {checked_field.shape[0]} requires "
+                             f"{self.batch_physics.members} batch physics members")
         xp = self.xp
         delegate = self._spinor_delegate
         reservoir = model.reservoir
@@ -687,40 +892,50 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         dt = self.config.solver.dt
         midpoint = t + dt / 2
         hbar = self.batch_physics.get("hbar")
-        delegate._reservoir_half_step(model, dt / 2, state.field,
-                                      evaluate_pump(model.pump, t + dt / 4))
-        res_state = reservoir.get_state()
-        active = reservoir.get_active_density(res_state)
-        inactive = reservoir.get_inactive_density(res_state)
         field = self._spinor_half_step_fft(state.field)
         source_half = (0 if model.drive is None else
                        (-0.5j * dt / hbar) * model.drive.spatial * model.drive.envelope(midpoint))
         field = (field + source_half).astype(delegate._kinetic_propagator_half.dtype,
                                             copy=False)
+        delegate._reservoir_half_step(model, dt / 2, field,
+                                      evaluate_pump(model.pump, t + dt / 4))
+        res_state = reservoir.get_state()
+        active = reservoir.get_active_density(res_state)
+        inactive = reservoir.get_inactive_density(res_state)
         potential = model.potential_at(midpoint) - (0 if model.drive is None else model.drive.energy)
+        local_dt = dt / 2 if model.terms else dt
         rho = xp.abs(field) ** 2
         gain = (self.batch_physics.get("R") * active - self.batch_physics.get("gamma_C")) / 2
         gain = gain + xp.imag(potential) / hbar
-        x = 2 * gain * dt
+        x = 2 * gain * local_dt
         small = xp.abs(x) < 1e-6
-        phase_time = dt * xp.where(small, 1 + x / 2 + x * x / 6,
+        phase_time = local_dt * xp.where(small, 1 + x / 2 + x * x / 6,
                                    xp.expm1(x) / xp.where(small, 1, x))
         phase = ((xp.real(potential) + self.batch_physics.get("g_R") * active
-                  + self.batch_physics.get("g_I") * inactive) * dt
+                  + self.batch_physics.get("g_I") * inactive) * local_dt
                  + self.batch_physics.get("g_C") * rho * phase_time) / hbar
         other_phase_time = xp.broadcast_to(phase_time, rho.shape)[:, ::-1]
         phase = phase + self.batch_physics.get("alpha_2") * rho[:, ::-1] * other_phase_time / hbar
-        field = field * xp.exp(gain * dt - 1j * phase)
+        field = field * xp.exp(gain * local_dt - 1j * phase)
         if model.terms:
             energy, rate = model.extra_coefficients(field, res_state, midpoint)
+            half_field = field * xp.exp((rate - 1j * energy / hbar) * (dt / 2))
+            energy, rate = model.extra_coefficients(half_field, res_state, midpoint)
             field = field * xp.exp((rate - 1j * energy / hbar) * dt)
+            rho = xp.abs(field) ** 2
+            phase = ((xp.real(potential) + self.batch_physics.get("g_R") * active
+                      + self.batch_physics.get("g_I") * inactive) * local_dt
+                     + self.batch_physics.get("g_C") * rho * phase_time) / hbar
+            phase = phase + self.batch_physics.get("alpha_2") * rho[:, ::-1] * other_phase_time / hbar
+            field = field * xp.exp(gain * local_dt - 1j * phase)
         field = (field + source_half).astype(delegate._kinetic_propagator_half.dtype,
                                             copy=False)
-        if model.noise is not None:
-            model.noise.apply_arrays(field, active, state.step)
-        field = self._spinor_half_step_fft(field)
         delegate._reservoir_half_step(model, dt / 2, field,
                                       evaluate_pump(model.pump, t + 3 * dt / 4))
+        if model.noise is not None:
+            model.noise.apply_arrays(field, reservoir.get_active_density(reservoir.get_state()),
+                                     state.step)
+        field = self._spinor_half_step_fft(field)
         state.field = model.boundary.after_step_action(field)
         state.step += 1
         state.t = state.t0 + state.step * dt
@@ -729,7 +944,7 @@ class SplitStepFFTCudaSolver(AbstractSolver):
     def _plan(self, array):
         key = (array.shape, array.dtype.str, int(self.xp.cuda.runtime.getDevice()))
         if key not in self._plan_cache:
-            # Plan from a C-contiguous template: callers may pass strided views.
+
             template = self.xp.empty(array.shape, dtype=array.dtype)
             self._plan_cache[key] = self._fft.get_fft_plan(template, axes=tuple(range(-self._ndim, 0)))
         return self._plan_cache[key]
@@ -793,6 +1008,13 @@ class SplitStepFFTCudaSolver(AbstractSolver):
                              xp.int32 if "int" in ctype else
                              xp.float64 if "double" in ctype else
                              xp.float32 if "float" in ctype else self._real_dtype)
+                    if self._spinor and layout and layout[0] in ("shared", "batched"):
+                        expected = (spatial if layout[0] == "shared" else
+                                    self.batch_physics.members * 2 * spatial)
+                        if xp.size(value) != expected:
+                            raise ValueError(f"Spinor CUDA term argument {name!r} with "
+                                             f"{layout[0]!r} layout requires {expected} values; "
+                                             f"got {xp.size(value)}")
                     arrays.append(xp.ascontiguousarray(value, dtype=dtype).ravel())
                 elif "int" in ctype:
                     arrays.append(np.int32(value))
@@ -825,7 +1047,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
                                        self._model_features.terms,
                                        self._model_features.time_dependent_potential,
                                        self._model_features.drive is not None,
-                                       self._complex_potential)
+                                       self._complex_potential,
+                                       self._noise is not None and self._noise.absorption_rate is not None)
         source = kernel_source(self._precision, model, self._batched, self._physics_fields)
         if graph:
             source = source.replace("real scale1, real scale2, real vi_scale,",
@@ -849,19 +1072,23 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         real = "float" if self._precision == "single" else "double"
         step = ("const unsigned long long* noise_step_base, unsigned int noise_step_offset"
                 if graph else "unsigned long long noise_step")
+        absorption = self._noise.absorption_rate is not None
         declarations = (f"const unsigned long long* noise_seeds, const {real}* noise_gamma, "
                         f"const {real}* noise_scattering, const {real}* noise_strength, "
-                        f"{step}, {real} noise_scale")
+                        f"{step}, {real} noise_scale"
+                        + (f", const {real}* noise_absorption_rate" if absorption else ""))
         start = source.index('extern "C" __global__ void local_step(')
         end = source.index(") {", start)
         source = source[:end] + ",\n    " + declarations + source[end:]
-        source = source[:start] + device_source(self._precision) + source[start:]
+        source = source[:start] + device_source(self._precision, absorption) + source[start:]
         step_value = "noise_step_base[0] + noise_step_offset" if graph else "noise_step"
         injection = ("    {\n"
                      "        int noise_member = j / spatial_n;\n"
                      "        wigner_add(&re, &im, noise_seeds[noise_member], (unsigned int)(j % spatial_n),\n"
                      f"            {step_value}, noise_strength[noise_member], noise_gamma[noise_member],\n"
-                     "            noise_scattering[noise_member], a, noise_scale);\n"
+                     "            noise_scattering[noise_member], a, noise_scale"
+                     + (", noise_absorption_rate[j % spatial_n]" if absorption else "")
+                     + ");\n"
                      "    }\n")
         anchor = "    out_psi[2*j] = re;"
         return source.replace(anchor, injection + anchor)
@@ -873,7 +1100,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         return (noise._device_seeds, noise._device_gamma, noise._device_scattering,
                 noise._device_strength,
                 *((self._noise_step_base, np.uint32(step)) if graph else (np.uint64(step),)),
-                self._scalar(noise.dt / (4.0 * noise.volume)))
+                self._scalar(noise.dt / (4.0 * noise.volume)),
+                *((noise._device_absorption_rate,) if noise.absorption_rate is not None else ()))
 
     def _kernel(self, model):
         key = (model, self._batched, self._complex_potential)
@@ -909,34 +1137,6 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         field = self._flat_gpu_input(envelope, self._real_dtype)
         return ((field, field), tuple(self._scalar(coefficient(time)) for time in times))
 
-    def _launch(self, model, psi, fields, potential, pumps, scales):
-        a = self._flat_gpu_input(fields[0], self._real_dtype) if fields else self._zero_res.ravel()
-        b = self._flat_gpu_input(fields[1], self._real_dtype) if len(fields) > 1 else a
-        vr, vi, vi_scale = self._potential(potential)
-        if self._model_features.time_dependent_potential:
-            vi_scale = self._scalar(1)
-        out = self.xp.empty_like(psi)
-        out_a = self.xp.empty_like(a) if model not in {"nonlinear", "none"} else a
-        out_b = self.xp.empty_like(b) if model not in {"single", "nonlinear", "none"} else b
-        p = self.config.physics
-        scalar = self._scalar
-        args = (psi.ravel().view(self._real_dtype), a, b, vr, vi, pumps[0], pumps[1],
-                out.ravel().view(self._real_dtype), out_a, out_b, np.int32(self._n),
-                np.int32(self._spatial_n), np.int32(pumps[0].size), np.int32(pumps[1].size),
-                scales[0], scales[1], vi_scale, scalar(self.config.solver.dt),
-                scalar(1 / p.hbar), scalar(p.g_C), scalar(p.g_R), scalar(p.g_I),
-                scalar(p.R), scalar(p.gamma_C), scalar(p.gamma_R), scalar(p.gamma_I),
-                scalar(p.gamma_A), scalar(p.R_IA), scalar(p.R_AI), scalar(p.kappa))
-        if self._physics_fields:
-            args += (np.int32(vr.size), self._physics_device)
-        if self._has_features:
-            self._feature_values((self._launch_time + self.config.solver.dt / 2,))
-            args += (*self._feature_static, self._feature_buffer, np.int32(0),
-                     np.int32(self._n // self._spatial_n), np.int32(vr.size))
-        args += self._noise_arguments(model, self._launch_step, False)
-        self._kernel(model)(((self._n + 255) // 256,), (256,), args)
-        return out, tuple(x.reshape(self._shape) for x in (out_a, out_b)[:len(fields)])
-
     def _launch_into(self, model, psi, fields, potential, pumps, scales,
                      out, out_fields, graph_scales=None, scale_index=0, noise_step=0):
         if self._spinor:
@@ -970,6 +1170,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         )
         if self._physics_fields:
             args += (np.int32(vr.size), self._physics_device)
+        elif self._batched:
+            args += (np.int32(vr.size),)
         if self._has_features:
             args += (*self._feature_static, self._feature_buffer,
                      np.int32(scale_index // 2 if graph_scales is not None else 0),
@@ -1034,8 +1236,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         spectrum = tuple(xp.empty(self._shape, self._complex_dtype) for _ in range(2))
         local = xp.empty(self._shape, self._complex_dtype)
         out = xp.empty_like(local)
-        # The k-space product is consumed by the inverse FFT before the local
-        # kernel overwrites out, so both can share one buffer.
+
+
         multiplied = out
         field_shape = ((self._shape[0], self._spinor_res_components, *self._shape[2:])
                        if self._spinor else self._shape)
@@ -1048,7 +1250,6 @@ class SplitStepFFTCudaSolver(AbstractSolver):
             if self._spinor:
                 self._spinor_spectral("full", spectrum[0], multiplied)
             else:
-                xp.multiply(spectrum[0], self._full_normalized, out=multiplied)
                 xp.multiply(spectrum[0], self._half, out=multiplied)
             advance_plan.fft(spectrum[0], multiplied, cufft.CUFFT_FORWARD)
             advance_plan.fft(multiplied, spectrum[0], cufft.CUFFT_INVERSE)
@@ -1119,7 +1320,8 @@ class SplitStepFFTCudaSolver(AbstractSolver):
             self._batched = state.batched
             self._n = int(np.prod(shape)) // (2 if self._spinor else 1)
             self._zero_res = self.xp.zeros(shape, self._real_dtype)
-            if self._has_features and not self._spinor_reference_features:
+            self._potential_cached = None
+            if self._has_features:
                 self._prepare_features()
             self._graph_cache.clear()
             self._graph_signature = None
@@ -1128,12 +1330,15 @@ class SplitStepFFTCudaSolver(AbstractSolver):
                 del self._zero_pump
 
     def _spinor_fast_supported(self, model):
-        if self._spinor_table is None or any(term.cuda is None for term in model.terms):
+        if self._spinor_table is None:
             return False
+        from polarism.reservoir.single_reservoir import SingleReservoir
+        from polarism.reservoir.double_reservoir import DoubleReservoir
+        from polarism.reservoir.quadratic_double_reservoir import QuadraticDoubleReservoir
+        from polarism.reservoir.no_reservoir import NoReservoir
         reservoir = model.reservoir
-        if type(reservoir).__name__ not in (
-                "SingleReservoir", "DoubleReservoir", "QuadraticDoubleReservoir",
-                "NoReservoir"):
+        if type(reservoir) not in (SingleReservoir, DoubleReservoir,
+                                  QuadraticDoubleReservoir, NoReservoir):
             return False
         if (hasattr(reservoir, "batch_physics") and
                 any(reservoir.batch_physics.any_nonzero(name) for name in
@@ -1142,16 +1347,33 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         return getattr(model.boundary.absorption, "after_step_is_noop", False)
 
     def advance(self, model, state, n_steps: int) -> None:
+        """Advance periodic Strang steps with reusable CUDA spectral plans.
+
+        Eligible reservoirs and boundary actions run in CUDA chunks or
+        graphs; other cases use individual steps. Each step updates field,
+        reservoir state, time and tick with second-order temporal coupling.
+
+        Parameters
+        ----------
+        model : Model
+            Potential, pump, reservoir and boundary action.
+        state : SimulationState
+            Mutable field ``(batch, component, *space)`` and time in ps.
+        n_steps : int
+            Number of configured time intervals.
+        """
         if self._spinor and not self._spinor_fast_supported(model):
             return super().advance(model, state, n_steps)
-        """Run supported periodic chunks with planned FFTs and optional graphs."""
         potential = model.potential_static if model.time_dependent_potential else model.potential
         pump = model.pump
         reservoir = model.reservoir
         boundary_condition = model.boundary
         start_step = state.step
-        self.batch_physics.check(state.field_k if state._field is None else state.field,
-                                 2 if self._spinor else 1)
+        checked_field = state.field_k if state._field is None else state.field
+        self.batch_physics.check(checked_field, 2 if self._spinor else 1)
+        if self._spinor and checked_field.shape[0] != self.batch_physics.members:
+            raise ValueError(f"Spinor state batch size {checked_field.shape[0]} requires "
+                             f"{self.batch_physics.members} batch physics members")
         if n_steps <= 0:
             return
         self._activate_shape(state)
@@ -1259,19 +1481,24 @@ class SplitStepFFTCudaSolver(AbstractSolver):
                             stream.synchronize()
                             pending_hosts.clear()
                 except Exception as exc:
-                    import sys
-                    self._graphs_failed = True
-                    self._graph_cache.clear()
-                    self._graph_signature = None
-                    print(f"split-step-fft-cuda: CUDA graphs unavailable ({exc}); using regular launches.",
-                          file=sys.stderr)
                     stream.synchronize()
+                    from cupy.cuda.runtime import CUDARuntimeError
+                    from cupy.cuda.compiler import CompileException
+                    from cupy.cuda import driver
                     if self._spinor:
                         self._spinor_spectral("inverse_half", spectrum_in, spec[0])
                     else:
                         xp.multiply(spectrum_in, self._conj_half, out=spec[0])
                     for target, source in zip(res[0], fields_in):
                         xp.copyto(target, source)
+                    if not isinstance(exc, (CUDARuntimeError, driver.CUDADriverError,
+                                            CompileException)):
+                        raise
+                    self._graphs_failed = True
+                    self._graph_cache.clear()
+                    self._graph_signature = None
+                    warnings.warn(f"split-step-fft-cuda: CUDA graphs unavailable ({exc}); "
+                                  "using regular launches.", RuntimeWarning)
                     done = 0
 
             if done < n_steps:
@@ -1324,8 +1551,32 @@ class SplitStepFFTCudaSolver(AbstractSolver):
         state.step = start_step + n_steps
         state.t = state.t0 + state.step * self.config.solver.dt
 
-    def step(self, model, state, dt):
-        """Advance K(dt/2) [R(dt/2) N(dt) R(dt/2)] K(dt/2)."""
+    def step(self, model, state, dt=None):
+        """Advance ``K(dt/2) R(dt/2) N(dt) R(dt/2) K(dt/2)``.
+
+        ``K`` is the spectral kinetic step, ``R`` a reservoir half-step,
+        and ``N`` the local condensate step. Built-in diffusion uses the
+        periodic real-space Laplacian in ``reservoir.step``; plugin
+        reservoirs retain their own step semantics. Reservoir state order is
+        active then inactive for either two-field built-in model. Wigner
+        noise follows the second reservoir half-step.
+
+        Parameters
+        ----------
+        model : Model
+            Physical model with reservoir, pump, potential, and boundary.
+        state : SimulationState
+            Mutable field and reservoir state, with batch, component, and
+            spatial axes.
+        dt : float, optional
+            Must be None or the configured interval in ps.
+
+        Returns
+        -------
+        StepReport
+            ``ACCEPTED`` after the state and time are advanced.
+        """
+        dt = self.fixed_step_dt(dt)
         if self._spinor:
             if self._spinor_fast_supported(model):
                 self.advance(model, state, 1)
@@ -1350,21 +1601,23 @@ class SplitStepFFTCudaSolver(AbstractSolver):
                               plan=self._plan(psi_k))
         reservoir_state = reservoir.get_state()
         cls = type(reservoir)
-        model = ({SingleReservoir: "single", DoubleReservoir: "double",
-                  QuadraticDoubleReservoir: "quadratic-double", NoReservoir: "none"}).get(cls)
+        reservoir_model = ({SingleReservoir: "single", DoubleReservoir: "double",
+                            QuadraticDoubleReservoir: "quadratic-double",
+                            NoReservoir: "none"}).get(cls)
         diffusion = any(reservoir.batch_physics.any_nonzero(name) for name in
                         ("reservoir_diffusion_R", "reservoir_diffusion_A",
-                         "reservoir_diffusion_I")) if model not in (None, "none") else False
-        self._launch_time = state.t
-        self._launch_step = state.step
-        if model is not None and not diffusion:
+                         "reservoir_diffusion_I")) if reservoir_model not in (None, "none") else False
+        if self._has_features:
+            self._feature_values((state.t + dt / 2,))
+        if reservoir_model is not None and not diffusion:
             pumps, scales = self._pump_pair(pump, state.t)
-            psi, fields = self._launch(model, psi, reservoir_state, potential, pumps, scales)
+            out = self.xp.empty_like(psi)
+            fields = tuple(self.xp.empty_like(field) for field in reservoir_state)
+            self._launch_into(reservoir_model, psi, reservoir_state, potential,
+                              pumps, scales, out, fields, noise_step=state.step)
+            psi = out
             reservoir.set_state(fields)
         else:
-            # Built-in diffusion uses periodic real_laplacian in reservoir.step;
-            # plugin reservoirs keep their own RK2 or other step semantics.
-            dt = self.config.solver.dt
             p1, p2 = (evaluate_pump(pump, state.t + dt / 4),
                       evaluate_pump(pump, state.t + 3 * dt / 4))
             reservoir.step(dt / 2, psi, p1)
@@ -1372,8 +1625,11 @@ class SplitStepFFTCudaSolver(AbstractSolver):
             current = reservoir.get_state()
             densities = (reservoir.get_active_density(current),
                          reservoir.get_inactive_density(current))
-            psi, _ = self._launch("nonlinear", psi, densities, potential,
-                                  (dummy, dummy), (self._scalar(1), self._scalar(1)))
+            out = self.xp.empty_like(psi)
+            self._launch_into("nonlinear", psi, densities, potential,
+                              (dummy, dummy), (self._scalar(1), self._scalar(1)),
+                              out, densities, noise_step=state.step)
+            psi = out
             reservoir.step(dt / 2, psi, p2)
             if self._noise is not None:
                 self._noise.apply_arrays(

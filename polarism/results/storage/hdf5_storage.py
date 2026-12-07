@@ -9,13 +9,27 @@ from typing import Any
 import h5py
 import numpy as np
 
-from polarism.results.storage.base_storage import BaseStorage, StorageContext
+from polarism.results.storage.base_storage import BaseStorage, StorageContext, json_ready
 from polarism.results.storage.storage_registry import register_storage
 
 
 @register_storage("hdf5")
 class HDF5Storage(BaseStorage):
-    """Store result batches in HDF5 files."""
+    """Store result batches in HDF5 files.
+
+    Attributes
+    ----------
+    h5_path : pathlib.Path
+        HDF5 file location.
+    h5_file : h5py.File
+        Open output handle.
+    h5_datasets : dict[str, h5py.Dataset]
+        Created or reopened datasets by path.
+    compression : str
+        HDF5 compression filter or ``"none"``.
+    compression_level : int
+        Gzip compression level when gzip is selected.
+    """
     h5_path: Path
     h5_file: h5py.File
     h5_datasets: dict[str, h5py.Dataset]
@@ -29,18 +43,41 @@ class HDF5Storage(BaseStorage):
         y: np.ndarray | None,
         context: StorageContext,
     ):
-        """Open the HDF5 output file."""
+        """Open the HDF5 output file.
+
+        Parameters
+        ----------
+        output_dir : pathlib.Path
+            Directory receiving result files.
+        batch_size : int
+            Maximum number of saved time samples buffered before a write.
+        config : Config or None
+            Simulation configuration, or None when using backend defaults.
+        x : array_like or None
+            One-dimensional x grid coordinates in µm, or None.
+        y : array_like or None
+            One-dimensional y grid coordinates in µm for 2D grids, or None.
+        context : StorageContext
+            Member indices and seeds, plus resume state and restored time in ps.
+
+    Raises
+    ------
+        ValueError
+            Raised when resumed output declares a format version other than 3.
+        """
         super().__init__(output_dir, batch_size)
         self.ndim = config.grid.ndim if config is not None else (2 if y is not None else 1)
         self.components = 2 if config is not None and config.physics.spin == "spinor" else 1
         self.reservoir_components = (config.reservoir.components or self.components) if config is not None else 1
         self.h5_path = self.output_dir / "results.h5"
+        if context.resume and self.h5_path.exists():
+            with h5py.File(self.h5_path, "r") as existing:
+                found = existing.attrs.get("format_version")
+                if found is not None and found != 3:
+                    raise ValueError(f"results format v{found} is not supported by this Polarism version; supported: 3")
         self.h5_file = h5py.File(self.h5_path, "a" if context.resume else "w")
         self.h5_datasets = {}
         from polarism import __version__
-        if context.resume and "format_version" in self.h5_file.attrs and self.h5_file.attrs["format_version"] != 3:
-            found = self.h5_file.attrs["format_version"]
-            raise ValueError(f"results format v{found} is not supported by this Polarism version; supported: 3")
         self.h5_file.attrs["format_version"] = 3
         self.h5_file.attrs["ndim"] = self.ndim
         self.h5_file.attrs["grid_type"] = config.grid.grid_type if config is not None else ""
@@ -66,7 +103,7 @@ class HDF5Storage(BaseStorage):
         if config is not None:
             config_group = self.h5_file.require_group("config")
             config_group.attrs["json"] = json.dumps(
-                asdict(config) if is_dataclass(config) else config,
+                json_ready(asdict(config) if is_dataclass(config) else config),
                 sort_keys=True,
             )
             member_seeds = context.member_seeds
@@ -74,7 +111,8 @@ class HDF5Storage(BaseStorage):
                 config_group.create_dataset("member_seeds", data=np.asarray(member_seeds, dtype=np.int64))
 
     def dump_batch(self) -> None:
-        """Write the current batch to HDF5."""
+        """Write the current batch to HDF5.
+        """
         if not self.time_buffer:
             return
 
@@ -109,7 +147,8 @@ class HDF5Storage(BaseStorage):
         self.h5_file.flush()
 
     def _write_dataset(self, name: str, data: np.ndarray, is_scalar: bool) -> None:
-        """Write one dataset to the HDF5 file."""
+        """Write one dataset to the HDF5 file.
+        """
         compression = None if self.compression == "none" else self.compression
         options = self.compression_level if compression == "gzip" else None
         if name not in self.h5_datasets:
@@ -141,6 +180,9 @@ class HDF5Storage(BaseStorage):
             leaf = name.split("/")[-1]
             if name == "time":
                 metadata = {"label": "time", "units": "ps", "dims": ["time"]}
+            elif name.startswith("scalar_groups/"):
+                metadata = {"label": leaf, "units": "",
+                            "dims": ["time", "member"] if self.members is not None else ["time"]}
             else:
                 metadata = self.dataset_metadata(leaf, field=not is_scalar)
                 if not is_scalar and leaf != "stokes" and "component" not in metadata["dims"]:
@@ -155,7 +197,16 @@ class HDF5Storage(BaseStorage):
             ds[old_size:new_size] = data
 
     def write_static(self, name: str, field: np.ndarray) -> None:
-        """Store a field once outside the frame axis."""
+        """Store a field once outside the frame axis.
+
+        Parameters
+        ----------
+        name : str
+            Saved result-node name.
+        field : numpy.ndarray
+            Spatial values with shape ``(ny, nx)`` or ``(nx,)``, optionally
+            prefixed by member or component axes; units follow the result node.
+        """
         compression = None if self.compression == "none" else self.compression
         options = self.compression_level if compression == "gzip" else None
         if f"static/{name}" in self.h5_file:
@@ -165,12 +216,13 @@ class HDF5Storage(BaseStorage):
             compression_opts=options, shuffle=compression is not None,
         )
         metadata = self.dataset_metadata(name, static=True, field=True)
-        if self.members is not None and field.ndim == self.ndim:
+        if self.members is not None and field.ndim == len(metadata["dims"]) - 1:
             metadata["dims"].remove("member")
         dataset.attrs.update(metadata)
 
     def finalize(self) -> None:
-        """Flush remaining data and close the HDF5 file."""
+        """Flush remaining data and close the HDF5 file.
+        """
         if self.batch_count > 0:
             self.dump_batch()
 
@@ -178,23 +230,44 @@ class HDF5Storage(BaseStorage):
             self.h5_file.close()
 
     def flush(self) -> None:
-        """Persist pending frames and flush the open HDF5 handle."""
+        """Persist pending frames and flush the open HDF5 handle.
+        """
         super().flush()
         self.h5_file.flush()
 
     def set_stop_times(self, stop_times) -> None:
-        """Store stop times in root metadata, aligned with member_index."""
+        """Store stop times in root metadata, aligned with member_index.
+
+        Parameters
+        ----------
+        stop_times : array_like
+            Per-member final simulation times in ps.
+        """
         self.h5_file.attrs["stop_time"] = np.asarray(stop_times, dtype=float)
         self.h5_file.flush()
 
     def set_step_statistics(self, statistics) -> None:
-        """Write adaptive trial statistics as root attributes."""
+        """Write adaptive trial statistics as root attributes.
+
+        Parameters
+        ----------
+        statistics : mapping[str, int or float]
+            Adaptive step counters and diagnostics.
+        """
         for name, value in statistics.items():
             self.h5_file.attrs[f"adaptive_{name}"] = value
         self.h5_file.flush()
 
     def write_accumulated(self, results, metadata) -> None:
-        """Write final accumulated datasets with sampling metadata."""
+        """Write final accumulated datasets with sampling metadata.
+
+        Parameters
+        ----------
+        results : mapping[str, AccumulatedResult]
+            Final observable records containing values, dimensions, units, and labels.
+        metadata : mapping[str, dict]
+            Sampling and normalization metadata keyed by observable name.
+        """
         root = self.h5_file.require_group("accumulated")
         for name, result in results.items():
             group = root.require_group(name)

@@ -111,6 +111,52 @@ def test_rk4_advance_buffer_failure_does_not_mark_cache_valid():
     assert solver._advance_buffers[0][0].size == 8
 
 
+def test_rk4_noise_base_allocation_retries():
+    class _XP:
+        uint64 = np.uint64
+        cuda = type("Cuda", (), {"Stream": staticmethod(lambda non_blocking: object())})()
+        empty = staticmethod(np.empty)
+
+        def __init__(self):
+            self.fail = True
+
+        def zeros(self, size, dtype):
+            if self.fail:
+                self.fail = False
+                raise MemoryError("injected noise base allocation failure")
+            return np.zeros(size, dtype=dtype)
+
+    solver = RK4CudaSolver.__new__(RK4CudaSolver)
+    solver.xp = _XP()
+    solver.N = 4
+    solver._members = 2
+    solver._reservoir_type = "single"
+    solver._complex_dtype = np.complex128
+    solver._real_dtype = np.float64
+    solver._fused_noise = True
+    with pytest.raises(MemoryError, match="injected noise base allocation failure"):
+        solver._ensure_advance_buffers()
+    assert not hasattr(solver, "_advance_buffers")
+    solver._ensure_advance_buffers()
+    assert solver._advance_buffers[0][0].size == 8
+    assert solver._noise_step_base.dtype == np.uint64
+    assert solver._advance_stream is not None
+
+
+def test_rk4_tiled_buffer_init_skips_staged_arrays():
+    solver = RK4CudaSolver.__new__(RK4CudaSolver)
+    solver.xp = np
+    solver.N = 16
+    solver._members = 1
+    solver._precision = "double"
+    solver._reservoir_type = "single"
+    solver._use_tiled = True
+    solver._tile_shape = (8, 8)
+    solver._init_gpu_buffers()
+    assert solver._k_psi is None
+    assert solver._k_reservoir is None
+
+
 def test_rk4_batch_retries_failed_stage_allocation():
     solver = RK4CudaSolver.__new__(RK4CudaSolver)
     solver.config = Config()
@@ -158,13 +204,16 @@ def test_rk4_batch_allocation_failure_retries():
             raise MemoryError("injected batch allocation failure")
         return original(*args, **kwargs)
 
+    if solver._use_tiled and solver._tile_shape is not None:
+        pytest.skip("tiled kernels allocate no staged buffers")
     try:
         cp.empty = fail_once
         with pytest.raises(MemoryError, match="injected batch allocation failure"):
             solver._activate_batch(small_args[-1].field.shape, small_args[-1].batched)
+            solver._ensure_stage_buffers()
     finally:
         cp.empty = original
-    assert not solver._batch_ready
+    assert solver._k_psi is None
     _assert_matches_fresh(solver, small_args, "rk4-cuda", 2, cp)
 
 

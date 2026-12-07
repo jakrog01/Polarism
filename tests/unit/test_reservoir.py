@@ -10,7 +10,7 @@ from polarism.reservoir.quadratic_double_reservoir import QuadraticDoubleReservo
 from polarism.reservoir.single_reservoir import SingleReservoir
 from tests.unit.conftest import grid
 
-TOL_MACHINE_F64 = 1e-12  # Exact algebraic identity in float64.
+TOL_MACHINE_F64 = 1e-12
 
 
 @pytest.mark.parametrize("kind,arity", [(SingleReservoir, 1), (DoubleReservoir, 2), (QuadraticDoubleReservoir, 2)])
@@ -58,5 +58,5 @@ def test_zero_diffusion_is_formula_only(kind, grid_type: str) -> None:
 def test_quadratic_reservoir_rejects_mismatched_pump_shape() -> None:
     compute_engine.xp = np
     reservoir = QuadraticDoubleReservoir(ReservoirParameters(expose_results=False), PhysicsConstants(), grid(8, 8))
-    with pytest.raises(ValueError, match="pump and psi"):
+    with pytest.raises(ValueError, match="must broadcast to reservoir state shape"):
         reservoir.get_derivatives(np.ones((1, 1, 8, 8), complex), np.ones((7, 8)), reservoir.get_state())

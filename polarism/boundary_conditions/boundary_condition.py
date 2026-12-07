@@ -20,7 +20,13 @@ if TYPE_CHECKING:
 
 
 class BoundaryCondition:
-    """Apply boundary actions around each solver step."""
+    """Coordinate boundary potential and post-step attenuation.
+
+    Attributes
+    ----------
+    absorption : AbsorptionStrategy
+        Selected CAP, mask, or no-op strategy for the grid.
+    """
     absorption: AbsorptionStrategy
 
     def __init__(
@@ -31,25 +37,50 @@ class BoundaryCondition:
         dt: float,
         batch_physics=None,
     ):
-        """Set up the boundary absorption strategy."""
+        """Create the selected absorber and provide its solver time step.
+
+        Parameters
+        ----------
+        grid : SimulationGrid
+            Simulation grid with spatial axes (nx,) or (ny, nx), coordinates in um.
+        boundary_conditions_config : BoundaryConditionParameters
+            Absorption type, edge width, and strength in 1/ps.
+        physics_constants : PhysicsConstants
+            Physical constants including hbar in meV ps.
+        dt : float
+            Solver step duration in ps.
+        batch_physics : object
+            Optional member-specific physical parameters."""
         self.absorption = create_absorption_strategy(
             grid, boundary_conditions_config, physics_constants
         )
         self.absorption.set_time_step(dt)
-        if batch_physics:
+        if batch_physics and self.absorption.uses_batched_hbar:
             physics = BatchPhysics(physics_constants, batch_physics, compute_engine.xp, ndim=grid.ndim)
-            if boundary_conditions_config.absorption == "cap" and "hbar" in physics.host:
-                self.absorption.potential_dist = (
-                    -0.5j * physics.get("hbar") * boundary_conditions_config.strength
-                    * self.absorption.absorption_profile
-                )
+            if "hbar" in physics.host:
+                self.absorption.set_batch_hbar(physics.get("hbar"))
 
     def before_step_action(self) -> Union[np.ndarray, cp.ndarray]:
-        """Return the boundary potential term."""
+        """Return the absorber's pre-step potential in meV.
+
+        Returns
+        -------
+        array_like or float
+            Complex potential in meV or scalar zero."""
         return self.absorption.get_potential_distribution()
 
     def after_step_action(
         self, psi: Union[np.ndarray, cp.ndarray]
     ) -> Union[np.ndarray, cp.ndarray]:
-        """Apply the boundary action to psi."""
+        """Return psi after the absorber's post-step action.
+
+        Parameters
+        ----------
+        psi : numpy.ndarray or cupy.ndarray
+            Complex field shaped (batch, component, nx) or (batch, component, ny, nx).
+
+        Returns
+        -------
+        array_like
+            Field shaped like psi after optional attenuation."""
         return self.absorption.apply_absorption(psi)

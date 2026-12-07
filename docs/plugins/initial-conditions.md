@@ -26,19 +26,22 @@ casts the result to `cdtype`, and rejects any other shape. In a spinor run, a si
 plugin-specific keys.
 
 The built-in `zero` type is never evaluated: the start field is then exactly the
-noise field, which keeps existing runs bit-identical.
+noise field, which keeps existing runs bit-identical. An explicit registry
+override of `zero` is evaluated like any other plugin.
 
 ## Step-by-step
 
 1. Create `polarism_plugins/initial_condition/gaussian_packet.py`.
 2. Define a function taking `grid`, `cfg`, `xp` and `cdtype`; decorate it with
    a unique `register_initial_condition` name.
-3. Return a full field built from `grid.X` and `grid.Y`, and select the name
+3. Return a full field built from `grid.X` and, in 2D, `grid.Y`; select the name
    with `cfg.initial_condition.type`.
 4. Construct `SimulationController(cfg)` and inspect `controller.state.psi`
    before running.
 
 ## Complete example
+
+Save this function in the file from step 1 before running either snippet below.
 
 ```python
 from polarism.initial_condition import register_initial_condition
@@ -56,6 +59,7 @@ def gaussian_packet(grid, cfg, xp, cdtype):
 ```python
 import numpy as np
 import polarism as ps
+import polarism_plugins.initial_condition.gaussian_packet
 
 cfg = ps.Config()
 cfg.grid.nx = cfg.grid.ny = 8
@@ -81,7 +85,7 @@ can vary inside one batch.
 
 ## Pitfalls
 
-- Return `grid.shape` for a scalar field or `(2, *grid.shape)` for a spinor field. A scalar value or any other shape raises an error.
+- Return `grid.shape` for a scalar field or `(2, *grid.shape)` for a spinor field. A value without `.shape` raises `TypeError`; an incompatible shape or non-finite field raises `ValueError`.
 - The returned field is added to the noise field. Set `noise.enabled = False`
   for a purely deterministic start.
 - The vortex type needs a 2D grid; a plugin that does should check `grid.ndim`.
@@ -91,6 +95,7 @@ can vary inside one batch.
 ```python
 import numpy as np
 import polarism as ps
+import polarism_plugins.initial_condition.gaussian_packet
 
 cfg = ps.Config()
 cfg.grid.nx = cfg.grid.ny = 8

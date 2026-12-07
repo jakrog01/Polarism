@@ -1,9 +1,9 @@
 """Emission spectrum E(k), momentum distribution and g1 of a pumped condensate.
 
-A Gaussian spot above threshold is integrated with adaptive DOP853 steps.
+A Gaussian spot above threshold is integrated with adaptive DOP853 steps on GPU.
 After the condensate has formed, accumulators sample the field every 0.1 ps
 and the script plots the spectrum against the bare dispersion, marks the
-emission energy and shows the radial momentum distribution and |g1|.
+emission energy and shows ky = 0 cuts of the momentum distribution and |g1|.
 """
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,6 +13,12 @@ from polarism.compute_engine import compute_engine
 
 
 def main() -> None:
+    """Sample and plot emission spectrum, momentum, and first-order coherence.
+
+    A pumped two-dimensional condensate is integrated through 600 ps;
+    the resulting three-panel figure is saved as
+    spectra_and_correlations.png.
+    """
     cfg = ps.Config()
     cfg.grid.nx = cfg.grid.ny = 128
     cfg.grid.lx = cfg.grid.ly = 80.0
@@ -39,7 +45,7 @@ def main() -> None:
         "momentum-distribution": {"start": 200.0, "every": 1.0},
     }
 
-    cfg.compute_engine.use_gpu = False
+    cfg.compute_engine.use_gpu = True
     compute_engine.configure(cfg.compute_engine)
 
     controller = ps.SimulationController(cfg)
@@ -55,7 +61,7 @@ def main() -> None:
 
     n_k = accumulated["momentum_distribution"].value
     g1 = np.abs(accumulated["g1"].value)
-    x = np.fft.fftshift(np.fft.fftfreq(cfg.grid.nx, 1 / cfg.grid.lx))
+    lag_x = np.fft.fftshift(np.fft.fftfreq(cfg.grid.nx, 1 / cfg.grid.lx))
 
     figure, (left, middle, right) = plt.subplots(1, 3, figsize=(14, 4.2))
     left.pcolormesh(kx, energy, np.log10(spectrum + spectrum.max() * 1e-6), shading="auto")
@@ -68,7 +74,7 @@ def main() -> None:
     middle.semilogy(kx, n_k[cfg.grid.ny // 2])
     middle.set(xlim=(-3, 3), xlabel="kx (µm⁻¹)", ylabel="n(k) (particles/mode)",
                title="Momentum distribution, ky = 0")
-    right.plot(x, g1[cfg.grid.ny // 2])
+    right.plot(lag_x, g1[cfg.grid.ny // 2])
     right.set(xlabel="Δx (µm)", ylabel="|g1(Δx)|", ylim=(0, 1.05), title="First-order coherence")
     figure.tight_layout()
     figure.savefig("spectra_and_correlations.png", dpi=150)

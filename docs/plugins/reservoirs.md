@@ -14,26 +14,28 @@ field, and validation warns when a laser has nonzero power.
 
 `create_reservoir` calls
 `ReservoirClass(reservoir_config, physics, grid, precision)`. Subclass
-`AbstractReservoir`. Its abstract constructor declaration omits `precision`,
-but a concrete plugin must accept it because the factory passes it.
+`AbstractReservoir` and accept these constructor arguments.
 
 For per-member physics, the factory calls
 `ReservoirClass(reservoir_config, physics, grid, precision,
 batch_physics=values)`. `values` maps a `PhysicsConstants` float field to a
 one-dimensional array of length `B`. A plugin that accepts it must apply each
-member's constants to the leading axis of canonical `(B, 1, *S)` arrays. Ordinary runs keep the existing
+member's constants to the leading axis of canonical `(B, C_R, *S)` arrays. Ordinary runs keep the existing
 four-argument call; the factory raises a named error when a physics batch
 selects a plugin without `batch_physics`.
 
 | Name and signature | Caller and timing | Return or state | Status |
 | --- | --- | --- | --- |
-| `__init__(reservoir_config, physics, grid, precision)` | Factory, once | Initialize real `(1, 1, *S)` fields and coefficients | Required |
-| `get_state()` | Stage-coupled solvers and `step` | Tuple of canonical `(B, 1, *S)` arrays | Abstract |
+| `__init__(reservoir_config, physics, grid, precision)` | Factory, once | Initialize real `(1, C_R, *S)` fields and coefficients | Required |
+| `get_state()` | Stage-coupled solvers and `step` | Tuple of canonical `(B, C_R, *S)` arrays | Abstract |
 | `set_state(state)` | Solvers after a step | Store a tuple matching `get_state()` | Abstract |
-| `get_derivatives(psi, pump, state, rho=None)` | RK4 stages and example `step` | Canonical `psi`, `state`, `rho`; derivatives match state shape | Abstract |
-| `step(dt, psi_mid, pump)` | Split-step and midpoint-style solvers | Update stored fields; returns `None` | Abstract |
-| `get_reservoir_density()` | Client code | Public `grid.shape` or `(B, *S)` array | Abstract |
+| `get_derivatives(psi, pump, state, rho=None)` | RK4 stages and example `step` | Canonical `psi` and `state`; `rho` is an optional precomputed density in reservoir component shape; derivatives match state shape | Abstract |
+| `step(dt, psi, Pxy)` | Split-step and midpoint-style solvers | Update stored fields; returns `None` | Abstract |
+| `get_reservoir_density()` | Client code | Public active density, with shapes described below | Abstract |
 | `make_result_nodes()` | Controller output setup | List of `ResultNode`; `[]` is valid | Abstract |
+| `reset(batch_size=None)` | Factory before a batched sweep | Reallocate zero state of shape `(B, C_R, *S)`; `None` means one unbatched state | Required for sweeps |
+| `components` | Spinor solver and checkpoint code | Reservoir component count `C_R`, either `1` for shared or `2` for separate spinor reservoirs | Required for spinor runs |
+| `state_names` | Checkpoint save and load | Tuple of names in `get_state()` order | Required for named checkpoints |
 | `get_active_density(state)` | Solvers at stage evaluations | Density coupled to condensate; defaults to `state[0]` | Optional override |
 | `get_inactive_density(state)` | Solvers at stage evaluations | Inactive density; defaults to zero array | Optional override |
 
@@ -42,7 +44,13 @@ selects a plugin without `batch_physics`.
     `get_state()`, in the same order. Built-in stage-coupled solvers combine
     these tuples element by element.
 
-`S` is `(nx,)` in 1D or `(ny, nx)` in 2D. Diffusion follows the existing axes:
+`S` is `(nx,)` in 1D or `(ny, nx)` in 2D. `psi` has shape `(B, C, *S)`;
+`C=2` for spinor fields. For spinor reservoirs, `C_R=1` shares one state
+between components and uses the sum of their condensate densities. `C_R=2`
+keeps one state per component and applies its pump weight and condensate
+density separately. `get_reservoir_density()` returns the active density:
+`S` or `(B,*S)` for `C_R=1`, and `(2,*S)` or `(B,2,*S)` for `C_R=2`.
+The `none` model returns scalar zero. Diffusion follows the existing axes:
 periodic wrapping or mirrored Neumann boundaries on each spatial axis.
 
 ## Step-by-step
@@ -71,6 +79,10 @@ precomputed `rho` and includes the configured reservoir diffusion term.
 `step` uses an explicit midpoint update. `set_state` clips negative density
 and preserves the configured real dtype. This teaching example returns no
 reservoir result nodes, though the condensate and pump nodes still work.
+It implements `reset(batch_size)` for sweeps and declares `components=1` and
+`state_names=("nR",)` for checkpoint naming. Its coefficients are shared across
+batch members; plugins that vary physics by member must also accept and apply
+`batch_physics`.
 
 ## GPU and performance notes
 
@@ -90,12 +102,15 @@ reservoir classes. Compare small CPU and GPU runs before production use.
 
 ## Pitfalls
 
-- A subclass of a built-in reservoir still counts as a plugin for
-  `split-step-fft-cuda`'s exact-class fast-path check.
+- A subclass or separate class with the same name as a built-in reservoir
+  uses `split-step-fft-cuda`'s generic path; the fused path requires the exact
+  built-in class.
 - Changing the tuple order without updating density accessors changes the
   condensate coupling.
 - `make_result_nodes()` is called only when result nodes are built; do not
   rely on it for physics initialization.
+- Stored result frames can hold live state views until the next write. Replace
+  state arrays in `set_state` instead of mutating them in place.
 
 ## Testing
 
