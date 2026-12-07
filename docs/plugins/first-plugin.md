@@ -62,7 +62,7 @@ cfg.solver.method = "rk4-fdm"
 cfg.solver.dt = 0.001
 cfg.solver.total_time = 0.01
 cfg.result.save_results = True
-cfg.result.save_hdf5 = True
+cfg.result.formats = ("hdf5",)
 cfg.result.output_directory = "results"
 
 ps.SimulationController(cfg).run()
@@ -95,7 +95,7 @@ with ps.load_results(files[-1]) as saved:
     assert pump.max() > 0
 ```
 
-Save this as `inspect.py` and run `.venv/bin/python inspect.py`. A fresh
+Save this as `check_pump.py` and run `.venv/bin/python check_pump.py`. A fresh
 `results/` directory makes the last-file selection unambiguous.
 
 ## 5. Select it from YAML and the CLI
@@ -119,12 +119,11 @@ Unknown laser entry keys, including `ring_radius`, become that laser's
   --grid.nx 32 --grid.ny 32 --grid.lx 40 --grid.ly 40 \
   --reservoir.reservoir-type single --solver.method rk4-fdm \
   --solver.dt 0.001 --solver.total-time 0.01 \
-  --result.save-results --result.save-hdf5 --result.output-directory results
+  --result.save-results --result.formats hdf5 --result.output-directory results
 ```
 
-For a single pump with the example's default radius, the direct CLI selection
-is `--laser.laser-type example-ring`; set the remaining physics and output
-flags as above. `--laser.mode multiple` instead reads the YAML entries.
+`--laser.mode multiple` reads the YAML entries, including the required
+`ring_radius` value for this example.
 
 ## 6. Add a CPU test
 

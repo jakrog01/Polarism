@@ -108,7 +108,6 @@ def test_scalar_csv_empty_resume_writes_one_header(tmp_path, example_classes) ->
 
 def test_example_center_stays_at_periodic_seam(example_classes) -> None:
     """Use the circular mean when density straddles periodic endpoints."""
-    compute_engine.xp = np
     grid = example_classes.LabelledPeriodicGrid(GridParameters(
         ndim=1, nx=8, lx=8.0, extra={"label": "test"},
         grid_type="example-labelled-periodic",
@@ -127,9 +126,13 @@ def test_example_center_stays_at_periodic_seam(example_classes) -> None:
 
 def test_labelled_grid_rejects_empty_label(example_classes) -> None:
     """Reject labels that carry no readable text."""
-    compute_engine.xp = np
     with pytest.raises(ValueError, match="grid.extra.label"):
         example_classes.LabelledPeriodicGrid(GridParameters(
             ndim=1, nx=8, lx=8.0, extra={"label": " "},
             grid_type="example-labelled-periodic",
         ))
+
+
+@pytest.fixture(autouse=True)
+def restore_compute_engine(monkeypatch):
+    monkeypatch.setattr(compute_engine, "xp", np)
