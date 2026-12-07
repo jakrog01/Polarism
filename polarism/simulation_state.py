@@ -74,8 +74,9 @@ class SimulationState:
         k_cutoff_um : float or None, default None
             Wave-number cutoff in 1/um for filtered noise.
         seed : int or None, default None
-            Random generator seed. Batch members and spin components use
-            independent streams derived from this seed.
+            Random generator seed. Spin components use independent streams
+            derived from this seed; every batch member starts from the same
+            realization (sweeps give each member its own ``noise.seed``).
         batch_size : int or None, default None
             Explicit positive batch length; None exposes an unbatched view.
         initial_condition : InitialConditionParameters or None, default None
@@ -110,27 +111,25 @@ class SimulationState:
                 raise ValueError("scalar state requires a scalar initial condition")
         else:
             deterministic = None
-        members = []
-        for member in range(self.batch_size):
-            fields = []
-            for component in range(components):
-                field = make_initial_psi(
-                    xp, grid.shape, grid.spacing, eps,
-                    mode=mode, k_cutoff_um=k_cutoff_um,
-                    seed=seed, stream=member * components + component,
-                    cdtype=cdtype, rdtype=rdtype,
-                )
-                if deterministic is not None:
-                    if components == 1:
+        fields = []
+        for component in range(components):
+            field = make_initial_psi(
+                xp, grid.shape, grid.spacing, eps,
+                mode=mode, k_cutoff_um=k_cutoff_um,
+                seed=seed, stream=component,
+                cdtype=cdtype, rdtype=rdtype,
+            )
+            if deterministic is not None:
+                if components == 1:
+                    field = field + deterministic
+                elif deterministic.shape == grid.shape:
+                    if component == 0:
                         field = field + deterministic
-                    elif deterministic.shape == grid.shape:
-                        if component == 0:
-                            field = field + deterministic
-                    else:
-                        field = field + deterministic[component]
-                fields.append(field)
-            members.append(xp.stack(fields))
-        self._field = xp.stack(members)
+                else:
+                    field = field + deterministic[component]
+            fields.append(field)
+        member = xp.stack(fields)
+        self._field = xp.broadcast_to(member, (self.batch_size, *member.shape)).copy()
         self._field_k = None
         self.t = 0.0
         self.t0 = 0.0

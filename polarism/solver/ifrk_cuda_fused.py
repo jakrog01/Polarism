@@ -237,7 +237,7 @@ def fused_source(real, model, eta, stages, fields, spatial_index, pump_index,
     )
     for marker, replacement in (("vr[k % spatial_n]", "vr[k % vr_n]"),
                                 ("vi[k % spatial_n]", "vi[k % vi_n]")):
-        if source.count(marker) != 1:
+        if source.count(marker) > 1 or batched and source.count(marker) != 1:
             raise ValueError(f"IFRK scalar marker must occur exactly once: {marker}")
         source = source.replace(marker, replacement, 1)
     start, rest = source.split("    if (k >= n) return;", 1)

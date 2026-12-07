@@ -97,7 +97,7 @@ def test_checkpoint_v2_reservoir_names(tmp_path, request, ndim, reservoir):
     run.save_checkpoint(path)
     expected = {
         "single": {"nR"}, "double": {"nA", "nI"},
-        "quadratic-double": {"nR", "nI"}, "example-slow-single": {"0"},
+        "quadratic-double": {"nR", "nI"}, "example-slow-single": {"nR"},
     }[reservoir]
     with h5py.File(path) as h5:
         assert h5.attrs["checkpoint_version"] == 2

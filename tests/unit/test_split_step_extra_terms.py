@@ -73,6 +73,7 @@ def _initial(spinor, batched, nx):
                            nx, amplitudes[0], dtype=np.complex128)
     if not batched:
         return single
+    single = single if spinor else single[None]
     return np.stack((single, single * 1.2))
 
 
@@ -90,7 +91,7 @@ def _run(cfg, spinor, batched, gpu=False, fallback=False):
     if gpu:
         import cupy as cp
         field = cp.asnumpy(field)
-    return initial, field
+    return initial.reshape(field.shape), field
 
 
 def _density_error(initial, field, alpha):

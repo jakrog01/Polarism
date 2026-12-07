@@ -163,7 +163,7 @@ def test_state_streams_cache_and_dtype():
     state = SimulationState(mesh, seed=5, batch_size=3, components=2, precision="single")
     assert state.psi.shape == (3, 2, mesh.nx)
     assert not np.array_equal(state.psi[0, 0], state.psi[0, 1])
-    assert not np.array_equal(state.psi[0, 0], state.psi[1, 0])
+    np.testing.assert_array_equal(state.psi[0], state.psi[1])
     next_seed = SimulationState(mesh, seed=6, components=2, precision="single")
     assert not np.array_equal(state.psi[0, 1], next_seed.psi[0])
     expected = make_initial_psi(np, mesh.shape, mesh.spacing, 1e-3, seed=5,

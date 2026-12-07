@@ -32,6 +32,7 @@ def test_filtered_mode_requires_cutoff() -> None:
 def test_invalid_entry_overrides(mode, overrides):
     cfg = small_config()
     cfg.laser.mode = mode
+    cfg.laser.config_file = "lasers.yaml" if mode == "multiple" else None
     cfg.laser.entry_overrides = overrides
     with pytest.raises(ConfigValidationError, match="laser.entry_overrides"):
         validate_config(cfg)

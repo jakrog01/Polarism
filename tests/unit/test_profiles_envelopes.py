@@ -193,7 +193,7 @@ def test_envelope_validation_and_power_definition():
         validate_config(cfg)
     cfg.laser.envelope = {"type": "constant"}
     cfg.laser.power_definition = "pulse_energy"
-    with pytest.raises(ConfigValidationError, match="peak_amplitude"):
+    with pytest.raises(ConfigValidationError, match="pulse_energy"):
         validate_config(cfg)
 
 

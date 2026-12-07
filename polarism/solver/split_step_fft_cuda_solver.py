@@ -301,7 +301,7 @@ def kernel_source(precision: str, model: str, batched: bool = False,
         "real gammaR, real gammaI, real gammaA, real ria, real rai, real kappa,\n"
         "    int potential_n, const real* batch_constants) {\n    int j",
     )
-    for marker in ("vr[j % spatial_n]", "vi[j % spatial_n]"):
+    for marker in ("vr[j % spatial_n]", "vi[j % spatial_n]") if batched else ():
         if source.count(marker) != 1:
             raise ValueError(f"Expected one potential read: {marker}")
         source = source.replace(marker, marker.replace("spatial_n", "potential_n"))
