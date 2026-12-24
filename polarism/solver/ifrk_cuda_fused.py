@@ -154,7 +154,7 @@ def _stage_finish_source(source, physics_fields, batched=False):
 
 def fused_source(real, model, eta, stages, fields, spatial_index, pump_index,
                  sincos, physics_fields=(), stage0_direct=False,
-                 finish_in_stage=False, batched=False):
+                 finish_in_stage=False, batched=False, k_projection=False):
     """Render scalar fused Lawson stage and reservoir CUDA kernels.
 
     Parameters
@@ -183,6 +183,8 @@ def fused_source(real, model, eta, stages, fields, spatial_index, pump_index,
         Whether to merge reservoir completion into the stage kernel.
     batched : bool
         Whether scalar stage kernels receive separate potential array sizes.
+    k_projection : bool
+        Whether to zero excluded Fourier modes in stage and final combinations.
 
     Returns
     -------
@@ -192,6 +194,20 @@ def fused_source(real, model, eta, stages, fields, spatial_index, pump_index,
     source = _SOURCE.format(real=real, model=model, eta=eta, stages=stages,
                             fields=fields, spatial_index=spatial_index,
                             pump_index=pump_index, sincos=sincos)
+    if k_projection:
+        source = source.replace(
+            "const real* f, const real* k2,",
+            "const real* f, const real* k2, const bool* k_mask,", 1)
+        source = source.replace(
+            "    if (k >= n) return;",
+            "    if (k >= n) return;\n"
+            f"    if (!k_mask[{spatial_index}]) {{\n"
+            "        out[2*k] = out[2*k+1] = (real)0;\n"
+            "#if ETA\n"
+            "        if (stage != STAGES) lap[2*k] = lap[2*k+1] = (real)0;\n"
+            "#endif\n"
+            "        return;\n"
+            "    }", 1)
     if model == 3:
         source = source.replace("    real active = res0[k];",
                                 "    real active = (real)0;")
@@ -681,6 +697,8 @@ class FusedIFRK:
         self.complex = solver._complex_dtype
         self.scalar = solver._scalar
         self.k2 = self.xp.ascontiguousarray(solver._k_squared).ravel()
+        self._mask_arg = ((self.xp.ascontiguousarray(solver.k_mask).ravel(),)
+                          if solver.k_mask is not None else ())
         if self.spinor:
             self.res_components = self.model.reservoir_components
             self._spinor_matrix = self.xp.ascontiguousarray(
@@ -886,7 +904,7 @@ class FusedIFRK:
         self._buffers = None
         self._model_id = None
         self._buffer_shape = None
-        stage0_direct = (self._batched and not self.eta
+        stage0_direct = (self._batched and not self.eta and not self._mask_arg
                          and self.solver._c[0] == 0
                          and all(value == 0 for value in self.solver._a[0]))
         finish_in_stage = self._batched and model_id != 3 and not self.spinor
@@ -915,7 +933,7 @@ class FusedIFRK:
                               physics_fields=self._physics_fields,
                               stage0_direct=stage0_direct,
                               finish_in_stage=finish_in_stage,
-                              batched=self._batched))
+                              batched=self._batched, k_projection=bool(self._mask_arg)))
         if self._has_features:
             real_type = "float" if self.real == xp.float32 else "double"
             source = (spinor_feature_source(
@@ -935,6 +953,9 @@ class FusedIFRK:
 
 
         stage_k.fill(0)
+        if self._mask_arg and self._noise is not None:
+            # Warm the spectral noise projection before stream capture.
+            xp.multiply(stage_k, self.solver.k_mask, out=stage_k)
         plan.fft(stage_k, stage_psi, cufft.CUFFT_INVERSE)
         plan.fft(stage_psi, f[0], cufft.CUFFT_FORWARD)
         xp.cuda.get_current_stream().synchronize()
@@ -996,12 +1017,13 @@ class FusedIFRK:
                        if self.spinor else
                        ((np.int32(self.vr.size), np.int32(self.vi.size)) + self._physics_arg
                         if self._batched else ()))
+        combine_in = (spectrum_in.view(self.real).ravel(), f.view(self.real).ravel(), self.k2)
+        combine_in += self._mask_arg
         for i in range(self.s):
             if i == 0 and self._stage0_direct:
                 self._plan.fft(spectrum_in, stage_psi, cufft.CUFFT_INVERSE)
             else:
-                self._kernels["combine_k"](launch, block, (
-                    spectrum_in.view(self.real).ravel(), f.view(self.real).ravel(), self.k2,
+                self._kernels["combine_k"](launch, block, combine_in + (
                     self.a, self.b, self.c, stage_k.view(self.real).ravel(),
                     lap_k.view(self.real).ravel(), np.int32(self.n), np.int32(self.spatial_n), np.int32(i),
                     self.dt, self.rate) + combine_extra)
@@ -1025,8 +1047,7 @@ class FusedIFRK:
                     np.int32(self.n // self.spatial_n), np.int32(self.vr.size),
                     np.int32(self.vi.size)) if self._has_features else ()))
             self._plan.fft(rhs, f[i], cufft.CUFFT_FORWARD)
-        self._kernels["combine_k"](launch, block, (
-            spectrum_in.view(self.real).ravel(), f.view(self.real).ravel(), self.k2,
+        self._kernels["combine_k"](launch, block, combine_in + (
             self.a, self.b, self.c, spectrum_out.view(self.real).ravel(),
             lap_k.view(self.real).ravel(), np.int32(self.n), np.int32(self.spatial_n), np.int32(self.s),
             self.dt, self.rate) + combine_extra)
@@ -1053,6 +1074,8 @@ class FusedIFRK:
             noise_launch = (((2*self.n+255)//256,) if self.spinor else launch)
             self._noise_kernel(graph_noise)(noise_launch, block, noise_args)
             self._plan.fft(stage_psi, spectrum_out, cufft.CUFFT_FORWARD)
+            if self._mask_arg:
+                xp.multiply(spectrum_out, self.solver.k_mask, out=spectrum_out)
 
     def _copy_in(self, state, reservoir):
         xp = self.xp
@@ -1226,7 +1249,8 @@ class FusedIFRK:
                         and self.solver._can_skip_after_step(boundary_condition))
             pending_hosts = []
             if graph_ok:
-                nodes_per_step = ((4 + int(self.eta))*self.s + 2 + 4*int(self._noise is not None)
+                noise_nodes = 4 + bool(self._mask_arg) if self._noise is not None else 0
+                nodes_per_step = ((4 + int(self.eta))*self.s + 2 + noise_nodes
                                   - int(self._stage0_direct) - int(self._finish_in_stage)
                                   + (len(self.unique_c) if multi else 0))
                 max_length = max(2, min(64, (1800 // nodes_per_step) // 2 * 2))

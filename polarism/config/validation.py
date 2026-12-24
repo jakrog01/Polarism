@@ -251,6 +251,31 @@ def _validate_solver(cfg: Config) -> None:
         raise ConfigValidationError("solver.cuda_graphs must be a boolean")
     if type(s.adaptive) is not bool:
         raise ConfigValidationError("solver.adaptive must be a boolean")
+    if s.k_max_um is not None:
+        _number("solver.k_max_um", s.k_max_um, minimum=0, strict=True)
+        if not caps.k_projection:
+            raise ConfigValidationError(f"solver.method={s.method!r} does not support solver.k_max_um")
+        if components != 1:
+            raise ConfigValidationError("solver.k_max_um requires a scalar field")
+        if s.adaptive:
+            raise ConfigValidationError("solver.k_max_um requires fixed steps (solver.adaptive=false)")
+        g = cfg.grid
+        if grid_boundary(g.grid_type) != "periodic":
+            raise ConfigValidationError("solver.k_max_um requires a periodic grid")
+        spacing = g.lx / g.nx
+        if g.ndim == 2:
+            spacing = max(spacing, g.ly / g.ny)
+        nyquist = math.pi / spacing
+        if s.k_max_um > nyquist:
+            raise ConfigValidationError(
+                f"solver.k_max_um must be <= the smallest Nyquist wavenumber ({nyquist:.6g} 1/um)")
+        try:
+            absorption = available_absorptions.lookup(cfg.boundary_condition.absorption)
+        except ValueError as exc:
+            raise ConfigValidationError(f"boundary_condition.absorption: {exc}") from exc
+        if not absorption.after_step_is_noop:
+            raise ConfigValidationError(
+                "solver.k_max_um requires an absorption strategy with no after-step action")
     for name in ("rtol", "atol", "dt_max"):
         value = getattr(s, name)
         if value is not None:

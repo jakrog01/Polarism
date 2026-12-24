@@ -463,6 +463,8 @@ class SolverParameters(StrictFields):
         Absolute adaptive error tolerance in field units; default 1e-8.
     dt_max : float or None
         Optional maximum adaptive step in ps; default None.
+    k_max_um : float or None
+        Optional radial Fourier cutoff in 1/um for fixed-step scalar Lawson solvers.
     """
     total_time: float = 5.0
     dt: float = 1e-3
@@ -475,6 +477,7 @@ class SolverParameters(StrictFields):
     rtol: float = 1e-6
     atol: float = 1e-8
     dt_max: float | None = None
+    k_max_um: float | None = None
 
 
 @dataclass

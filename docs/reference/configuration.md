@@ -180,6 +180,9 @@ Type: `dict[str, Any]`. Default: `{}`. Units and allowed keys depend on register
 | `rtol` | `float` | `1e-06` | 1 | finite > 0; ≥ 1e-5 in single precision when adaptive | Adaptive relative error target. |
 | `atol` | `float` | `1e-08` | field units | finite ≥ 0 | Adaptive absolute error target. |
 | `dt_max` | `float | None` | null | ps | null or finite > 0 | Maximum adaptive substep. |
+| `k_max_um` | `float | None` | null | rad/µm | null or finite > 0, up to the smallest grid Nyquist wavenumber | Project the field and noise onto modes with `|k| ≤ k_max_um`. |
+
+The cutoff requires scalar, fixed-step `ifrk-fft-cuda` or `ifrk4-fft-cuda` on a periodic grid with no after-step absorption. CAP absorption is supported. All members of a batch share the cutoff.
 
 ## `result`
 

@@ -19,6 +19,8 @@ result:
 
 `g2` writes `density_mean` in µm⁻², `density_squared_mean` in µm⁻⁴, and their ratio `g2`. In 1D the density units are µm⁻¹ and µm⁻². With Wigner noise, the accumulators remove the symmetric-ordering vacuum terms using `noise.stochastic_strength` and cell volume ΔV: `momentum_distribution` subtracts `s/2` particles per mode, `density_mean` subtracts `s/(2ΔV)`, and `density_squared_mean` subtracts `2(s/ΔV)⟨|ψ|²⟩ − s²/(2ΔV²)` from the raw fourth moment. The initial `t=0` field has no Wigner vacuum noise, so that correction biases an initial sample; set `start` past the initial transient for corrected estimates. `g1` and `g2` return NaN where the corrected mean density is nonpositive, and values near the noise floor are unreliable. These are observable corrections; the stochastic evolution itself omits the full truncated-Wigner drift corrections described in [Physics](../explanation/physics.md).
 
+With `solver.k_max_um`, the momentum correction applies only to the `M` retained modes, and the density corrections use `M/V` in place of `1/ΔV` for domain length or area `V`.
+
 ## Combine a noise ensemble
 
 Sweep `noise.seed` as described in [Parameter sweeps](parameter-sweeps.md). Compute `SweepResults.mean("momentum_distribution")`, `mean("density_mean")`, and `mean("density_squared_mean")`. The means weight each member by its sample count. Derive ensemble ratios from those linear means with `polarism.analysis.g1(n_k, ndim=2)` for a 2D grid, or `ndim=1` for a 1D grid, and `polarism.analysis.g2(mean, squared_mean)`. `ndim` is required even for arrays with leading member or spinor component axes. Averaging saved `g1` or `g2` ratios is not equivalent.

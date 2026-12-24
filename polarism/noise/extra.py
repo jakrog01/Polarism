@@ -27,6 +27,8 @@ class ExtraVacuumNoise:
         ``'five-point'``, ``'isotropic-9pt'``, or ``'spectral'``.
     rate_terms : bool
         Whether local rate terms require noise.
+    k_mask : array or None
+        Optional spatial Fourier mask applied after the increment.
     """
 
     def __init__(self, config, grid, members, terms):
@@ -44,6 +46,7 @@ class ExtraVacuumNoise:
             Configured model terms; rate terms have coefficients in ps⁻¹.
         """
         self.xp = compute_engine.xp
+        self.k_mask = None
         self.precision = config.solver.precision
         self.shape = grid.shape
         self.spacing = grid.spacing
@@ -177,3 +180,5 @@ class ExtraVacuumNoise:
                         real_dtype(0),
                         real_dtype(prefactor * self.eta_hbar_over_m[member]) * density)) * z
         state.invalidate_psi_k()
+        if self.k_mask is not None:
+            state.project_field(self.k_mask)
