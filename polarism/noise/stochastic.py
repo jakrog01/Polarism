@@ -47,6 +47,8 @@ class NoiseApplier:
         Shared spatial density loss rate in 1/ps, or None when absent.
     active : bool
         Whether Wigner increments are enabled with positive strength.
+    k_mask : array or None
+        Optional spatial Fourier mask applied after the increment.
     """
 
     def __init__(self, config, grid, members=None, absorption_rate=None):
@@ -69,6 +71,7 @@ class NoiseApplier:
             If the absorber rate does not match ``grid.shape``.
         """
         self.xp = compute_engine.xp
+        self.k_mask = None
         self.members = members or [config]
         self.precision = config.solver.precision
         self.spatial_n = int(np.prod(grid.shape))
@@ -206,3 +209,5 @@ class NoiseApplier:
         active = reservoir.get_active_density(reservoir.get_state())
         self.apply_arrays(field, active, step)
         state.invalidate_psi_k()
+        if self.k_mask is not None:
+            state.project_field(self.k_mask)

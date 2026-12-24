@@ -358,3 +358,13 @@ class SimulationState:
         """Clear the spectral cache after external real-space mutation."""
         self.field_k = None
 
+    def project_field(self, k_mask) -> None:
+        """Apply a spatial Fourier mask shared by all batch members."""
+        spectrum = self.field_k
+        if spectrum is None:
+            xp = compute_engine.xp
+            spectrum = (xp.fft.fft2(self.field, axes=self._fft_axes)
+                        if len(self._fft_axes) == 2 else xp.fft.fft(self.field, axis=-1))
+        self.field_k = spectrum * k_mask
+        self.field = None
+

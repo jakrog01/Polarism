@@ -56,6 +56,8 @@ Spatial discretization and time integration contribute separate errors. Check co
 
 ## Lawson tableaus and adaptive stepping
 
+`ifrk-fft-cuda` and `ifrk4-fft-cuda` support an optional radial Fourier cutoff, `solver.k_max_um`, for scalar fixed steps in 1D and 2D. The Lawson stages, initial field, and stochastic increments are projected onto the retained modes. The pump, reservoir, and potential are evaluated on the full grid. The cutoff supports CAP absorption and requires a boundary strategy with no after-step action.
+
 | `solver.tableau` | Main order | Stages | Embedded error order | Adaptive allowed |
 | --- | ---: | ---: | ---: | --- |
 | `rk4` | 4 | 4 | none | no |

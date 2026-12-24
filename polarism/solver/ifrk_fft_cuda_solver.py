@@ -43,7 +43,7 @@ class IFRKFFTCudaSolver(AbstractSolver):
         kinetic_relaxation=True, dispersion=frozenset({"parabolic"}), terms=True,
         coherent_drive=True, time_dependent_potential=True,
         noise=frozenset({"none", "wigner"}),
-        adaptive=True,
+        adaptive=True, k_projection=True,
         cuda=True,
         quantitative_reservoirs=frozenset({"single", "double", "quadratic-double", "none"}),
         description='FFT interaction-picture RK solver with selectable tableau. Stage-coupled reservoir and cuFFT fused stages for supported GPU cases. Evaluates kinetic_relaxation_eta in nonlinear RHS. Spectral production path for periodic grids; use a wide CAP absorber for open boundaries.',
@@ -83,6 +83,12 @@ class IFRKFFTCudaSolver(AbstractSolver):
         self._scalar = np.float32 if self._precision == "single" else np.float64
         self._k_squared = self.xp.asarray(grid.k_squared, dtype=self._real_dtype)
         self._minus_k_squared = -self._k_squared
+        self.k_mask = None
+        if config.solver.k_max_um is not None:
+            self.k_mask = self.xp.sqrt(grid.k_squared) <= config.solver.k_max_um
+            for noise in (model.noise, model.extra_noise):
+                if noise is not None:
+                    noise.k_mask = self.k_mask
         self._spinor = model.components == 2
         self._spinor_matrix_kernel = None
         if self._spinor:
@@ -135,7 +141,10 @@ class IFRKFFTCudaSolver(AbstractSolver):
                 ).astype(self._complex_dtype)
             return self._spinor_phase_cache[key]
         angle = self._phase_rate * self._scalar(h * fraction) * self._k_squared
-        return self.xp.exp(1j * angle).astype(self._complex_dtype, copy=False)
+        phase = self.xp.exp(1j * angle).astype(self._complex_dtype, copy=False)
+        if self.k_mask is not None:
+            phase *= self.k_mask
+        return phase
 
     def _linear(self, fraction, h, field):
         phase = self._phase(fraction, h)
@@ -188,7 +197,7 @@ class IFRKFFTCudaSolver(AbstractSolver):
         derivatives = []
         for i, ci in enumerate(self._c):
             stage_time = state.t + ci * h
-            if i == 0 and psi0 is not None:
+            if i == 0 and psi0 is not None and self.k_mask is None:
                 psi_i = psi0
                 psi_i_k = psi0_k
             else:

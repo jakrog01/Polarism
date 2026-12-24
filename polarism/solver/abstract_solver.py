@@ -78,6 +78,8 @@ class SolverCapabilities:
         Reservoirs with quantitative coupling accuracy.
     description : str
         Human-readable explanation of numerical limitations.
+    k_projection : bool
+        Whether a Fourier cutoff can project the field dynamics and noise.
     """
 
     components: frozenset[int] = frozenset({1})
@@ -96,6 +98,7 @@ class SolverCapabilities:
     time_dependent_potential: bool = False
     quantitative_reservoirs: frozenset[str] = _BUILTIN_RESERVOIRS
     description: str = ""
+    k_projection: bool = False
 
     def __post_init__(self):
         for name in ("components", "ndim", "grid_types", "reservoirs",

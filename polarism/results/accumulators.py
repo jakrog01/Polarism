@@ -150,6 +150,8 @@ class Accumulator:
             ((len(strengths),) + (1,) * (len(self.shape) - 1)) if controller.state.batched
             else (1,) * len(self.shape)) / cell
         self.strength = self.delta * cell
+        if controller.cfg.solver.k_max_um is not None:
+            self.delta *= int(self.xp.count_nonzero(controller.solver.k_mask)) / self.cells
 
     def update(self, state, t) -> None:
         """Accumulate one sample using device operations only.
@@ -235,7 +237,9 @@ class MomentumDistribution(Accumulator):
         t : float
             simulation time in ps."""
         axes = tuple(range(-self.ndim, 0))
-        field_k = self.xp.fft.fftn(state.field, axes=axes)
+        field_k = state.field_k if self.controller.cfg.solver.k_max_um is not None else None
+        if field_k is None:
+            field_k = self.xp.fft.fftn(state.field, axes=axes)
         public = field_k if state.batched else field_k[0]
         if state.components == 1:
             public = public[:, 0] if state.batched else public[0]
@@ -276,7 +280,10 @@ class MomentumDistribution(Accumulator):
         axes = tuple(range(-self.ndim, 0))
         value = self.xp.fft.fftshift(self.sum_k * (self.cell / (self.cells * self.samples)), axes=axes)
         if self.wigner_corrected:
-            value = value - self.strength / 2
+            vacuum = self.strength / 2
+            if self.controller.cfg.solver.k_max_um is not None:
+                vacuum = vacuum * self.xp.fft.fftshift(self.controller.solver.k_mask)
+            value = value - vacuum
         dims = tuple("k" + axis if axis in ("x", "y") else axis for axis in self.dims)
         lag_dims = self.dims[:-self.ndim] + (("lag_y", "lag_x") if self.ndim == 2 else ("lag_x",))
         return [AccumulatedResult("momentum_distribution", value, dims, "particles/mode",

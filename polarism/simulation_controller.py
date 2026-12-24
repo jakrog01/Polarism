@@ -133,6 +133,8 @@ def _config_signature(config):
     for name in ("result", "checkpoint", "stop", "compute_engine", "sweep"):
         data.pop(name, None)
     data["solver"].pop("total_time", None)
+    if data["solver"].get("k_max_um") is None:
+        data["solver"].pop("k_max_um", None)
     return data
 
 
@@ -417,6 +419,8 @@ class SimulationController:
             self._potential_cap = self.xp.asarray(cap, dtype=self.potential.dtype)
         self.model = self._make_model()
         self.solver = create_solver(cfg, self.grid, self.model)
+        if cfg.solver.k_max_um is not None:
+            self.state.project_field(self.solver.k_mask)
         self.visualizer = None
         self.next_viz_time = 0.0
         self.results_manager = ResultsManager()
@@ -777,6 +781,8 @@ class SimulationController:
         self.state.batch_size = count
         self.state.batched = batched
         self.state.psi = array[:, 0].copy() if components == 1 and batched else (array[0, 0].copy() if components == 1 else (array.copy() if batched else array[0].copy()))
+        if self.cfg.solver.k_max_um is not None:
+            self.state.project_field(self.solver.k_mask)
         self.state.t0 = float(t)
         self.state.t = float(t)
         self.state.step = 0
@@ -1118,6 +1124,8 @@ class SimulationController:
             self.state.field_k = self.xp.asarray(field_k).copy()
         self.model = self._make_model()
         self.solver = create_solver(self.cfg, self.grid, self.model)
+        if self.cfg.solver.k_max_um is not None:
+            self.state.project_field(self.solver.k_mask)
         if controller_state is not None:
             from polarism.solver.step_controller import StepController
 
@@ -1226,6 +1234,8 @@ class SimulationController:
             validation errors from schedule setup propagate.
         """
         self.pump_field.lasers = self.lasers
+        if self.cfg.solver.k_max_um is not None and self.state.field_k is None:
+            self.state.project_field(self.solver.k_mask)
         dt = self.cfg.solver.dt
         n_steps = _validate_time_multiple("solver.total_time", self.cfg.solver.total_time, dt)
         if self.state.step > n_steps:
